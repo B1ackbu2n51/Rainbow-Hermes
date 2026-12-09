@@ -1361,6 +1361,19 @@ pub(crate) fn verify_turn_loop_pg_fail_closed(src: &str) -> bool {
     found_site
 }
 
+fn capture_cmd_stdout(program: &str, args: &[&str], cwd: Option<&Path>) -> Option<String> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    cmd.output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 /// Builds a machine-readable single-source-of-truth security regression & unified test count report.
 pub(crate) fn build_security_regression_report(root: &Path) -> Result<serde_json::Value> {
     let mut per_crate: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
@@ -1470,15 +1483,23 @@ pub(crate) fn build_security_regression_report(root: &Path) -> Result<serde_json
         hardcoded_paths += a.hardcoded_paths.len();
     }
 
-    let git_sha = std::process::Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
+    let git_sha = capture_cmd_stdout("git", &["rev-parse", "--short", "HEAD"], Some(root))
+        .unwrap_or_else(|| "unknown".to_string());
+    let git_commit = capture_cmd_stdout("git", &["rev-parse", "HEAD"], Some(root))
+        .unwrap_or_else(|| "unknown".to_string());
+    let git_tree_sha = capture_cmd_stdout("git", &["rev-parse", "HEAD^{tree}"], Some(root))
+        .unwrap_or_else(|| "unknown".to_string());
+    let git_dirty = std::process::Command::new("git")
+        .args(["status", "--porcelain"])
         .current_dir(root)
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_string());
+        .is_some_and(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty());
+    let rustc_version =
+        capture_cmd_stdout("rustc", &["--version"], None).unwrap_or_else(|| "unknown".to_string());
+    let cargo_version =
+        capture_cmd_stdout("cargo", &["--version"], None).unwrap_or_else(|| "unknown".to_string());
 
     let all_gates_passed = inline_event_attrs_found == 0
         && !csp_eval_or_function_found
@@ -1491,9 +1512,14 @@ pub(crate) fn build_security_regression_report(root: &Path) -> Result<serde_json
         && turn_loop_pg_fail_closed;
 
     Ok(serde_json::json!({
-        "schema_version": "1.1",
+        "schema_version": "1.2",
         "workspace_version": env!("CARGO_PKG_VERSION"),
         "git_sha": git_sha,
+        "git_commit": git_commit,
+        "git_tree_sha": git_tree_sha,
+        "git_dirty": git_dirty,
+        "rustc_version": rustc_version,
+        "cargo_version": cargo_version,
         "all_gates_passed": all_gates_passed,
         "unified_tests": {
             "total_literal_rust_tests": total_literal_tests,
@@ -1557,10 +1583,21 @@ pub(crate) fn render_security_regression_markdown(r: &serde_json::Value) -> Stri
     let passed = r["all_gates_passed"].as_bool().unwrap_or(false);
     out.push_str("# Rainbow Hermes — Automated Security Regression Report\n\n");
     out.push_str(&format!(
-        "- **Workspace Version:** `{}` | **Git SHA:** `{}` | **Overall Status:** {}\n\n",
+        "- **Workspace Version:** `{}` | **Git SHA:** `{}` | **Overall Status:** {}\n",
         r["workspace_version"].as_str().unwrap_or("-"),
         r["git_sha"].as_str().unwrap_or("-"),
         if passed { "✅ ALL GATES PASSED" } else { "❌ GATE FAILURE" }
+    ));
+    out.push_str(&format!(
+        "- **Git Commit (40-char):** `{}` | **Git Tree SHA:** `{}` | **Working Tree Dirty:** `{}`\n",
+        r["git_commit"].as_str().unwrap_or("unknown"),
+        r["git_tree_sha"].as_str().unwrap_or("unknown"),
+        r["git_dirty"].as_bool().unwrap_or(false)
+    ));
+    out.push_str(&format!(
+        "- **Toolchain:** `{}` | `{}`\n\n",
+        r["rustc_version"].as_str().unwrap_or("unknown"),
+        r["cargo_version"].as_str().unwrap_or("unknown")
     ));
 
     out.push_str("## 1. Unified Single-Source-of-Truth Test Counts\n\n");
@@ -1955,5 +1992,38 @@ match outcome {
 }
 "#;
         assert!(verify_turn_loop_pg_fail_closed(good));
+    }
+
+    #[test]
+    fn f07_security_regression_report_records_commit_bound_provenance_in_json_and_markdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let ui = dir.path().join("crates/hermes-desktop/ui");
+        std::fs::create_dir_all(ui.join("js")).unwrap();
+        std::fs::write(ui.join("index.html"), r#"<button data-on-click="ok()">OK</button>"#).unwrap();
+        std::fs::write(
+            ui.join("js/csp-events.js"),
+            r#"const MAX_AST_DEPTH = 32; const BLOCKED_GLOBALS = new Set(); const ALLOWED_ASSIGN_PROPS = new Set(); function validateHandlerAst(){}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("crates/hermes-desktop/tauri.conf.json"),
+            r#"{"withGlobalTauri": false}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("AGENTS.md"), "# Agents\n").unwrap();
+
+        let report = build_security_regression_report(dir.path()).unwrap();
+        assert!(report["git_commit"].is_string());
+        assert!(report["git_sha"].is_string());
+        assert!(report["git_tree_sha"].is_string());
+        assert!(report["git_dirty"].is_boolean());
+        assert!(report["rustc_version"].is_string());
+        assert!(report["cargo_version"].is_string());
+
+        let md = render_security_regression_markdown(&report);
+        assert!(md.contains("Git Commit (40-char):"), "{md}");
+        assert!(md.contains("Git Tree SHA:"), "{md}");
+        assert!(md.contains("Working Tree Dirty:"), "{md}");
+        assert!(md.contains("Toolchain:"), "{md}");
     }
 }

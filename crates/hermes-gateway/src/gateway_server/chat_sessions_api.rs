@@ -28,6 +28,20 @@ impl GatewayServer {
             .filter(|d| *d >= 1.0)
             .unwrap_or(90.0);
         let cutoff_epoch = (chrono::Utc::now().timestamp() as f64) - (retention_days * 86_400.0);
+        // v0.5.9: Backfill parent_session_id & delegation metadata for all subagent child sessions
+        // (including pre-v0.5.9 sessions whose `sessions.parent_session_id` column was NULL).
+        let delegations_by_child: std::collections::HashMap<String, (String, String, String)> =
+            state
+                .db
+                .list_all_delegations(None)
+                .unwrap_or_default()
+                .into_iter()
+                .fold(std::collections::HashMap::new(), |mut acc, d| {
+                    // `list_all_delegations` is ordered newest-first; keep the most recent delegation per child.
+                    acc.entry(d.child_session_id)
+                        .or_insert((d.parent_session_id, d.status, d.goal));
+                    acc
+                });
         match state.db.list_sessions() {
             Ok(list) => {
                 let mut sessions = Vec::with_capacity(list.len());
@@ -37,10 +51,19 @@ impl GatewayServer {
                         && s.last_activity_at > 1_000_000_000.0
                         && s.last_activity_at < cutoff_epoch
                     {
-                        let _ = state.db.set_session_archived(&s.id, true);
+                        if let Err(e) = state.db.set_session_archived(&s.id, true) {
+                            tracing::warn!(
+                                session_id = %s.id,
+                                error = %e,
+                                "Auto-Archivierung einer abgelaufenen Session fehlgeschlagen"
+                            );
+                        }
                         continue;
                     }
-                    sessions.push(json!({
+                    let del_info = delegations_by_child.get(&s.id);
+                    let parent_session_id =
+                        s.parent_session_id.or_else(|| del_info.map(|d| d.0.clone()));
+                    let mut item = json!({
                         "id": s.id,
                         "source": s.source,
                         "model": s.model,
@@ -48,9 +71,16 @@ impl GatewayServer {
                         "message_count": s.message_count,
                         "title": s.title,
                         "pinned": s.pinned,
-                        // Phase 4: Parent-Link für Starmap (Delegation/Branch)
-                        "parent_session_id": s.parent_session_id
-                    }));
+                        // Phase 4 + v0.5.9: Parent-Link für Starmap & Subagent-Sidebar (Delegation/Branch)
+                        "parent_session_id": parent_session_id
+                    });
+                    if let Some((_, status, goal)) = del_info
+                        && let Some(obj) = item.as_object_mut()
+                    {
+                        obj.insert("delegation_status".to_string(), json!(status));
+                        obj.insert("delegation_goal".to_string(), json!(goal));
+                    }
+                    sessions.push(item);
                 }
                 Json(json!({ "sessions": sessions }))
             }
@@ -231,8 +261,14 @@ impl GatewayServer {
         let res = {
             let res = state.db.ensure_session(&id, &source, req.model.as_deref());
             if res.is_ok() {
-                if let Some(title) = req.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-                    let _ = state.db.update_session_title(&id, title);
+                if let Some(title) = req.title.as_deref().map(str::trim).filter(|t| !t.is_empty())
+                    && let Err(e) = state.db.update_session_title(&id, title)
+                {
+                    tracing::warn!(
+                        session_id = %id,
+                        error = %e,
+                        "Session-Titel konnte beim Anlegen nicht gespeichert werden"
+                    );
                 }
                 let _ = state.event_bus.send(
                     json!({ "type": "sessions_changed", "session_id": id }).to_string(),
@@ -277,7 +313,13 @@ impl GatewayServer {
         model_override: Option<&str>,
     ) {
         let model = Self::resolve_effective_chat_model(state, model_override);
-        let _ = state.db.ensure_session(session_id, "chat", model.as_deref());
+        if let Err(e) = state.db.ensure_session(session_id, "chat", model.as_deref()) {
+            tracing::warn!(
+                session_id = %session_id,
+                error = %e,
+                "Chat-Session konnte nicht in der StateDb angelegt/aktualisiert werden"
+            );
+        }
         let trimmed = prompt.trim_start();
         let effective_prompt = if let Some(rest) = trimmed.strip_prefix("/moa ") {
             rest.trim()
@@ -286,18 +328,28 @@ impl GatewayServer {
         } else {
             prompt
         };
-        if let Ok(Some(auto_title)) = state
+        match state
             .db
             .set_session_title_if_empty(session_id, effective_prompt)
         {
-            let _ = state.event_bus.send(
-                json!({
-                    "type": "session_title",
-                    "session_id": session_id,
-                    "title": auto_title
-                })
-                .to_string(),
-            );
+            Ok(Some(auto_title)) => {
+                let _ = state.event_bus.send(
+                    json!({
+                        "type": "session_title",
+                        "session_id": session_id,
+                        "title": auto_title
+                    })
+                    .to_string(),
+                );
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(
+                    session_id = %session_id,
+                    error = %e,
+                    "Automatisches Setzen des Chat-Session-Titels fehlgeschlagen"
+                );
+            }
         }
         let _ = state.event_bus.send(
             json!({ "type": "sessions_changed", "session_id": session_id }).to_string(),
@@ -330,8 +382,22 @@ impl GatewayServer {
         let mut overrides = std::collections::HashMap::new();
         if let Some(ref m) = req_model {
             overrides.insert("model".to_string(), m.clone());
-            let _ = state.db.set_config("model", m);
-            let _ = state.db.set_config("model.default", m);
+            if let Err(e) = state.db.set_config("model", m) {
+                tracing::warn!(
+                    session_id = %session_id,
+                    model = %m,
+                    error = %e,
+                    "Persistieren der Config `model` fehlgeschlagen"
+                );
+            }
+            if let Err(e) = state.db.set_config("model.default", m) {
+                tracing::warn!(
+                    session_id = %session_id,
+                    model = %m,
+                    error = %e,
+                    "Persistieren der Config `model.default` fehlgeschlagen"
+                );
+            }
         }
         // Session sofort anlegen, betiteln & Event emittieren, damit sie direkt in der Liste erscheint
         Self::ensure_chat_session_visible(&state, session_id, &title_seed, req_model.as_deref());
@@ -507,4 +573,52 @@ impl GatewayServer {
         }))
     }
 
+}
+
+#[cfg(test)]
+mod chat_sessions_api_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sessions_list_backfills_parent_link_and_delegation_metadata_for_subagent_children() {
+        let db = std::sync::Arc::new(hermes_state::StateDb::open_in_memory().unwrap());
+        let agent = std::sync::Arc::new(hermes_agent::AgentLoop::new(std::sync::Arc::clone(&db)));
+        let remote = std::sync::Arc::new(crate::RemoteSessionManager::new());
+        let state = AppState::new(agent, std::sync::Arc::clone(&db), remote, 0);
+
+        db.ensure_session("parent-chat", "desktop", Some("demo-model"))
+            .unwrap();
+        // Pre-v0.5.9 subagent child session: `sessions.parent_session_id` is NULL, linked only via async_delegations
+        db.ensure_session("sub-child-1", "subagent", Some("demo-model"))
+            .unwrap();
+        db.create_delegation(
+            "del-sub-1",
+            "parent-chat",
+            "sub-child-1",
+            "Inspect security boundaries",
+            None,
+        )
+        .unwrap();
+        db.finish_delegation("del-sub-1", "completed", Some("All checks ok"), None)
+            .unwrap();
+
+        let Json(payload) = GatewayServer::sessions_list_handler(State(state)).await;
+        let sessions = payload["sessions"].as_array().expect("sessions array");
+
+        let child = sessions
+            .iter()
+            .find(|s| s["id"] == "sub-child-1")
+            .expect("child session present");
+        assert_eq!(child["parent_session_id"], "parent-chat");
+        assert_eq!(child["delegation_status"], "completed");
+        assert_eq!(child["delegation_goal"], "Inspect security boundaries");
+
+        let parent = sessions
+            .iter()
+            .find(|s| s["id"] == "parent-chat")
+            .expect("parent session present");
+        assert!(parent["parent_session_id"].is_null());
+        assert!(parent.get("delegation_status").is_none());
+        assert!(parent.get("delegation_goal").is_none());
+    }
 }

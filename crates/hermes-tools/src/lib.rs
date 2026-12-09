@@ -63,8 +63,8 @@ pub use context_engine::{
 pub use projects::{Project, ProjectFolder, ProjectStore, run_desktop_project};
 // WP-1.2: session_search (upstream tools/session_search_tool.py).
 pub use file_ops::{
-    SearchOptions, detect_code_token_degeneration, patch_file, search_files,
-    search_files_with_guardrails,
+    SearchOptions, detect_code_token_degeneration, patch_file, patch_file_with_guardrails,
+    search_files, search_files_with_guardrails,
 };
 pub use mcp_and_browser::{BrowserController, McpClient, McpTool};
 pub use memory::{DEFAULT_MEMORY_CHAR_LIMIT, memory_schema, resolve_global_memory_path, run_memory_tool};

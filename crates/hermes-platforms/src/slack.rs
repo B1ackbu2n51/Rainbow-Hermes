@@ -151,26 +151,75 @@ impl SlackAdapter {
     }
 
     /// Ruft eine Slack-Web-API-Methode auf und liefert das Antwort-JSON zurück.
+    /// Prüft den HTTP-Status vor dem JSON-Parsing, behandelt HTTP 429 (`Retry-After`,
+    /// geklemmt auf 1..=30 s) mit bis zu 3 Retries und liefert bei Nicht-2xx-Status
+    /// eine klare Fehlermeldung.
     async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
-        let resp = self
-            .client
-            .post(format!("{}/{}", self.api_base, method))
-            .header("Authorization", format!("Bearer {}", self.bot_token))
-            .json(&params)
-            .send()
-            .await
-            .map_err(|e| e.without_url().to_string())?;
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| e.without_url().to_string())?;
-        if body["ok"].as_bool() != Some(true) {
-            return Err(format!(
-                "Slack API-Fehler: {}",
-                body["error"].as_str().unwrap_or("unbekannt")
-            ));
+        const MAX_429_RETRIES: usize = 3;
+        let url = format!("{}/{}", self.api_base, method);
+
+        for attempt in 0..=MAX_429_RETRIES {
+            let resp = self
+                .client
+                .post(&url)
+                .header("Authorization", format!("Bearer {}", self.bot_token))
+                .json(&params)
+                .send()
+                .await
+                .map_err(|e| e.without_url().to_string())?;
+
+            let status = resp.status();
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                if attempt < MAX_429_RETRIES {
+                    let retry_secs = resp
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .unwrap_or(1)
+                        .clamp(1, 30);
+                    tracing::warn!(
+                        "slack API {method} HTTP 429 (attempt {}/{}), retrying in {retry_secs}s",
+                        attempt + 1,
+                        MAX_429_RETRIES
+                    );
+                    tokio::time::sleep(std::time::Duration::from_secs(retry_secs)).await;
+                    continue;
+                }
+                return Err(format!(
+                    "Slack API HTTP 429 Too Many Requests ({method}) nach {MAX_429_RETRIES} Retries"
+                ));
+            }
+
+            if !status.is_success() {
+                let err_body = resp.text().await.unwrap_or_default();
+                let snippet: String = err_body.trim().chars().take(200).collect();
+                return if snippet.is_empty() {
+                    Err(format!("Slack API HTTP {} ({method})", status.as_u16()))
+                } else {
+                    Err(format!(
+                        "Slack API HTTP {} ({method}): {snippet}",
+                        status.as_u16()
+                    ))
+                };
+            }
+
+            let body: Value = resp
+                .json()
+                .await
+                .map_err(|e| e.without_url().to_string())?;
+            if body["ok"].as_bool() != Some(true) {
+                return Err(format!(
+                    "Slack API-Fehler: {}",
+                    body["error"].as_str().unwrap_or("unbekannt")
+                ));
+            }
+            return Ok(body);
         }
-        Ok(body)
+
+        Err(format!(
+            "Slack API HTTP 429 Too Many Requests ({method}) nach {MAX_429_RETRIES} Retries"
+        ))
     }
 }
 
@@ -344,5 +393,92 @@ mod tests {
         let req = rx.await.unwrap();
         assert!(req.contains(r#""channel":"C999""#));
         assert!(req.contains(r#""thread_ts":"1700000000.000200""#));
+    }
+
+    #[tokio::test]
+    async fn v059_slack_retries_http_429_with_retry_after_and_handles_non_2xx() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let post_attempts = Arc::new(AtomicUsize::new(0));
+        let post_attempts_srv = Arc::clone(&post_attempts);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let attempts = Arc::clone(&post_attempts_srv);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let hdr_end = loop {
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break raw.len();
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(p) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break p + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&raw[..hdr_end]).to_string();
+                    let cl = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    while raw.len() < hdr_end + cl {
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                    }
+                    let first = head.lines().next().unwrap_or("");
+                    let resp = if first.contains("/chat.postMessage") {
+                        let count = attempts.fetch_add(1, Ordering::SeqCst);
+                        if count == 0 {
+                            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Type: text/plain\r\nContent-Length: 12\r\nConnection: close\r\n\r\nrate_limited".to_string()
+                        } else {
+                            let body = r#"{"ok":true,"ts":"1700000099.000100"}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                    } else {
+                        let body = "upstream down";
+                        format!(
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let a = SlackAdapter::new(
+            "xoxb-test",
+            "test-signing-secret",
+            Some(&format!("http://127.0.0.1:{port}")),
+        );
+        let ts = a.send("C123", "retry me").await.unwrap();
+        assert_eq!(ts, "1700000099.000100");
+        assert_eq!(post_attempts.load(Ordering::SeqCst), 2);
+
+        let err = a.react("C123", &ts, "thumbsup").await.unwrap_err();
+        assert!(err.contains("HTTP 503"), "expected HTTP 503 error, got: {err}");
+        assert!(err.contains("upstream down"), "{err}");
+
+        srv.abort();
     }
 }

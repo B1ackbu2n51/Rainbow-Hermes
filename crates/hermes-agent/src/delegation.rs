@@ -132,6 +132,7 @@ struct DelegationCompletionGuard {
 
 impl Drop for DelegationCompletionGuard {
     fn drop(&mut self) {
+        clear_child_session_overrides(&self.child_session_id);
         if !self.finished {
             let err_msg = "Subagent-Task abgebrochen oder abgestürzt (Panic/Cancel)";
             finish_delegation_with_retry_sync(
@@ -167,6 +168,7 @@ async fn run_delegation_job(db: SwappedDb, job: DelegationJob) {
         child_session_id: job.child_session_id.clone(),
         finished: false,
     };
+    register_child_session_overrides(&job.child_session_id, job.overrides.clone());
     let agent = AgentLoop::from_swapped(db.clone());
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(job.timeout_secs),
@@ -324,6 +326,110 @@ pub fn release_tree_spawn_on_error(root_session_id: &str) {
     }
 }
 
+/// Aufgelöste Session-Standard-Policy für Subagents (1× pro Root-Session abgefragt oder via Matrix).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionSubagentPolicy {
+    pub workspace_scope: String,
+    pub sandbox_policy: String,
+    pub approval_policy: String,
+}
+
+impl Default for SessionSubagentPolicy {
+    fn default() -> Self {
+        Self {
+            workspace_scope: "inherit".to_string(),
+            sandbox_policy: "inherit".to_string(),
+            approval_policy: "inherit".to_string(),
+        }
+    }
+}
+
+impl SessionSubagentPolicy {
+    pub fn strict_fail_closed() -> Self {
+        Self {
+            workspace_scope: "parent_cwd_only".to_string(),
+            sandbox_policy: "strict_sandbox".to_string(),
+            approval_policy: "inherit".to_string(),
+        }
+    }
+}
+
+/// Thread-sicherer pro-Session-Cache für die 1×-Abfrage beim ersten Subagenten (Key: `root_session_id`).
+static SESSION_SUBAGENT_POLICY: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<String, SessionSubagentPolicy>>,
+> = std::sync::OnceLock::new();
+
+fn session_subagent_policy_map()
+-> &'static std::sync::Mutex<HashMap<String, SessionSubagentPolicy>> {
+    SESSION_SUBAGENT_POLICY.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+pub fn get_session_subagent_policy(root_session_id: &str) -> Option<SessionSubagentPolicy> {
+    let key = root_session_id.trim();
+    if key.is_empty() {
+        return None;
+    }
+    clarify_lock(session_subagent_policy_map()).get(key).cloned()
+}
+
+pub fn set_session_subagent_policy(root_session_id: &str, policy: SessionSubagentPolicy) {
+    let key = root_session_id.trim();
+    if key.is_empty() {
+        return;
+    }
+    clarify_lock(session_subagent_policy_map()).insert(key.to_string(), policy);
+}
+
+pub fn clear_session_subagent_policy(root_session_id: &str) -> bool {
+    let key = root_session_id.trim();
+    if key.is_empty() {
+        return false;
+    }
+    clarify_lock(session_subagent_policy_map())
+        .remove(key)
+        .is_some()
+}
+
+/// Laufzeit-Override-Registry für aktive Subagent-Sessions, sodass `execute_tool_guarded` und
+/// `execute_tool_guarded_inner` die Subagent-Overrides (`permissions.sandbox_mode`,
+/// `terminal.workspace_dirs`, `terminal.cwd`, `security.approval_mode`,
+/// `security.inherit_parent_live_lease_session`) ohne globalen DB-Schreibzugriff konsistent anwenden.
+static CHILD_SESSION_OVERRIDES: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<String, HashMap<String, String>>>,
+> = std::sync::OnceLock::new();
+
+fn child_session_overrides_map()
+-> &'static std::sync::Mutex<HashMap<String, HashMap<String, String>>> {
+    CHILD_SESSION_OVERRIDES.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+pub fn register_child_session_overrides(
+    child_session_id: &str,
+    overrides: HashMap<String, String>,
+) {
+    let key = child_session_id.trim();
+    if key.is_empty() {
+        return;
+    }
+    clarify_lock(child_session_overrides_map()).insert(key.to_string(), overrides);
+}
+
+pub fn get_child_session_overrides(session_id: &str) -> Option<HashMap<String, String>> {
+    let key = session_id.trim();
+    if key.is_empty() {
+        return None;
+    }
+    clarify_lock(child_session_overrides_map()).get(key).cloned()
+}
+
+pub fn clear_child_session_overrides(child_session_id: &str) {
+    let key = child_session_id.trim();
+    if key.is_empty() {
+        return;
+    }
+    clarify_lock(child_session_overrides_map()).remove(key);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,5 +498,36 @@ mod tests {
         // Rollback frees slot on enqueue error
         release_tree_spawn_on_error(&root);
         assert_eq!(try_reserve_tree_spawn(&root, 2), Ok(2));
+    }
+
+    #[test]
+    fn v059_session_subagent_policy_cache_and_child_overrides_are_isolated_and_cleaned() {
+        let root_a = format!("root_pol_a_{}", uuid::Uuid::new_v4().simple());
+        let root_b = format!("root_pol_b_{}", uuid::Uuid::new_v4().simple());
+        assert!(get_session_subagent_policy(&root_a).is_none());
+
+        let chosen = SessionSubagentPolicy {
+            workspace_scope: "parent_cwd_only".to_string(),
+            sandbox_policy: "strict_sandbox".to_string(),
+            approval_policy: "ask_always".to_string(),
+        };
+        set_session_subagent_policy(&root_a, chosen.clone());
+        assert_eq!(get_session_subagent_policy(&root_a), Some(chosen));
+        assert!(get_session_subagent_policy(&root_b).is_none());
+        assert!(clear_session_subagent_policy(&root_a));
+        assert!(get_session_subagent_policy(&root_a).is_none());
+
+        let child = format!("subagent_ov_{}", uuid::Uuid::new_v4().simple());
+        let mut ov = HashMap::new();
+        ov.insert("permissions.sandbox_mode".to_string(), "project".to_string());
+        register_child_session_overrides(&child, ov);
+        assert_eq!(
+            get_child_session_overrides(&child)
+                .and_then(|m| m.get("permissions.sandbox_mode").cloned())
+                .as_deref(),
+            Some("project")
+        );
+        clear_child_session_overrides(&child);
+        assert!(get_child_session_overrides(&child).is_none());
     }
 }

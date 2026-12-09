@@ -116,9 +116,7 @@ mod win_dpapi {
         fn LocalFree(hmem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
     }
 
-    #[cfg_attr(windows, allow(dead_code))]
-    pub fn protect(plain: &str) -> Result<String> {
-        let bytes = plain.as_bytes();
+    pub fn protect_bytes(bytes: &[u8]) -> Result<Vec<u8>> {
         let in_blob = DataBlob {
             cb_data: u32::try_from(bytes.len())
                 .map_err(|_| anyhow!("Secret exceeds maximum DPAPI payload length"))?,
@@ -128,7 +126,7 @@ mod win_dpapi {
             cb_data: 0,
             pb_data: core::ptr::null_mut(),
         };
-        // SAFETY: `in_blob` points to valid UTF-8 bytes of `plain` for the duration of this call;
+        // SAFETY: `in_blob` points to valid `bytes` for the duration of this call;
         // optional parameters are null as permitted by Win32 `CryptProtectData`, and `out_blob`
         // receives a LocalAlloc-owned ciphertext buffer freed below.
         let ok = unsafe {
@@ -164,14 +162,10 @@ mod win_dpapi {
                 LocalFree(out_blob.pb_data.cast());
             }
         }
-        let encoded = base64::engine::general_purpose::STANDARD.encode(cipher);
-        Ok(format!("{DPAPI_PREFIX}{encoded}"))
+        Ok(cipher)
     }
 
-    pub fn unprotect(encoded_payload: &str) -> Result<String> {
-        let cipher = base64::engine::general_purpose::STANDARD
-            .decode(encoded_payload.trim())
-            .map_err(|e| anyhow!("Ungültige Base64-DPAPI-Daten: {e}"))?;
+    pub fn unprotect_bytes(cipher: &[u8]) -> Result<Vec<u8>> {
         let in_blob = DataBlob {
             cb_data: u32::try_from(cipher.len())
                 .map_err(|_| anyhow!("DPAPI payload exceeds u32 length"))?,
@@ -221,6 +215,21 @@ mod win_dpapi {
                 LocalFree(out_blob.pb_data.cast());
             }
         }
+        Ok(plain_bytes)
+    }
+
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn protect(plain: &str) -> Result<String> {
+        let cipher = protect_bytes(plain.as_bytes())?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(cipher);
+        Ok(format!("{DPAPI_PREFIX}{encoded}"))
+    }
+
+    pub fn unprotect(encoded_payload: &str) -> Result<String> {
+        let cipher = base64::engine::general_purpose::STANDARD
+            .decode(encoded_payload.trim())
+            .map_err(|e| anyhow!("Ungültige Base64-DPAPI-Daten: {e}"))?;
+        let plain_bytes = unprotect_bytes(&cipher)?;
         String::from_utf8(plain_bytes).map_err(|e| anyhow!("DPAPI-Klartext ist kein UTF-8: {e}"))
     }
 }
@@ -237,11 +246,62 @@ mod aead_box {
     use std::path::{Path, PathBuf};
     use std::sync::{LazyLock, Mutex};
 
+    const KEYFILE_DPAPI_PREFIX: &str = "DPAPI:";
+    const MASTER_KEY_KDF_SALT: &[u8] = b"rusty-hermes-master-key-v2";
+    const MASTER_KEY_KDF_ITERATIONS: u32 = 100_000;
+
     static KEY_CACHE: LazyLock<Mutex<HashMap<PathBuf, [u8; 32]>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
+    static KEY_LOAD_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+    type CachedEnvKey = ([u8; 32], [u8; 32]);
+    static ENV_KEY_CACHE: LazyLock<Mutex<Option<CachedEnvKey>>> =
+        LazyLock::new(|| Mutex::new(None));
+
+    pub(super) fn derive_env_master_key_legacy_sha256(passphrase: &str) -> [u8; 32] {
+        let d = digest::digest(&digest::SHA256, passphrase.as_bytes());
+        let mut out = [0u8; 32];
+        out.copy_from_slice(d.as_ref());
+        out
+    }
+
+    fn derive_env_master_key_v2(passphrase: &str) -> [u8; 32] {
+        let fp = derive_env_master_key_legacy_sha256(passphrase);
+        let cached = *ENV_KEY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_fp, cached_key)) = cached
+            && cached_fp == fp
+        {
+            return cached_key;
+        }
+        let mut out = [0u8; 32];
+        ring::pbkdf2::derive(
+            ring::pbkdf2::PBKDF2_HMAC_SHA256,
+            std::num::NonZeroU32::new(MASTER_KEY_KDF_ITERATIONS)
+                .expect("PBKDF2 iteration count must be non-zero"),
+            MASTER_KEY_KDF_SALT,
+            passphrase.as_bytes(),
+            &mut out,
+        );
+        *ENV_KEY_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((fp, out));
+        out
+    }
+
+    /// Anchors multi-profile subpaths (`<home>/profiles/<name>`) back to `<home>` so
+    /// AEAD secrets stay decryptable across `POST /api/profiles/switch` (unscoped `SwappedDb`)
+    /// and `X-Hermes-Profile` / `RUSTY_HERMES_PROFILE` (scoped `TASK_PROFILE_DB`), while keeping
+    /// the isolated keystore strictly outside `<home>`.
+    fn keystore_anchor_root(state_root: &Path) -> PathBuf {
+        if let Some(parent) = state_root.parent()
+            && parent.file_name().and_then(|s| s.to_str()) == Some("profiles")
+            && let Some(base) = parent.parent()
+            && !base.as_os_str().is_empty()
+        {
+            return base.to_path_buf();
+        }
+        state_root.to_path_buf()
+    }
 
     fn legacy_master_key_path() -> PathBuf {
-        crate::StateDb::state_root_dir().join(".master.key")
+        keystore_anchor_root(&crate::StateDb::state_root_dir()).join(".master.key")
     }
 
     fn state_root_tag(root: &Path) -> String {
@@ -252,19 +312,17 @@ mod aead_box {
             .collect()
     }
 
-    /// Isolierter Keystore-Pfad AUSSERHALB von `<state_root>` (getrennt von `hermes.db`).
-    pub fn isolated_keystore_path() -> PathBuf {
+    fn isolated_keystore_path_for(root: &Path) -> PathBuf {
         if let Ok(explicit) = std::env::var("HERMES_KEYSTORE_PATH")
             && !explicit.trim().is_empty()
         {
             return PathBuf::from(explicit.trim());
         }
-        let state_root = crate::StateDb::state_root_dir();
-        let tag = state_root_tag(&state_root);
+        let tag = state_root_tag(root);
         if std::env::var("RUSTY_HERMES_HOME")
             .ok()
             .is_some_and(|v| !v.trim().is_empty())
-            && let Some(parent) = state_root.parent()
+            && let Some(parent) = root.parent()
         {
             return parent
                 .join(format!(".rusty-hermes-keystore-{tag}"))
@@ -298,11 +356,16 @@ mod aead_box {
                     .join(format!("master-{tag}.key"));
             }
         }
-        state_root
-            .parent()
+        root.parent()
             .unwrap_or_else(|| Path::new("."))
             .join(format!(".rusty-hermes-keystore-{tag}"))
             .join("master.key")
+    }
+
+    /// Isolierter Keystore-Pfad AUSSERHALB von `<state_root>` (getrennt von `hermes.db`).
+    pub fn isolated_keystore_path() -> PathBuf {
+        let anchor = keystore_anchor_root(&crate::StateDb::state_root_dir());
+        isolated_keystore_path_for(&anchor)
     }
 
     fn os_keyring_enabled() -> bool {
@@ -353,6 +416,36 @@ mod aead_box {
         let mut out = [0u8; 32];
         out.copy_from_slice(&bytes);
         Some(out)
+    }
+
+    /// Reads either a Windows DPAPI-wrapped keyfile (`DPAPI:<b64>`) or a legacy plain base64
+    /// keyfile. Returns `(key_bytes, is_legacy_plain)`.
+    fn decode_key_file(raw: &str) -> Option<([u8; 32], bool)> {
+        let trimmed = raw.trim();
+        if let Some(b64) = trimmed.strip_prefix(KEYFILE_DPAPI_PREFIX) {
+            #[cfg(windows)]
+            {
+                let cipher = base64::engine::general_purpose::STANDARD
+                    .decode(b64.trim())
+                    .ok()?;
+                let mut plain = super::win_dpapi::unprotect_bytes(&cipher).ok()?;
+                if plain.len() != 32 {
+                    plain.fill(0);
+                    return None;
+                }
+                let mut out = [0u8; 32];
+                out.copy_from_slice(&plain);
+                plain.fill(0);
+                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+                return Some((out, false));
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = b64;
+                return None;
+            }
+        }
+        decode_key_b64(trimmed).map(|k| (k, true))
     }
 
     fn try_read_os_keyring(account: &str) -> Option<[u8; 32]> {
@@ -507,21 +600,61 @@ mod aead_box {
                 std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
             }
         }
-        let encoded = base64::engine::general_purpose::STANDARD.encode(key);
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+        let encoded = {
+            #[cfg(windows)]
+            {
+                match super::win_dpapi::protect_bytes(key) {
+                    Ok(cipher) => format!(
+                        "{KEYFILE_DPAPI_PREFIX}{}",
+                        base64::engine::general_purpose::STANDARD.encode(cipher)
+                    ),
+                    Err(e) => {
+                        tracing::warn!(
+                            "Windows DPAPI wrapping of master.key failed ({e}); falling back to plain base64"
+                        );
+                        base64::engine::general_purpose::STANDARD.encode(key)
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                base64::engine::general_purpose::STANDARD.encode(key)
+            }
+        };
+        let fname = path
+            .file_name()
+            .and_then(|f| f.to_str())
+            .unwrap_or("master.key");
+        let tmp_path = path.with_file_name(format!(
+            "{fname}.tmp-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let write_res: Result<()> = (|| {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp_path)?;
+            writeln!(f, "{encoded}")?;
+            f.sync_all()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
         }
-        let mut f = opts.open(path)?;
-        writeln!(f, "{encoded}")?;
-        f.sync_all()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.into());
         }
         Ok(())
     }
@@ -538,29 +671,27 @@ mod aead_box {
         if let Ok(env_key) = std::env::var("HERMES_MASTER_KEY")
             && !env_key.trim().is_empty()
         {
-            let d = digest::digest(&digest::SHA256, env_key.trim().as_bytes());
-            let mut out = [0u8; 32];
-            out.copy_from_slice(d.as_ref());
-            return Ok(out);
+            return Ok(derive_env_master_key_v2(env_key.trim()));
         }
 
-        let keystore_path = isolated_keystore_path();
+        let _load_guard = KEY_LOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let anchor = keystore_anchor_root(&crate::StateDb::state_root_dir());
+        let keystore_path = isolated_keystore_path_for(&anchor);
         let legacy_path = legacy_master_key_path();
-        let account = format!(
-            "master-key-{}",
-            state_root_tag(&crate::StateDb::state_root_dir())
-        );
+        let account = format!("master-key-{}", state_root_tag(&anchor));
 
         // 1. Legacy-Migration: altes `<state_root>/.master.key` zuerst migrieren und sicher löschen.
         if legacy_path.is_file()
             && let Ok(raw) = std::fs::read_to_string(&legacy_path)
-            && let Some(legacy_key) = decode_key_b64(&raw)
+            && let Some((legacy_key, _)) = decode_key_file(&raw)
         {
             let stored_keyring = try_store_os_keyring(&account, &legacy_key);
             let stored_file = write_isolated_key_file(&keystore_path, &legacy_key).is_ok()
                 && std::fs::read_to_string(&keystore_path)
                     .ok()
-                    .and_then(|s| decode_key_b64(&s))
+                    .and_then(|s| decode_key_file(&s))
+                    .map(|(k, _)| k)
                     .as_ref()
                     == Some(&legacy_key);
             if stored_keyring || stored_file {
@@ -593,8 +724,16 @@ mod aead_box {
 
         // 4. Isolierte Keystore-Datei außerhalb von <state_root>.
         if let Ok(raw) = std::fs::read_to_string(&keystore_path)
-            && let Some(file_key) = decode_key_b64(&raw)
+            && let Some((file_key, is_legacy_plain)) = decode_key_file(&raw)
         {
+            #[cfg(windows)]
+            if is_legacy_plain
+                && let Err(e) = write_isolated_key_file(&keystore_path, &file_key)
+            {
+                tracing::warn!("Failed to upgrade legacy plaintext master.key to DPAPI: {e}");
+            }
+            #[cfg(not(windows))]
+            let _ = is_legacy_plain;
             let _ = try_store_os_keyring(&account, &file_key);
             KEY_CACHE
                 .lock()
@@ -603,7 +742,7 @@ mod aead_box {
             return Ok(file_key);
         }
 
-        // 5. Neuen 256-Bit-Key generieren: in OS-Keyring UND isoliertem Keystore (0o700/0o600) sichern,
+        // 5. Neuen 256-Bit-Key generieren: in OS-Keyring UND isoliertem Keystore (0o700/0o600 bzw. Windows DPAPI) sichern,
         // damit Wechsel zwischen Desktop-D-Bus und headless SSH/systemd keinen Split-Brain-Key erzeugen.
         let rng = SystemRandom::new();
         let mut key = [0u8; 32];
@@ -628,6 +767,18 @@ mod aead_box {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        *ENV_KEY_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn open_aead_payload(key_bytes: &[u8; 32], nonce_arr: [u8; 12], ct: &[u8]) -> Result<String> {
+        let unbound = UnboundKey::new(&CHACHA20_POLY1305, key_bytes)
+            .map_err(|_| anyhow!("Invalid AEAD key"))?;
+        let key = LessSafeKey::new(unbound);
+        let mut buf = ct.to_vec();
+        let plain = key
+            .open_in_place(Nonce::assume_unique_for_key(nonce_arr), Aad::empty(), &mut buf)
+            .map_err(|_| anyhow!("AEAD-Entschlüsselung fehlgeschlagen (falscher Key oder manipuliert)"))?;
+        String::from_utf8(plain.to_vec()).map_err(|e| anyhow!("AEAD-Klartext ist kein UTF-8: {e}"))
     }
 
     #[cfg_attr(windows, allow(dead_code))]
@@ -664,14 +815,42 @@ mod aead_box {
         let (nonce_bytes, ct) = blob.split_at(12);
         let mut nonce_arr = [0u8; 12];
         nonce_arr.copy_from_slice(nonce_bytes);
-        let unbound = UnboundKey::new(&CHACHA20_POLY1305, &key_bytes)
-            .map_err(|_| anyhow!("Invalid AEAD key"))?;
-        let key = LessSafeKey::new(unbound);
-        let mut buf = ct.to_vec();
-        let plain = key
-            .open_in_place(Nonce::assume_unique_for_key(nonce_arr), Aad::empty(), &mut buf)
-            .map_err(|_| anyhow!("AEAD-Entschlüsselung fehlgeschlagen (falscher Key oder manipuliert)"))?;
-        String::from_utf8(plain.to_vec()).map_err(|e| anyhow!("AEAD-Klartext ist kein UTF-8: {e}"))
+        match open_aead_payload(&key_bytes, nonce_arr, ct) {
+            Ok(plain) => Ok(plain),
+            Err(primary_err) => {
+                // Backward compatibility: pre-v0.5.9 HERMES_MASTER_KEY secrets used raw SHA-256
+                // instead of PBKDF2-HMAC-SHA256. Transparently fall back on decrypt only.
+                if let Ok(env_key) = std::env::var("HERMES_MASTER_KEY")
+                    && !env_key.trim().is_empty()
+                {
+                    let legacy_key = derive_env_master_key_legacy_sha256(env_key.trim());
+                    if let Ok(plain) = open_aead_payload(&legacy_key, nonce_arr, ct) {
+                        return Ok(plain);
+                    }
+                }
+                // Backward compatibility: pre-v0.5.9 Linux/macOS profiles launched via
+                // `RUSTY_HERMES_PROFILE` or scoped requests may have stored a key under
+                // the un-anchored `<home>/profiles/<name>` tag. Read-only fallback only.
+                let raw_root = crate::StateDb::state_root_dir();
+                let anchor_root = keystore_anchor_root(&raw_root);
+                if raw_root != anchor_root {
+                    let legacy_profile_ks = isolated_keystore_path_for(&raw_root);
+                    if let Ok(raw_ks) = std::fs::read_to_string(&legacy_profile_ks)
+                        && let Some((legacy_profile_key, _)) = decode_key_file(&raw_ks)
+                        && let Ok(plain) = open_aead_payload(&legacy_profile_key, nonce_arr, ct)
+                    {
+                        return Ok(plain);
+                    }
+                    let legacy_profile_account = format!("master-key-{}", state_root_tag(&raw_root));
+                    if let Some(legacy_kr_key) = try_read_os_keyring(&legacy_profile_account)
+                        && let Ok(plain) = open_aead_payload(&legacy_kr_key, nonce_arr, ct)
+                    {
+                        return Ok(plain);
+                    }
+                }
+                Err(primary_err)
+            }
+        }
     }
 }
 
@@ -890,5 +1069,172 @@ mod tests {
         assert!(!aead_box::verify_keyring_store_outcome(true, b"", &key, None));
         assert!(!aead_box::verify_keyring_store_outcome(true, b"", &key, Some(wrong)));
         assert!(!aead_box::verify_keyring_store_outcome(false, b"", &key, Some(key)));
+    }
+
+    #[test]
+    fn v059_hermes_master_key_uses_pbkdf2_with_legacy_sha256_decrypt_fallback() {
+        use base64::Engine;
+        use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
+
+        let _guard = TEST_AEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old_master = std::env::var_os("HERMES_MASTER_KEY");
+        let passphrase = "v059-test-master-passphrase";
+        unsafe {
+            std::env::set_var("HERMES_MASTER_KEY", passphrase);
+        }
+        aead_box::clear_cache_for_test();
+
+        // 1. Encrypt with legacy SHA-256 derived key and confirm transparent decrypt fallback.
+        let legacy_key = aead_box::derive_env_master_key_legacy_sha256(passphrase);
+        let unbound = UnboundKey::new(&CHACHA20_POLY1305, &legacy_key).unwrap();
+        let key = LessSafeKey::new(unbound);
+        let nonce_bytes = [9u8; 12];
+        let mut buf = b"legacy-sha256-secret".to_vec();
+        key.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::empty(),
+            &mut buf,
+        )
+        .unwrap();
+        let mut blob = nonce_bytes.to_vec();
+        blob.extend_from_slice(&buf);
+        let legacy_cipher = format!(
+            "{AEAD_PREFIX}{}",
+            base64::engine::general_purpose::STANDARD.encode(blob)
+        );
+        assert_eq!(unprotect_secret(&legacy_cipher).unwrap(), "legacy-sha256-secret");
+
+        // 2. Fresh encryption uses PBKDF2-HMAC-SHA256 (distinct from raw SHA-256) and round-trips.
+        let fresh_cipher = aead_box::protect("fresh-pbkdf2-secret").unwrap();
+        assert_eq!(unprotect_secret(&fresh_cipher).unwrap(), "fresh-pbkdf2-secret");
+        let raw_b64 = fresh_cipher.strip_prefix(AEAD_PREFIX).unwrap();
+        let fresh_blob = base64::engine::general_purpose::STANDARD
+            .decode(raw_b64)
+            .unwrap();
+        let (fn_bytes, fct) = fresh_blob.split_at(12);
+        let mut fn_arr = [0u8; 12];
+        fn_arr.copy_from_slice(fn_bytes);
+        let legacy_open_key = LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &legacy_key).unwrap());
+        let mut fct_buf = fct.to_vec();
+        assert!(
+            legacy_open_key
+                .open_in_place(Nonce::assume_unique_for_key(fn_arr), Aad::empty(), &mut fct_buf)
+                .is_err(),
+            "fresh PBKDF2 ciphertext must not decrypt under legacy raw SHA-256 key"
+        );
+
+        match old_master {
+            Some(v) => unsafe { std::env::set_var("HERMES_MASTER_KEY", v) },
+            None => unsafe { std::env::remove_var("HERMES_MASTER_KEY") },
+        }
+        aead_box::clear_cache_for_test();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn v059_windows_master_key_is_dpapi_wrapped_and_upgrades_legacy_plain() {
+        use base64::Engine;
+
+        let _guard = TEST_AEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let ks_file = tmp.path().join("dpapi-master.key");
+        let old_ks = std::env::var_os("HERMES_KEYSTORE_PATH");
+        let old_master = std::env::var_os("HERMES_MASTER_KEY");
+        unsafe {
+            std::env::set_var("HERMES_KEYSTORE_PATH", &ks_file);
+            std::env::remove_var("HERMES_MASTER_KEY");
+        }
+        aead_box::clear_cache_for_test();
+
+        // 1. Fresh master.key on Windows is stored with DPAPI: prefix.
+        let enc = aead_box::protect("dpapi-keyfile-secret").unwrap();
+        let raw_on_disk = std::fs::read_to_string(&ks_file).unwrap();
+        assert!(
+            raw_on_disk.trim().starts_with("DPAPI:"),
+            "Windows master.key must be DPAPI-wrapped, got: {raw_on_disk}"
+        );
+        aead_box::clear_cache_for_test();
+        assert_eq!(unprotect_secret(&enc).unwrap(), "dpapi-keyfile-secret");
+
+        // 2. Legacy plain base64 master.key still loads and automatically upgrades to DPAPI:.
+        let legacy_key = [0x33u8; 32];
+        let legacy_b64 = base64::engine::general_purpose::STANDARD.encode(legacy_key);
+        std::fs::write(&ks_file, format!("{legacy_b64}\n")).unwrap();
+        aead_box::clear_cache_for_test();
+        let enc2 = aead_box::protect("upgraded-secret").unwrap();
+        let upgraded_on_disk = std::fs::read_to_string(&ks_file).unwrap();
+        assert!(
+            upgraded_on_disk.trim().starts_with("DPAPI:"),
+            "legacy plaintext master.key must upgrade to DPAPI:, got: {upgraded_on_disk}"
+        );
+        assert!(!upgraded_on_disk.contains(&legacy_b64));
+        aead_box::clear_cache_for_test();
+        assert_eq!(unprotect_secret(&enc2).unwrap(), "upgraded-secret");
+
+        match old_ks {
+            Some(v) => unsafe { std::env::set_var("HERMES_KEYSTORE_PATH", v) },
+            None => unsafe { std::env::remove_var("HERMES_KEYSTORE_PATH") },
+        }
+        match old_master {
+            Some(v) => unsafe { std::env::set_var("HERMES_MASTER_KEY", v) },
+            None => unsafe { std::env::remove_var("HERMES_MASTER_KEY") },
+        }
+        aead_box::clear_cache_for_test();
+    }
+
+    #[test]
+    fn v059_aead_keystore_consistent_across_scoped_and_unscoped_profiles() {
+        let _guard = TEST_AEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let home_root = tmp.path().join("hermes-home");
+        let prof_db_path = home_root.join("profiles").join("beta").join("hermes.db");
+        std::fs::create_dir_all(prof_db_path.parent().unwrap()).unwrap();
+
+        let old_home = std::env::var_os("RUSTY_HERMES_HOME");
+        let old_prof = std::env::var_os("RUSTY_HERMES_PROFILE");
+        let old_master = std::env::var_os("HERMES_MASTER_KEY");
+        let old_ks = std::env::var_os("HERMES_KEYSTORE_PATH");
+        unsafe {
+            std::env::set_var("RUSTY_HERMES_HOME", &home_root);
+            std::env::remove_var("RUSTY_HERMES_PROFILE");
+            std::env::remove_var("HERMES_MASTER_KEY");
+            std::env::remove_var("HERMES_KEYSTORE_PATH");
+        }
+        aead_box::clear_cache_for_test();
+
+        let unscoped_ks = isolated_keystore_path();
+        let enc = aead_box::protect("profile-beta-secret-token").unwrap();
+        let prof_db = std::sync::Arc::new(
+            crate::StateDb::open_for_profile("beta", &prof_db_path).unwrap(),
+        );
+        let (scoped_ks, decrypted) = crate::sync_scope_profile_db(prof_db, || {
+            (isolated_keystore_path(), unprotect_secret(&enc).unwrap())
+        });
+        assert_eq!(scoped_ks, unscoped_ks);
+        assert!(
+            !scoped_ks.starts_with(&home_root),
+            "keystore {:?} must stay outside home_root {:?}",
+            scoped_ks,
+            home_root
+        );
+        assert_eq!(decrypted, "profile-beta-secret-token");
+
+        match old_home {
+            Some(v) => unsafe { std::env::set_var("RUSTY_HERMES_HOME", v) },
+            None => unsafe { std::env::remove_var("RUSTY_HERMES_HOME") },
+        }
+        match old_prof {
+            Some(v) => unsafe { std::env::set_var("RUSTY_HERMES_PROFILE", v) },
+            None => unsafe { std::env::remove_var("RUSTY_HERMES_PROFILE") },
+        }
+        match old_master {
+            Some(v) => unsafe { std::env::set_var("HERMES_MASTER_KEY", v) },
+            None => unsafe { std::env::remove_var("HERMES_MASTER_KEY") },
+        }
+        match old_ks {
+            Some(v) => unsafe { std::env::set_var("HERMES_KEYSTORE_PATH", v) },
+            None => unsafe { std::env::remove_var("HERMES_KEYSTORE_PATH") },
+        }
+        aead_box::clear_cache_for_test();
     }
 }

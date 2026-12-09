@@ -51,17 +51,33 @@ impl InferenceProvider {
         Self::new_with_timeout(base_url, api_key, 600)
     }
 
+    fn build_no_redirect_client(connect_secs: u64, idle_secs: u64) -> Client {
+        match Client::builder()
+            .connect_timeout(Duration::from_secs(connect_secs))
+            .read_timeout(Duration::from_secs(idle_secs))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+        {
+            Ok(c) => c,
+            Err(err) => {
+                tracing::error!(
+                    "InferenceProvider HTTP client build failed ({err}); falling back to minimal no-proxy, no-redirect client"
+                );
+                Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .expect("minimal no-redirect reqwest::Client must build")
+            }
+        }
+    }
+
     /// Create with an explicit idle-read timeout in seconds (and bounded connect timeout) so
     /// slow-but-active SSE streams are never killed mid-generation by a whole-request deadline.
     pub fn new_with_timeout(base_url: String, api_key: Option<String>, timeout_secs: u64) -> Self {
         let idle_secs = timeout_secs.max(1);
         let connect_secs = idle_secs.min(15);
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(connect_secs))
-            .read_timeout(Duration::from_secs(idle_secs))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_default();
+        let client = Self::build_no_redirect_client(connect_secs, idle_secs);
 
         Self {
             client,
@@ -1516,5 +1532,67 @@ impl InferenceProvider {
             finish_reason,
             usage,
         ))
+    }
+}
+
+#[cfg(test)]
+mod no_redirect_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn v059_provider_client_never_follows_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let leaked = Arc::new(AtomicBool::new(false));
+        let leaked_srv = Arc::clone(&leaked);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let flag = Arc::clone(&leaked_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let resp = if path == "/leaked" {
+                        flag.store(true, Ordering::SeqCst);
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    } else {
+                        "HTTP/1.1 302 Found\r\nLocation: /leaked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let provider = InferenceProvider::new_with_timeout(
+            format!("http://127.0.0.1:{port}"),
+            Some("sk-secret-token".to_string()),
+            10,
+        );
+        let resp = provider
+            .client
+            .get(format!("http://127.0.0.1:{port}/start"))
+            .bearer_auth("sk-secret-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+        assert!(
+            !leaked.load(Ordering::SeqCst),
+            "InferenceProvider client must never follow HTTP redirects"
+        );
     }
 }

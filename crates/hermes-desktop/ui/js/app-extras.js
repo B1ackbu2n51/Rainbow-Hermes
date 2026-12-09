@@ -1131,7 +1131,29 @@ function reloadActiveTabMessages(sessionId, opts) {
     }).catch(() => undefined);
 }
 
-// ── Subagenten-Matrix (Aufgaben/Rollen -> Profile & Toolset/Modell) ───────────
+// ── Subagenten-Matrix (Aufgaben/Rollen -> Profile, Toolset/Modell & Vererbung) ─
+const SUBAGENT_WORKSPACE_SCOPE_OPTS = [
+    ['inherit', 'Ordner: Wie Hauptchat'],
+    ['parent_cwd_only', 'Ordner: Nur Chat-CWD'],
+    ['readonly_parent', 'Ordner: Nur Lesen (Chat-CWD)'],
+];
+const SUBAGENT_SANDBOX_POLICY_OPTS = [
+    ['ask', 'Sandbox: 1× pro Chat fragen (Standard)'],
+    ['inherit', 'Sandbox: Erben (ohne Live-Lease)'],
+    ['strict_sandbox', 'Sandbox: Strikt erzwingen'],
+    ['inherit_live_lease', 'Sandbox: Live-PC-Lease miterben'],
+];
+const SUBAGENT_APPROVAL_POLICY_OPTS = [
+    ['inherit', 'Freigabe: Wie Hauptchat'],
+    ['ask_always', 'Freigabe: Immer im Hauptchat fragen'],
+    ['deny_mutating', 'Freigabe: Mutierend blockieren'],
+];
+
+function normalizeSubagentMatrixOption(val, allowedOpts, fallback) {
+    const clean = String(val || '').trim();
+    return allowedOpts.some(([key]) => key === clean) ? clean : fallback;
+}
+
 const DEFAULT_SUBAGENT_MATRIX = [
     {
         id: 'lesen',
@@ -1140,6 +1162,9 @@ const DEFAULT_SUBAGENT_MATRIX = [
         profile: '',
         model: '',
         toolset: 'readonly',
+        workspace_scope: 'inherit',
+        sandbox_policy: 'ask',
+        approval_policy: 'inherit',
         instructions: 'Lies relevante Dateien/Doku und liefere kompakte Fakten ohne Dateien zu verändern.',
     },
     {
@@ -1149,6 +1174,9 @@ const DEFAULT_SUBAGENT_MATRIX = [
         profile: '',
         model: '',
         toolset: 'readonly',
+        workspace_scope: 'inherit',
+        sandbox_policy: 'ask',
+        approval_policy: 'inherit',
         instructions: 'Untersuche die Ursache systematisch und benenne exakte Dateien, Zeilen und Zusammenhänge.',
     },
     {
@@ -1158,6 +1186,9 @@ const DEFAULT_SUBAGENT_MATRIX = [
         profile: '',
         model: '',
         toolset: 'coding',
+        workspace_scope: 'inherit',
+        sandbox_policy: 'ask',
+        approval_policy: 'inherit',
         instructions: 'Setze Änderungen sauber und minimal-invasiv um und prüfe sie per Test/Build.',
     },
     {
@@ -1167,6 +1198,9 @@ const DEFAULT_SUBAGENT_MATRIX = [
         profile: '',
         model: '',
         toolset: 'readonly',
+        workspace_scope: 'inherit',
+        sandbox_policy: 'ask',
+        approval_policy: 'inherit',
         instructions: 'Prüfe Änderungen kritisch auf Bugs, Edge-Cases und fehlende Tests.',
     },
 ];
@@ -1184,6 +1218,9 @@ function getSubagentMatrixRows() {
                     profile: String(r && r.profile || ''),
                     model: String(r && r.model || ''),
                     toolset: String(r && r.toolset || ''),
+                    workspace_scope: normalizeSubagentMatrixOption(r && r.workspace_scope, SUBAGENT_WORKSPACE_SCOPE_OPTS, 'inherit'),
+                    sandbox_policy: normalizeSubagentMatrixOption(r && r.sandbox_policy, SUBAGENT_SANDBOX_POLICY_OPTS, 'ask'),
+                    approval_policy: normalizeSubagentMatrixOption(r && r.approval_policy, SUBAGENT_APPROVAL_POLICY_OPTS, 'inherit'),
                     instructions: String(r && r.instructions || ''),
                 }));
             }
@@ -1219,6 +1256,9 @@ function collectSubagentMatrixFromDom(mountId) {
             profile: getVal('profile'),
             model: getVal('model'),
             toolset: getVal('toolset'),
+            workspace_scope: normalizeSubagentMatrixOption(getVal('workspace_scope'), SUBAGENT_WORKSPACE_SCOPE_OPTS, 'inherit'),
+            sandbox_policy: normalizeSubagentMatrixOption(getVal('sandbox_policy'), SUBAGENT_SANDBOX_POLICY_OPTS, 'ask'),
+            approval_policy: normalizeSubagentMatrixOption(getVal('approval_policy'), SUBAGENT_APPROVAL_POLICY_OPTS, 'inherit'),
             instructions: getVal('instructions'),
         });
     });
@@ -1234,6 +1274,9 @@ function addSubagentMatrixRow(mountId) {
         profile: '',
         model: '',
         toolset: 'readonly',
+        workspace_scope: 'inherit',
+        sandbox_policy: 'ask',
+        approval_policy: 'inherit',
         instructions: '',
     });
     window.__subagentMatrixDraft = rows;
@@ -1275,21 +1318,38 @@ function renderSubagentMatrix(mountId) {
     ];
 
     const rowsHtml = rows.map((r, idx) => {
+        const wsVal = normalizeSubagentMatrixOption(r.workspace_scope, SUBAGENT_WORKSPACE_SCOPE_OPTS, 'inherit');
+        const sbVal = normalizeSubagentMatrixOption(r.sandbox_policy, SUBAGENT_SANDBOX_POLICY_OPTS, 'ask');
+        const apVal = normalizeSubagentMatrixOption(r.approval_policy, SUBAGENT_APPROVAL_POLICY_OPTS, 'inherit');
         const profOptions = `<option value="">Aktuelles Profil (kein Wechsel)</option>` + profiles.map(p =>
             `<option value="${escapeHtml(p.name)}" ${r.profile === p.name ? 'selected' : ''}>${escapeHtml(p.is_default ? 'default (Standard)' : p.name)}</option>`
         ).join('');
         const tsOptions = toolsetOpts.map(([val, lbl]) =>
             `<option value="${escapeHtml(val)}" ${r.toolset === val ? 'selected' : ''}>${escapeHtml(lbl)}</option>`
         ).join('');
+        const wsOptions = SUBAGENT_WORKSPACE_SCOPE_OPTS.map(([val, lbl]) =>
+            `<option value="${escapeHtml(val)}" ${wsVal === val ? 'selected' : ''}>${escapeHtml(lbl)}</option>`
+        ).join('');
+        const sbOptions = SUBAGENT_SANDBOX_POLICY_OPTS.map(([val, lbl]) =>
+            `<option value="${escapeHtml(val)}" ${sbVal === val ? 'selected' : ''}>${escapeHtml(lbl)}</option>`
+        ).join('');
+        const apOptions = SUBAGENT_APPROVAL_POLICY_OPTS.map(([val, lbl]) =>
+            `<option value="${escapeHtml(val)}" ${apVal === val ? 'selected' : ''}>${escapeHtml(lbl)}</option>`
+        ).join('');
         return `
             <div class="subagent-matrix-row" data-matrix-idx="${idx}">
                 <input type="hidden" data-matrix-field="id" value="${escapeHtml(r.id || '')}">
-                <input type="text" class="input-text" data-matrix-field="task" value="${escapeHtml(r.task || '')}" placeholder="Aufgabe / Rolle">
-                <input type="text" class="input-text" data-matrix-field="keywords" value="${escapeHtml(r.keywords || '')}" placeholder="Keywords (kommagetrennt)">
-                <select class="input-select" data-matrix-field="profile">${profOptions}</select>
-                <input type="text" class="input-text" data-matrix-field="model" value="${escapeHtml(r.model || '')}" placeholder="Modell (leer = Profil)">
-                <select class="input-select" data-matrix-field="toolset">${tsOptions}</select>
+                <input type="text" class="input-text" data-matrix-field="task" value="${escapeHtml(r.task || '')}" placeholder="Aufgabe / Rolle" title="Aufgaben- oder Rollenname">
+                <input type="text" class="input-text" data-matrix-field="keywords" value="${escapeHtml(r.keywords || '')}" placeholder="Keywords (kommagetrennt)" title="Schlüsselwörter für automatisches Routing">
+                <select class="input-select" data-matrix-field="profile" title="Ziel-Profil für diese Rolle">${profOptions}</select>
+                <input type="text" class="input-text" data-matrix-field="model" value="${escapeHtml(r.model || '')}" placeholder="Modell (leer = Profil)" title="Optionales Modell-Override für diese Rolle">
+                <select class="input-select" data-matrix-field="toolset" title="Erlaubtes Toolset für diese Rolle">${tsOptions}</select>
                 <button type="button" class="btn-outline" style="padding:0.28rem 0.5rem;" data-mount-id="${escExtrasAttr(mountId)}" data-matrix-idx="${Number(idx)}" data-on-click="deleteSubagentMatrixRow(this.dataset.mountId, Number(this.dataset.matrixIdx))" title="Regel entfernen">🗑️</button>
+                <div class="subagent-matrix-policy-row">
+                    <select class="input-select subagent-matrix-policy-select" data-matrix-field="workspace_scope" title="Verzeichnisse: Legt fest, ob der Subagent alle Workspaces des Hauptchats erbt, nur den Chat-CWD sieht oder nur lesend zugreifen darf">${wsOptions}</select>
+                    <select class="input-select subagent-matrix-policy-select" data-matrix-field="sandbox_policy" title="Sandbox &amp; Lease: 1× pro Chat fragen (Standard) merkt deine Entscheidung für die laufende Session; alternativ direkt Sandbox erzwingen oder Live-PC-Lease miterben">${sbOptions}</select>
+                    <select class="input-select subagent-matrix-policy-select" data-matrix-field="approval_policy" title="Rechte-Abfrage: Steuert, ob Freigaben wie im Hauptchat gelten, immer im Hauptchat nachgefragt werden oder mutierende Tools blockiert sind">${apOptions}</select>
+                </div>
                 <input type="text" class="input-text subagent-matrix-row-inst" data-matrix-field="instructions" value="${escExtrasAttr(r.instructions || '')}" placeholder="Optionale Rollen-Anweisung für den Subagenten (z. B. Fokus, Ausgabeformat)...">
             </div>
         `;
@@ -1299,8 +1359,8 @@ function renderSubagentMatrix(mountId) {
         <div class="card">
             <div class="card-row" style="margin-bottom:0.75rem; flex-wrap:wrap; gap:0.55rem;">
                 <div class="card-info">
-                    <div class="card-label">🕸️ Subagenten-Matrix (Aufgaben → Profile, Modell &amp; Toolset)</div>
-                    <div class="card-hint">Verknüpft Aufgaben-Typen (z. B. Lesen, Analyse, Coding, Review) mit einem Profil (inkl. dessen <code>SOUL.md</code>/Modell) und Toolset. Der Master-Agent nutzt passende Rollen automatisch via <code>delegate_task</code>.</div>
+                    <div class="card-label">🕸️ Subagenten-Matrix (Aufgaben → Profile, Modell, Toolset &amp; Rechte-Vererbung)</div>
+                    <div class="card-hint">Verknüpft Aufgaben-Typen (z. B. Lesen, Analyse, Coding, Review) mit Profil, Modell, Toolset sowie Verzeichnis-, Sandbox-/Live-Lease- und Freigabe-Vererbung. Bei <code>Sandbox: 1× pro Chat fragen</code> wird beim ersten Subagenten gefragt und die Wahl als Session-Vorbelegung genutzt.</div>
                 </div>
                 <div style="display:flex; gap:0.4rem; flex-wrap:wrap;">
                     <button type="button" class="btn-outline" data-mount-id="${escExtrasAttr(mountId)}" data-on-click="addSubagentMatrixRow(this.dataset.mountId)">➕ Regel</button>

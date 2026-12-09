@@ -44,9 +44,9 @@ impl StateDb {
         Ok(())
     }
 
-    /// Fügt eine Nachricht zur Session hinzu
+    /// Fügt eine Nachricht transaktional zur Session hinzu (`BEGIN IMMEDIATE`: INSERT + Counter-UPDATE atomar).
     pub fn append_message(&self, session_id: &str, msg: &Message) -> Result<i64> {
-        let conn = self.conn.lock();
+        let mut conn = self.conn.lock();
         let role_str = match msg.role {
             Role::System => "system",
             Role::User => "user",
@@ -65,8 +65,11 @@ impl StateDb {
             .and_then(|att| serde_json::to_string(att).ok());
 
         let timestamp_sec = msg.timestamp.timestamp_millis() as f64 / 1000.0;
+        let added_tool_calls = msg.tool_calls.as_ref().map(|v| v.len() as i64).unwrap_or(0);
 
-        conn.execute(
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        tx.execute(
             r#"INSERT INTO messages (session_id, role, content, reasoning, tool_call_id, tool_calls, tool_name, attachments, timestamp, message_uid)
                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"#,
             params![
@@ -83,11 +86,10 @@ impl StateDb {
             ],
         )?;
 
-        let message_id = conn.last_insert_rowid();
-        let added_tool_calls = msg.tool_calls.as_ref().map(|v| v.len() as i64).unwrap_or(0);
+        let message_id = tx.last_insert_rowid();
 
-        // Session-Zähler aktualisieren
-        conn.execute(
+        // Session-Zähler atomar in derselben Transaktion aktualisieren
+        tx.execute(
             r#"UPDATE sessions SET 
                 message_count = message_count + 1,
                 tool_call_count = COALESCE(tool_call_count, 0) + ?3,
@@ -96,6 +98,7 @@ impl StateDb {
             params![session_id, timestamp_sec, added_tool_calls],
         )?;
 
+        tx.commit()?;
         Ok(message_id)
     }
 
@@ -889,5 +892,54 @@ impl StateDb {
             None,
         )?;
         Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod append_tx_tests {
+    use super::*;
+
+    #[test]
+    fn v059_append_message_rolls_back_insert_when_session_update_fails() {
+        let db = StateDb::open_in_memory().unwrap();
+        db.create_session("tx_s1", "test", None).unwrap();
+
+        // Install a trigger that aborts the sessions counter UPDATE to prove atomicity.
+        {
+            let conn = db.conn.lock();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_session_update
+                 BEFORE UPDATE ON sessions
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated crash on counter update');
+                 END;",
+            )
+            .unwrap();
+        }
+
+        let msg = Message {
+            id: "m_rollback".to_string(),
+            role: Role::User,
+            content: Some("must roll back".to_string()),
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        };
+
+        assert!(db.append_message("tx_s1", &msg).is_err());
+        assert!(
+            db.get_messages("tx_s1").unwrap().is_empty(),
+            "INSERT INTO messages must be rolled back when UPDATE sessions fails"
+        );
+        let sess = db
+            .list_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == "tx_s1")
+            .unwrap();
+        assert_eq!(sess.message_count, 0);
     }
 }

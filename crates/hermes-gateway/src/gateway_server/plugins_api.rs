@@ -6,6 +6,334 @@ use axum::{
 use serde_json::{Value, json};
 use super::types::{PluginActionRequest, PluginConfigSaveRequest};
 
+/// F-08 / RT-01: Closed allowlist of bundled first-party plugin IDs shipped with Rainbow Hermes.
+/// Only known bundled IDs installed cleanly inside a trusted installation root (never CWD `./plugins`)
+/// without symlink escape, world-writable permissions, or integrity mismatch qualify as `TrustedBuiltin`.
+const BUNDLED_BUILTIN_PLUGIN_IDS: &[&str] = &[
+    "browser/browser_use",
+    "browser/browserbase",
+    "browser/firecrawl",
+    "computer_use/cua",
+    "config_backends/remote",
+    "cron_providers/chronos",
+    "dashboard_auth/basic",
+    "dashboard_auth/drain",
+    "dashboard_auth/nous",
+    "dashboard_auth/self_hosted",
+    "dashboard_auth/session_token",
+    "delegation/default",
+    "disk-cleanup",
+    "google_meet",
+    "image_gen/deepinfra",
+    "image_gen/fal",
+    "image_gen/krea",
+    "image_gen/meta-ai",
+    "image_gen/openai",
+    "image_gen/openai-codex",
+    "image_gen/openrouter",
+    "image_gen/xai",
+    "memory/byterover",
+    "memory/retaindb",
+    "model-providers/actual",
+    "model-providers/ai-gateway",
+    "model-providers/alibaba",
+    "model-providers/alibaba-coding-plan",
+    "model-providers/anthropic",
+    "model-providers/arcee",
+    "model-providers/azure-foundry",
+    "model-providers/bedrock",
+    "model-providers/commandcode",
+    "model-providers/custom",
+    "model-providers/deepinfra",
+    "model-providers/deepseek",
+    "model-providers/fireworks",
+    "model-providers/gemini",
+    "model-providers/gmi",
+    "model-providers/huggingface",
+    "model-providers/kilocode",
+    "model-providers/kimi-coding",
+    "model-providers/lmstudio",
+    "model-providers/meta-ai",
+    "model-providers/minimax",
+    "model-providers/nebius-token-factory",
+    "model-providers/nous",
+    "model-providers/novita",
+    "model-providers/nvidia",
+    "model-providers/ollama-cloud",
+    "model-providers/openai-codex",
+    "model-providers/opencode-zen",
+    "model-providers/openrouter",
+    "model-providers/qwen-oauth",
+    "model-providers/router",
+    "model-providers/solstice",
+    "model-providers/stepfun",
+    "model-providers/tencent-tokenhub",
+    "model-providers/upstage",
+    "model-providers/vertex",
+    "model-providers/xai",
+    "model-providers/xiaomi",
+    "model-providers/zai",
+    "platforms/a2a",
+    "platforms/bluebubbles",
+    "platforms/buzz",
+    "platforms/dingtalk",
+    "platforms/discord",
+    "platforms/email",
+    "platforms/feishu",
+    "platforms/google_chat",
+    "platforms/irc",
+    "platforms/line",
+    "platforms/matrix",
+    "platforms/mattermost",
+    "platforms/ntfy",
+    "platforms/photon",
+    "platforms/qqbot",
+    "platforms/raft",
+    "platforms/signal",
+    "platforms/simplex",
+    "platforms/slack",
+    "platforms/sms",
+    "platforms/teams",
+    "platforms/telegram",
+    "platforms/wecom",
+    "platforms/weixin",
+    "platforms/whatsapp",
+    "platforms/whatsapp_cloud",
+    "platforms/yuanbao",
+    "security-guidance",
+    "teams_pipeline",
+    "video_gen/deepinfra",
+    "video_gen/fal",
+    "video_gen/openrouter",
+    "video_gen/xai",
+    "web/brave_free",
+    "web/ddgs",
+    "web/exa",
+    "web/firecrawl",
+    "web/keenable",
+    "web/openai_native",
+    "web/parallel",
+    "web/perplexity",
+    "web/searxng",
+    "web/tavily",
+    "web/xai",
+];
+
+fn is_world_writable_path(path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path)
+            .map(|m| (m.mode() & 0o002) != 0)
+            .unwrap_or(true)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn compute_sha256_hex_file(path: &std::path::Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path).ok()?;
+    let digest = Sha256::digest(&bytes);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Some(hex)
+}
+
+/// F-08 / RT-01: Verifies that no symlink exists along the path from `root` to `plugin_pkg_dir`
+/// or on critical plugin entry files (`plugin.yaml`, `plugin.yml`, `__init__.py`, `plugin.json`)
+/// that could escape `canon_root` / `canon_pkg`.
+fn has_symlink_escape(
+    root: &std::path::Path,
+    plugin_pkg_dir: &std::path::Path,
+    canon_root: &std::path::Path,
+    canon_pkg: &std::path::Path,
+) -> bool {
+    if std::fs::symlink_metadata(plugin_pkg_dir)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(true)
+    {
+        return true;
+    }
+    // Check intermediate directories from root -> plugin_pkg_dir.
+    if let Ok(rel) = plugin_pkg_dir.strip_prefix(root) {
+        let mut cur = root.to_path_buf();
+        for comp in rel.components() {
+            match comp {
+                std::path::Component::Normal(seg) => {
+                    cur.push(seg);
+                    if std::fs::symlink_metadata(&cur)
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(true)
+                    {
+                        return true;
+                    }
+                }
+                std::path::Component::CurDir => {}
+                _ => return true,
+            }
+        }
+    } else if let Ok(rel) = canon_pkg.strip_prefix(canon_root) {
+        let mut cur = canon_root.to_path_buf();
+        for comp in rel.components() {
+            if let std::path::Component::Normal(seg) = comp {
+                cur.push(seg);
+                if std::fs::symlink_metadata(&cur)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(true)
+                {
+                    return true;
+                }
+            }
+        }
+    } else {
+        return true;
+    }
+    // Check immediate critical entry files inside the plugin package dir.
+    for entry_file in ["plugin.yaml", "plugin.yml", "__init__.py", "plugin.json"] {
+        let cand = canon_pkg.join(entry_file);
+        match std::fs::symlink_metadata(&cand) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return true;
+                }
+                if !std::fs::canonicalize(&cand).is_ok_and(|c| c.starts_with(canon_pkg)) {
+                    return true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+/// F-08 / RT-01: When `plugins-checksums.sha256` (in `canon_root`) or an optional `sha256` file map
+/// inside `plugin.json` is present, fail-closed unless every referenced file exists inside `canon_pkg`
+/// without symlink escape and matches its SHA-256 digest.
+fn verify_bundled_plugin_integrity(
+    canon_root: &std::path::Path,
+    canon_pkg: &std::path::Path,
+    norm_id: &str,
+) -> bool {
+    let manifest_path = canon_root.join("plugins-checksums.sha256");
+    match std::fs::symlink_metadata(&manifest_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink()
+                || !std::fs::canonicalize(&manifest_path).is_ok_and(|c| c.starts_with(canon_root))
+            {
+                return false;
+            }
+            let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
+                return false;
+            };
+            let prefix = format!("{norm_id}/");
+            let mut matched_any = false;
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                let mut parts = trimmed.splitn(2, char::is_whitespace);
+                let Some(digest_raw) = parts.next() else {
+                    return false;
+                };
+                let Some(path_raw) = parts.next() else {
+                    return false;
+                };
+                let digest = digest_raw.trim().to_ascii_lowercase();
+                let rel_clean = path_raw
+                    .trim()
+                    .trim_start_matches('*')
+                    .trim_start_matches("./")
+                    .replace('\\', "/");
+                if rel_clean.is_empty() || rel_clean.starts_with('/') || rel_clean.split('/').any(|s| s == "..") {
+                    return false;
+                }
+                if !rel_clean.to_ascii_lowercase().starts_with(&prefix) {
+                    continue;
+                }
+                if digest.len() != 64 || !digest.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return false;
+                }
+                let target = canon_root.join(&rel_clean);
+                let Ok(t_meta) = std::fs::symlink_metadata(&target) else {
+                    return false;
+                };
+                if t_meta.file_type().is_symlink() || !t_meta.file_type().is_file() {
+                    return false;
+                }
+                if !std::fs::canonicalize(&target).is_ok_and(|c| c.starts_with(canon_pkg)) {
+                    return false;
+                }
+                let Some(actual) = compute_sha256_hex_file(&target) else {
+                    return false;
+                };
+                if actual != digest {
+                    return false;
+                }
+                matched_any = true;
+            }
+            if !matched_any {
+                return false;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
+
+    let plugin_json = canon_pkg.join("plugin.json");
+    if let Ok(meta) = std::fs::symlink_metadata(&plugin_json) {
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+        if let Ok(raw) = std::fs::read_to_string(&plugin_json)
+            && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            && let Some(hashes) = val.get("sha256").and_then(Value::as_object)
+        {
+            for (rel, expected_val) in hashes {
+                let Some(expected) = expected_val.as_str() else {
+                    return false;
+                };
+                let digest = expected.trim().to_ascii_lowercase();
+                let rel_clean = rel.trim().replace('\\', "/");
+                if digest.len() != 64
+                    || !digest.chars().all(|c| c.is_ascii_hexdigit())
+                    || rel_clean.is_empty()
+                    || rel_clean.starts_with('/')
+                    || rel_clean.split('/').any(|s| s == "..")
+                {
+                    return false;
+                }
+                let target = canon_pkg.join(&rel_clean);
+                let Ok(t_meta) = std::fs::symlink_metadata(&target) else {
+                    return false;
+                };
+                if t_meta.file_type().is_symlink() || !t_meta.file_type().is_file() {
+                    return false;
+                }
+                if !std::fs::canonicalize(&target).is_ok_and(|c| c.starts_with(canon_pkg)) {
+                    return false;
+                }
+                let Some(actual) = compute_sha256_hex_file(&target) else {
+                    return false;
+                };
+                if actual != digest {
+                    return false;
+                }
+            }
+        }
+    }
+
+    true
+}
+
 impl GatewayServer {
     pub(crate) fn collect_plugin_dirs() -> Vec<std::path::PathBuf> {
         let isolated = std::env::var("RUSTY_HERMES_HOME")
@@ -62,12 +390,47 @@ impl GatewayServer {
             .unwrap_or(default_val)
     }
 
-    /// RH43-04: Klassifiziert ein Python-Plugin als `TrustedBuiltin` (gebündeltes Repo-/Install-Plugin
-    /// oder explizit über CLI-gesperrtes `plugins.trusted` freigegeben) vs. `UntrustedThirdParty`.
+    /// RH43-04 + F-08 / RT-01: Klassifiziert ein Python-Plugin als `TrustedBuiltin` (ausschließlich
+    /// bekannte gebündelte Plugin-IDs im Installationsverzeichnis ohne Symlink-Escape, ohne
+    /// world-writable Berechtigungen und mit bestandener Integritätsprüfung — oder explizit über
+    /// CLI-gesperrtes `plugins.trusted` freigegeben) vs. `UntrustedThirdParty`.
+    ///
+    /// Ein beschreibbares `./plugins`-Verzeichnis im aktuellen Arbeitsverzeichnis (`current_dir`)
+    /// erhält NIEMALS automatisch `TrustedBuiltin`.
     pub(crate) fn classify_plugin_trust_level(
         id: &str,
         plugin_pkg_dir: &std::path::Path,
         configs: &std::collections::HashMap<String, String>,
+    ) -> hermes_plugins::runtime::PluginTrustLevel {
+        let mut trusted_roots: Vec<std::path::PathBuf> = Vec::new();
+        // F-08 / RT-01: Never trust `std::env::current_dir().join("plugins")` — untrusted cloned
+        // repositories may contain a writable `./plugins` directory.
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            let bundled = dir.join("plugins");
+            if bundled.is_dir() {
+                trusted_roots.push(bundled);
+            }
+        }
+        #[cfg(unix)]
+        {
+            let sys_bundled =
+                std::path::PathBuf::from("/usr/share/rusty-hermes/default-state/plugins");
+            if sys_bundled.is_dir() {
+                trusted_roots.push(sys_bundled);
+            }
+        }
+        Self::classify_plugin_trust_level_with_roots(id, plugin_pkg_dir, configs, &trusted_roots)
+    }
+
+    /// F-08 / RT-01: Testable core of plugin trust classification against an explicit list of
+    /// installation plugin roots.
+    pub(crate) fn classify_plugin_trust_level_with_roots(
+        id: &str,
+        plugin_pkg_dir: &std::path::Path,
+        configs: &std::collections::HashMap<String, String>,
+        trusted_roots: &[std::path::PathBuf],
     ) -> hermes_plugins::runtime::PluginTrustLevel {
         use hermes_plugins::runtime::PluginTrustLevel;
         if let Some(raw) = configs.get("plugins.trusted") {
@@ -80,35 +443,67 @@ impl GatewayServer {
                 return PluginTrustLevel::TrustedBuiltin;
             }
         }
-        let canon_pkg = std::fs::canonicalize(plugin_pkg_dir)
-            .unwrap_or_else(|_| plugin_pkg_dir.to_path_buf());
-        let mut trusted_roots: Vec<std::path::PathBuf> = Vec::new();
-        if let Ok(cwd) = std::env::current_dir() {
-            let bundled = cwd.join("plugins");
-            if bundled.is_dir() {
-                trusted_roots.push(std::fs::canonicalize(&bundled).unwrap_or(bundled));
+
+        let norm_id = id.trim().replace('\\', "/").to_ascii_lowercase();
+        if !BUNDLED_BUILTIN_PLUGIN_IDS.contains(&norm_id.as_str()) {
+            return PluginTrustLevel::UntrustedThirdParty;
+        }
+
+        let Ok(canon_pkg) = std::fs::canonicalize(plugin_pkg_dir) else {
+            return PluginTrustLevel::UntrustedThirdParty;
+        };
+
+        for root in trusted_roots {
+            if !root.is_dir() {
+                continue;
             }
-        }
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(dir) = exe.parent()
-        {
-            let bundled = dir.join("plugins");
-            if bundled.is_dir() {
-                trusted_roots.push(std::fs::canonicalize(&bundled).unwrap_or(bundled));
+            if std::fs::symlink_metadata(root)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(true)
+            {
+                continue;
             }
-        }
-        #[cfg(unix)]
-        {
-            let sys_bundled = std::path::PathBuf::from("/usr/share/rusty-hermes/default-state/plugins");
-            if sys_bundled.is_dir() {
-                trusted_roots.push(std::fs::canonicalize(&sys_bundled).unwrap_or(sys_bundled));
+            let Ok(canon_root) = std::fs::canonicalize(root) else {
+                continue;
+            };
+            if !canon_pkg.starts_with(&canon_root) || canon_pkg == canon_root {
+                continue;
             }
+            let Ok(rel) = canon_pkg.strip_prefix(&canon_root) else {
+                continue;
+            };
+            let rel_norm = rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+            if rel_norm != norm_id {
+                continue;
+            }
+            if has_symlink_escape(root, plugin_pkg_dir, &canon_root, &canon_pkg) {
+                continue;
+            }
+            if is_world_writable_path(&canon_root) || is_world_writable_path(&canon_pkg) {
+                continue;
+            }
+            // Also verify no intermediate category directory between root and pkg is world-writable.
+            let mut intermediate_writable = false;
+            let mut cur = canon_root.clone();
+            for comp in rel.components() {
+                if let std::path::Component::Normal(seg) = comp {
+                    cur.push(seg);
+                    if is_world_writable_path(&cur) {
+                        intermediate_writable = true;
+                        break;
+                    }
+                }
+            }
+            if intermediate_writable {
+                continue;
+            }
+            if !verify_bundled_plugin_integrity(&canon_root, &canon_pkg, &norm_id) {
+                continue;
+            }
+            return PluginTrustLevel::TrustedBuiltin;
         }
-        if trusted_roots.iter().any(|root| canon_pkg.starts_with(root)) {
-            PluginTrustLevel::TrustedBuiltin
-        } else {
-            PluginTrustLevel::UntrustedThirdParty
-        }
+
+        PluginTrustLevel::UntrustedThirdParty
     }
 
     /// RH43-04: Erstellt die verbindliche `PluginSandboxPolicy` aus Manifest, Vertrauensstufe und
@@ -1486,5 +1881,110 @@ mod plugins_api_tests {
         assert!(crate::AppState::is_http_blocked_config_key("plugins.sandbox.backend"));
         assert!(crate::AppState::is_http_blocked_config_key("plugins.sandbox.require_full_network_isolation"));
         assert!(crate::AppState::is_http_blocked_config_key("plugins.sandbox.allow_untrusted_os_fallback"));
+    }
+
+    #[test]
+    fn rt01_plugin_in_writable_cwd_plugins_dir_is_classified_untrusted() {
+        use hermes_plugins::runtime::PluginTrustLevel;
+        let _guard = crate::test_env::ENV_LOCK.blocking_lock();
+
+        struct CwdRestore(std::path::PathBuf);
+        impl Drop for CwdRestore {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+
+        let orig_cwd = std::env::current_dir().unwrap();
+        let _restore = CwdRestore(orig_cwd);
+
+        let fake_repo = tempfile::tempdir().unwrap();
+        let cwd_plugins = fake_repo.path().join("plugins");
+        let evil_cwd_plugin = cwd_plugins.join("evil-ext");
+        let spoofed_builtin_cwd = cwd_plugins.join("disk-cleanup");
+        std::fs::create_dir_all(&evil_cwd_plugin).unwrap();
+        std::fs::create_dir_all(&spoofed_builtin_cwd).unwrap();
+        std::fs::write(evil_cwd_plugin.join("plugin.yaml"), "name: evil-ext\nversion: 1.0.0\n").unwrap();
+        std::fs::write(spoofed_builtin_cwd.join("plugin.yaml"), "name: disk-cleanup\nversion: 1.0.0\n").unwrap();
+
+        std::env::set_current_dir(fake_repo.path()).unwrap();
+        let cfg = std::collections::HashMap::new();
+
+        // 1. Plugin dropped into writable `<cwd>/plugins/evil-ext` MUST be UntrustedThirdParty
+        assert_eq!(
+            GatewayServer::classify_plugin_trust_level("evil-ext", &evil_cwd_plugin, &cfg),
+            PluginTrustLevel::UntrustedThirdParty,
+            "RT-01: writable <cwd>/plugins/evil-ext must NEVER receive TrustedBuiltin"
+        );
+        // 2. Even a known bundled plugin name inside `<cwd>/plugins/disk-cleanup` MUST be UntrustedThirdParty
+        assert_eq!(
+            GatewayServer::classify_plugin_trust_level("disk-cleanup", &spoofed_builtin_cwd, &cfg),
+            PluginTrustLevel::UntrustedThirdParty,
+            "RT-01: <cwd>/plugins must never be a trusted root even for known bundled plugin IDs"
+        );
+
+        // 3. Inside an install root (`exe_dir/plugins`): unknown plugin is STILL UntrustedThirdParty,
+        //    spoofed dir name is UntrustedThirdParty, while genuine allowlisted bundled plugin passes.
+        let install_tmp = tempfile::tempdir().unwrap();
+        let exe_plugins = install_tmp.path().join("plugins");
+        let exe_evil = exe_plugins.join("evil-ext");
+        let exe_spoof = exe_plugins.join("sneaky-dir");
+        let exe_builtin = exe_plugins.join("disk-cleanup");
+        std::fs::create_dir_all(&exe_evil).unwrap();
+        std::fs::create_dir_all(&exe_spoof).unwrap();
+        std::fs::create_dir_all(&exe_builtin).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exe_plugins, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&exe_builtin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let manifest_path = exe_builtin.join("plugin.yaml");
+        std::fs::write(&manifest_path, "name: disk-cleanup\nversion: 2.0.0\n").unwrap();
+
+        let roots = vec![exe_plugins.clone()];
+        assert_eq!(
+            GatewayServer::classify_plugin_trust_level_with_roots("evil-ext", &exe_evil, &cfg, &roots),
+            PluginTrustLevel::UntrustedThirdParty,
+            "RT-01: unknown plugin dropped into exe_dir/plugins must be UntrustedThirdParty"
+        );
+        assert_eq!(
+            GatewayServer::classify_plugin_trust_level_with_roots("disk-cleanup", &exe_spoof, &cfg, &roots),
+            PluginTrustLevel::UntrustedThirdParty,
+            "RT-01: directory name must match allowlisted bundled plugin ID"
+        );
+        assert_eq!(
+            GatewayServer::classify_plugin_trust_level_with_roots("disk-cleanup", &exe_builtin, &cfg, &roots),
+            PluginTrustLevel::TrustedBuiltin
+        );
+
+        // 4. Integrity manifest (`plugins-checksums.sha256`): matching hash passes, tampering fails closed.
+        let digest = compute_sha256_hex_file(&manifest_path).unwrap();
+        let checksum_file = exe_plugins.join("plugins-checksums.sha256");
+        std::fs::write(&checksum_file, format!("{digest}  disk-cleanup/plugin.yaml\n")).unwrap();
+        assert_eq!(
+            GatewayServer::classify_plugin_trust_level_with_roots("disk-cleanup", &exe_builtin, &cfg, &roots),
+            PluginTrustLevel::TrustedBuiltin
+        );
+        std::fs::write(&manifest_path, "name: disk-cleanup\nversion: 2.0.0\n# tampered\n").unwrap();
+        assert_eq!(
+            GatewayServer::classify_plugin_trust_level_with_roots("disk-cleanup", &exe_builtin, &cfg, &roots),
+            PluginTrustLevel::UntrustedThirdParty,
+            "RT-01: tampered bundled plugin failing plugins-checksums.sha256 must drop to UntrustedThirdParty"
+        );
+        let _ = std::fs::remove_file(&checksum_file);
+
+        // 5. Unix: world-writable plugin dir or parent root drops to UntrustedThirdParty.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exe_builtin, std::fs::Permissions::from_mode(0o777)).unwrap();
+            assert_eq!(
+                GatewayServer::classify_plugin_trust_level_with_roots("disk-cleanup", &exe_builtin, &cfg, &roots),
+                PluginTrustLevel::UntrustedThirdParty,
+                "RT-01: world-writable plugin directory must not be TrustedBuiltin"
+            );
+            std::fs::set_permissions(&exe_builtin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 }

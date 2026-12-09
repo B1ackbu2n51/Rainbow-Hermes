@@ -365,8 +365,11 @@ impl StateDb {
             .ok()
             .flatten()
             .is_none()
+            && let Err(e) = db.migrate_secrets_encryption(true)
         {
-            let _ = db.migrate_secrets_encryption(true);
+            tracing::warn!(
+                "Automatische Aktivierung der Secret-Verschlüsselung fehlgeschlagen: {e}"
+            );
         }
 
         // Auto-Import aus lokaler hermes/state.db falls die Datenbank leer ist (nur Default-Profil)
@@ -419,8 +422,11 @@ impl StateDb {
             .ok()
             .flatten()
             .is_none()
+            && let Err(e) = db.migrate_secrets_encryption(true)
         {
-            let _ = db.migrate_secrets_encryption(true);
+            tracing::warn!(
+                "Automatische Aktivierung der Secret-Verschlüsselung fehlgeschlagen: {e}"
+            );
         }
         Ok(db)
     }

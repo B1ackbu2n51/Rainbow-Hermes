@@ -427,9 +427,84 @@ pub fn detect_code_token_degeneration(path: &str, content: &str) -> Option<Strin
 
 // ─────────────────────────────── patch_file ───────────────────────────────
 
+/// Schreibt Text atomar über eine temporäre Datei im selben Verzeichnis + `sync_all` + `rename`
+/// (verhindert halbgeschriebene/korrupte Dateien bei Absturz; Rust `std::fs::rename` nutzt unter
+/// Windows `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` und ersetzt bestehende Ziele atomar).
+fn atomic_write_text(path: &Path, content: &str) -> Result<()> {
+    use std::io::Write as _;
+
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp_path = dir.join(format!(
+        ".hermes-patch-tmp-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+
+    let write_res: std::io::Result<()> = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(anyhow::Error::from(e))
+            .with_context(|| format!("Schreiben fehlgeschlagen: {}", path.display()));
+    }
+
+    #[cfg(unix)]
+    if let Ok(meta) = std::fs::metadata(path) {
+        let _ = std::fs::set_permissions(&tmp_path, meta.permissions());
+    }
+
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(anyhow::Error::from(e))
+            .with_context(|| format!("Schreiben fehlgeschlagen: {}", path.display()));
+    }
+    Ok(())
+}
+
 /// Normalisiert eine Zeile: trimmen + interne Whitespace-Läufe zu einem Leerzeichen.
 fn normalize_line(line: &str) -> String {
     line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Wie [`patch_file`], aber mit expliziter [`GuardrailConfig`] (`write_allowed`-Prüfung
+/// sowie relative Pfadauflösung gegen `guard.project_dir`).
+pub fn patch_file_with_guardrails(
+    path: &str,
+    old_string: &str,
+    new_string: &str,
+    replace_all: bool,
+    guard: &crate::guardrails::GuardrailConfig,
+) -> Result<String> {
+    let trimmed = path.trim();
+    guard
+        .write_allowed(trimmed)
+        .map_err(|e| anyhow!("{e}"))?;
+    let resolved: std::path::PathBuf = if !trimmed.is_empty()
+        && !Path::new(trimmed).is_absolute()
+        && !trimmed.starts_with('/')
+        && !trimmed.starts_with('\\')
+        && !(trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':')
+    {
+        if let Some(ref proj) = guard.project_dir {
+            Path::new(proj).join(trimmed)
+        } else {
+            std::path::PathBuf::from(trimmed)
+        }
+    } else {
+        std::path::PathBuf::from(trimmed)
+    };
+    let resolved_str = resolved.to_string_lossy();
+    patch_file(&resolved_str, old_string, new_string, replace_all)
 }
 
 /// Phase 1: Fuzzy Find-&-Replace in einer Datei.
@@ -480,8 +555,7 @@ pub fn patch_file(
             ));
         }
         let replaced = content.replace(matched_old.as_str(), &new_normalized);
-        std::fs::write(path, &replaced)
-            .with_context(|| format!("Schreiben fehlgeschlagen: {}", path))?;
+        atomic_write_text(Path::new(path), &replaced)?;
         return Ok(format!(
             "Patch erfolgreich: {} Stelle(n) ersetzt in '{}'",
             if replace_all {
@@ -580,8 +654,7 @@ pub fn patch_file(
         }
     }
 
-    std::fs::write(path, &new_content)
-        .with_context(|| format!("Schreiben fehlgeschlagen: {}", path))?;
+    atomic_write_text(Path::new(path), &new_content)?;
     Ok(format!(
         "Patch erfolgreich (fuzzy-Match): {} Stelle(n) ersetzt in '{}'",
         matches.len(),
@@ -879,5 +952,58 @@ mod tests {
             detect_code_token_degeneration("demo.py", "x = 2 ** 3\n# *** comment\n"),
             None
         );
+    }
+
+    #[test]
+    fn v059_patch_file_atomic_write_and_guardrails() {
+        let root = temp_dir();
+        let proj = root.join("proj");
+        std::fs::create_dir_all(proj.join("sub")).unwrap();
+        let file = proj.join("sub").join("app.txt");
+        std::fs::write(&file, "alpha\n  beta   spaced  \ngamma\n").unwrap();
+
+        let mut cfg_map = std::collections::HashMap::new();
+        cfg_map.insert("permissions.sandbox_mode".into(), "project".into());
+        cfg_map.insert("terminal.cwd".into(), proj.to_string_lossy().into_owned());
+        let guard = crate::guardrails::GuardrailConfig::from_configs(&cfg_map);
+
+        // Relative path inside project_dir succeeds (exact + fuzzy) and leaves no temp files
+        let out1 =
+            patch_file_with_guardrails("sub/app.txt", "alpha", "ALPHA", false, &guard).unwrap();
+        assert!(out1.contains("Patch erfolgreich"), "{out1}");
+        let out2 =
+            patch_file_with_guardrails("sub/app.txt", "beta spaced", "BETA", false, &guard)
+                .unwrap();
+        assert!(out2.contains("fuzzy"), "{out2}");
+        let final_body = std::fs::read_to_string(&file).unwrap();
+        assert!(final_body.contains("ALPHA"), "{final_body}");
+        assert!(final_body.contains("BETA"), "{final_body}");
+        assert!(final_body.contains("gamma"), "{final_body}");
+
+        let leftovers: Vec<_> = std::fs::read_dir(proj.join("sub"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".hermes-patch-tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp files may remain: {leftovers:?}");
+
+        // Blocked path and outside-sandbox path fail closed before disk I/O
+        let blocked = patch_file_with_guardrails("/home/alice/.ssh/config", "a", "b", false, &guard)
+            .unwrap_err();
+        assert!(blocked.to_string().contains("gesperrt"), "{blocked}");
+
+        let outside_path = if cfg!(windows) {
+            r"C:\Windows\System32\drivers\etc\hosts"
+        } else {
+            "/etc/hosts"
+        };
+        let outside =
+            patch_file_with_guardrails(outside_path, "a", "b", false, &guard).unwrap_err();
+        assert!(
+            outside.to_string().contains("blockiert") || outside.to_string().contains("gesperrt"),
+            "{outside}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

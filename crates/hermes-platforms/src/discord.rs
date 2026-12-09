@@ -24,6 +24,39 @@ const DISCORD_INTENTS: u32 = (1u32 << 9) | (1u32 << 12) | (1u32 << 15);
 type WsConn =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+/// Persistenter Gateway-Session-Zustand über Reconnects hinweg (op 6 RESUME).
+#[derive(Debug, Clone)]
+struct GatewaySessionState {
+    session_id: Option<String>,
+    resume_gateway_url: Option<String>,
+    last_seq: i64,
+}
+
+impl Default for GatewaySessionState {
+    fn default() -> Self {
+        Self {
+            session_id: None,
+            resume_gateway_url: None,
+            last_seq: -1,
+        }
+    }
+}
+
+impl GatewaySessionState {
+    fn clear(&mut self) {
+        self.session_id = None;
+        self.resume_gateway_url = None;
+        self.last_seq = -1;
+    }
+
+    fn can_resume(&self) -> bool {
+        self.session_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && self.last_seq >= 0
+    }
+}
+
 pub struct DiscordAdapter {
     client: reqwest::Client,
     api_base: String,
@@ -107,25 +140,74 @@ impl DiscordAdapter {
         Err("Timeout beim Warten auf Discord-HELLO".to_string())
     }
 
-    /// Ein kompletter Gateway-Verbindungszyklus (bis Disconnect).
+    /// Baut den Gateway-Handshake: `op: 6` (RESUME) bei gültiger Session + `last_seq >= 0`,
+    /// sonst `op: 2` (IDENTIFY).
+    fn build_handshake_payload(&self, state: &GatewaySessionState) -> Value {
+        if let Some(sid) = state
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && state.last_seq >= 0
+        {
+            json!({
+                "op": 6,
+                "d": {
+                    "token": self.bot_token,
+                    "session_id": sid,
+                    "seq": state.last_seq
+                }
+            })
+        } else {
+            json!({
+                "op": 2,
+                "d": {
+                    "token": self.bot_token,
+                    "intents": DISCORD_INTENTS,
+                    "properties": { "os": "windows", "browser": "hermes-rust", "device": "hermes-rust" }
+                }
+            })
+        }
+    }
+
+    #[cfg(test)]
     async fn run_once(
         &self,
         url: &str,
         inbound: tokio::sync::mpsc::UnboundedSender<PlatformMessage>,
     ) -> Result<(), String> {
+        let mut state = GatewaySessionState::default();
+        self.run_once_with_state(url, inbound, &mut state).await
+    }
+
+    /// Ein kompletter Gateway-Verbindungszyklus (bis Disconnect), mit Session-Resume-Tracking.
+    async fn run_once_with_state(
+        &self,
+        url: &str,
+        inbound: tokio::sync::mpsc::UnboundedSender<PlatformMessage>,
+        state: &mut GatewaySessionState,
+    ) -> Result<(), String> {
         // 1. WS-Verbindung
-        let ws = tokio::time::timeout(
+        let ws = match tokio::time::timeout(
             Duration::from_secs(15),
             tokio_tungstenite::connect_async(url),
         )
         .await
-        .map_err(|_| "Discord-WS-Connect-Timeout".to_string())?
-        .map_err(|e| e.to_string())?
-        .0;
+        {
+            Ok(Ok((ws, _))) => ws,
+            Ok(Err(e)) => {
+                state.resume_gateway_url = None;
+                return Err(e.to_string());
+            }
+            Err(_) => {
+                state.resume_gateway_url = None;
+                return Err("Discord-WS-Connect-Timeout".to_string());
+            }
+        };
         let (ws_tx, mut ws_rx) = ws.split();
 
         // 2. Outbound-Queue: ein Writer-Task besitzt den Sink (SplitSink ist nicht Clone),
-        //    Heartbeat und IDENTIFY senden über denselben Kanal.
+        //    Heartbeat und IDENTIFY/RESUME senden über denselben Kanal.
         let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
         let writer_task = tokio::spawn(async move {
             let mut ws_tx = ws_tx;
@@ -145,20 +227,12 @@ impl DiscordAdapter {
         let hello = Self::wait_for_op(&mut ws_rx, 10).await?;
         let heartbeat_ms = hello["d"]["heartbeat_interval"].as_u64().unwrap_or(41250);
 
-        // 4. IDENTIFY (op 2)
-        out_tx
-            .send(json!({
-                "op": 2,
-                "d": {
-                    "token": self.bot_token,
-                    "intents": DISCORD_INTENTS,
-                    "properties": { "os": "windows", "browser": "hermes-rust", "device": "hermes-rust" }
-                }
-            }))
-            .map_err(|e| e.to_string())?;
+        // 4. RESUME (op 6) bei bestehender Session + seq >= 0, sonst IDENTIFY (op 2)
+        let handshake = self.build_handshake_payload(state);
+        out_tx.send(handshake).map_err(|e| e.to_string())?;
 
-        // 5. Heartbeat-Task mit Sequence-Tracking (`s` für Heartbeat op 1)
-        let last_seq = Arc::new(AtomicI64::new(-1));
+        // 5. Heartbeat-Task mit Sequence-Tracking (`s` für Heartbeat op 1 & RESUME op 6)
+        let last_seq = Arc::new(AtomicI64::new(state.last_seq));
         let last_seq_hb = Arc::clone(&last_seq);
         let hb_tx = out_tx.clone();
         let heartbeat_task = tokio::spawn(async move {
@@ -174,6 +248,7 @@ impl DiscordAdapter {
         });
 
         // 6. Message-Loop bis Close / Reconnect (op 7) / Invalid Session (op 9)
+        let mut invalidated = false;
         while let Some(result) = ws_rx.next().await {
             match result {
                 Ok(WsMessage::Text(text)) => {
@@ -187,12 +262,48 @@ impl DiscordAdapter {
                                 let d = if s >= 0 { json!(s) } else { Value::Null };
                                 let _ = out_tx.send(json!({ "op": 1, "d": d }));
                             }
-                            Some(7) | Some(9) => {
-                                tracing::info!("discord Gateway Reconnect/InvalidSession (op {:?})", v["op"].as_u64());
+                            Some(7) => {
+                                tracing::info!(
+                                    "discord Gateway Reconnect (op 7) — versuche Session-Resume"
+                                );
+                                break;
+                            }
+                            Some(9) => {
+                                let resumable = v["d"].as_bool().unwrap_or(false);
+                                tracing::info!(
+                                    "discord Gateway InvalidSession (op 9, resumable={resumable})"
+                                );
+                                if !resumable {
+                                    state.clear();
+                                    invalidated = true;
+                                }
                                 break;
                             }
                             _ => {
-                                if v["t"] == "MESSAGE_CREATE"
+                                if v["t"] == "READY" {
+                                    if let Some(sid) = v["d"]["session_id"]
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        state.session_id = Some(sid.to_string());
+                                    }
+                                    if let Some(rurl) = v["d"]["resume_gateway_url"]
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        let normalized = if rurl.contains('?') {
+                                            rurl.to_string()
+                                        } else {
+                                            format!(
+                                                "{}/?v=10&encoding=json",
+                                                rurl.trim_end_matches('/')
+                                            )
+                                        };
+                                        state.resume_gateway_url = Some(normalized);
+                                    }
+                                } else if v["t"] == "MESSAGE_CREATE"
                                     && let Some(pm) = Self::normalize_message(&v["d"])
                                 {
                                     let _ = inbound.send(pm);
@@ -202,7 +313,7 @@ impl DiscordAdapter {
                     }
                 }
                 Ok(WsMessage::Close(_)) => break,
-                Ok(_) => {} // Heartbeat-Ack (op 11), READY — nichts zu tun
+                Ok(_) => {} // Heartbeat-Ack (op 11) — nichts zu tun
                 Err(e) => {
                     tracing::warn!("discord WS-Fehler: {}", e);
                     break;
@@ -210,6 +321,9 @@ impl DiscordAdapter {
             }
         }
 
+        if !invalidated {
+            state.last_seq = last_seq.load(Ordering::Relaxed);
+        }
         heartbeat_task.abort();
         writer_task.abort();
         Ok(())
@@ -239,32 +353,42 @@ impl PlatformAdapter for DiscordAdapter {
 
     async fn run(self: Arc<Self>, inbound: tokio::sync::mpsc::UnboundedSender<PlatformMessage>) {
         let mut backoff_secs = 1u64;
+        let mut session_state = GatewaySessionState::default();
         loop {
-            // Gateway-URL auflösen (Override für Tests/Proxies)
+            // Gateway-URL auflösen (Override für Tests/Proxies, sonst resume_gateway_url oder /gateway/bot)
             let url = match &self.gateway_url_override {
                 Some(u) => u.clone(),
                 None => {
-                    let resp: Value = match self
-                        .client
-                        .get(format!("{}/gateway/bot", self.api_base))
-                        .header("Authorization", self.auth_header())
-                        .send()
-                        .await
+                    if session_state.can_resume()
+                        && let Some(resume_url) = session_state.resume_gateway_url.clone()
                     {
-                        Ok(r) => r.json().await.unwrap_or_else(|_| json!({})),
-                        Err(e) => {
-                            tracing::warn!("discord gateway/bot nicht erreichbar: {}", e);
-                            json!({})
-                        }
-                    };
-                    resp["url"]
-                        .as_str()
-                        .unwrap_or("wss://gateway.discord.gg/?v=10&encoding=json")
-                        .to_string()
+                        resume_url
+                    } else {
+                        let resp: Value = match self
+                            .client
+                            .get(format!("{}/gateway/bot", self.api_base))
+                            .header("Authorization", self.auth_header())
+                            .send()
+                            .await
+                        {
+                            Ok(r) => r.json().await.unwrap_or_else(|_| json!({})),
+                            Err(e) => {
+                                tracing::warn!("discord gateway/bot nicht erreichbar: {}", e);
+                                json!({})
+                            }
+                        };
+                        resp["url"]
+                            .as_str()
+                            .unwrap_or("wss://gateway.discord.gg/?v=10&encoding=json")
+                            .to_string()
+                    }
                 }
             };
 
-            match self.run_once(&url, inbound.clone()).await {
+            match self
+                .run_once_with_state(&url, inbound.clone(), &mut session_state)
+                .await
+            {
                 Ok(()) => backoff_secs = 1, // sauber beendet → sofort neu verbinden
                 Err(e) => {
                     tracing::warn!(
@@ -567,5 +691,131 @@ mod tests {
         let (in_tx, _in_rx) = tokio::sync::mpsc::unbounded_channel();
         let ws_adapter = DiscordAdapter::new("tok-123", None, Some(&format!("ws://127.0.0.1:{ws_port}")));
         ws_adapter.run_once(&format!("ws://127.0.0.1:{ws_port}"), in_tx).await.unwrap();
+    }
+
+    #[test]
+    fn v059_build_handshake_payload_identify_vs_resume() {
+        let adapter = DiscordAdapter::new("bot-tok", None, None);
+        let mut state = GatewaySessionState::default();
+
+        // Fresh state -> op 2 IDENTIFY
+        let identify = adapter.build_handshake_payload(&state);
+        assert_eq!(identify["op"], 2);
+        assert_eq!(identify["d"]["token"], "bot-tok");
+        assert_eq!(identify["d"]["intents"], DISCORD_INTENTS);
+
+        // Session ID without valid sequence (< 0) still uses IDENTIFY
+        state.session_id = Some("sess-42".to_string());
+        assert_eq!(adapter.build_handshake_payload(&state)["op"], 2);
+
+        // Session ID + last_seq >= 0 -> op 6 RESUME
+        state.last_seq = 17;
+        let resume = adapter.build_handshake_payload(&state);
+        assert_eq!(resume["op"], 6);
+        assert_eq!(resume["d"]["token"], "bot-tok");
+        assert_eq!(resume["d"]["session_id"], "sess-42");
+        assert_eq!(resume["d"]["seq"], 17);
+
+        // Clearing state (e.g. after op 9 d=false) falls back to IDENTIFY
+        state.clear();
+        assert_eq!(adapter.build_handshake_payload(&state)["op"], 2);
+    }
+
+    #[tokio::test]
+    async fn v059_discord_ready_resume_and_op9_invalid_session_reset() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen_ops = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+        let seen_srv = Arc::clone(&seen_ops);
+
+        let srv = tokio::spawn(async move {
+            for round in 0..3 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let (mut tx, mut rx) = ws.split();
+                tx.send(ws_json(&json!({ "op": 10, "d": { "heartbeat_interval": 41250 } })))
+                    .await
+                    .unwrap();
+                // Read first non-heartbeat client handshake (op 2 or op 6)
+                while let Some(Ok(WsMessage::Text(txt))) = rx.next().await {
+                    if let Ok(v) = serde_json::from_str::<Value>(txt.as_ref())
+                        && matches!(v["op"].as_u64(), Some(2) | Some(6))
+                    {
+                        seen_srv.lock().await.push(v);
+                        break;
+                    }
+                }
+                match round {
+                    0 => {
+                        tx.send(ws_json(&json!({
+                            "op": 0,
+                            "t": "READY",
+                            "s": 42,
+                            "d": {
+                                "session_id": "sess-resume-1",
+                                "resume_gateway_url": "wss://resume.discord.example"
+                            }
+                        })))
+                        .await
+                        .unwrap();
+                        tx.send(ws_json(&json!({ "op": 7 }))).await.unwrap();
+                    }
+                    1 => {
+                        // Reject resume -> op 9 with d=false must clear session_id
+                        tx.send(ws_json(&json!({ "op": 9, "d": false })))
+                            .await
+                            .unwrap();
+                    }
+                    _ => {
+                        tx.send(ws_json(&json!({ "op": 7 }))).await.unwrap();
+                    }
+                }
+                // Wait for client to close after processing op 7 / op 9 (avoids Windows TCP RST).
+                let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                    while rx.next().await.is_some() {}
+                })
+                .await;
+            }
+        });
+
+        let url = format!("ws://127.0.0.1:{port}");
+        let adapter = DiscordAdapter::new("tok-resume", None, Some(&url));
+        let (in_tx, _in_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = GatewaySessionState::default();
+
+        // Round 0: IDENTIFY -> captures session_id, resume_gateway_url, seq=42
+        adapter
+            .run_once_with_state(&url, in_tx.clone(), &mut state)
+            .await
+            .unwrap();
+        assert_eq!(state.session_id.as_deref(), Some("sess-resume-1"));
+        assert_eq!(
+            state.resume_gateway_url.as_deref(),
+            Some("wss://resume.discord.example/?v=10&encoding=json")
+        );
+        assert_eq!(state.last_seq, 42);
+
+        // Round 1: RESUME -> receives op 9 (d=false) -> session cleared
+        adapter
+            .run_once_with_state(&url, in_tx.clone(), &mut state)
+            .await
+            .unwrap();
+        assert!(state.session_id.is_none());
+        assert_eq!(state.last_seq, -1);
+
+        // Round 2: fresh IDENTIFY again
+        adapter
+            .run_once_with_state(&url, in_tx, &mut state)
+            .await
+            .unwrap();
+        srv.await.unwrap();
+
+        let ops = seen_ops.lock().await;
+        assert_eq!(ops.len(), 3);
+        assert_eq!(ops[0]["op"], 2);
+        assert_eq!(ops[1]["op"], 6);
+        assert_eq!(ops[1]["d"]["session_id"], "sess-resume-1");
+        assert_eq!(ops[1]["d"]["seq"], 42);
+        assert_eq!(ops[2]["op"], 2);
     }
 }

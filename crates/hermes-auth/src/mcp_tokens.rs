@@ -43,6 +43,8 @@ pub fn save_mcp_tokens(server_name: &str, tokens: &Value) -> crate::store::Resul
 }
 
 /// Path-explicit variant of `save_mcp_tokens` (used by tests/embedded callers).
+/// Encrypts the JSON payload at rest via `hermes_state::secrets::protect_secret`
+/// (Windows DPAPI / Unix ChaCha20-Poly1305 AEAD).
 pub fn save_mcp_tokens_in(
     dir: &Path,
     server_name: &str,
@@ -50,7 +52,18 @@ pub fn save_mcp_tokens_in(
 ) -> crate::store::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let path = token_file_path(dir, server_name);
-    let json = serde_json::to_string_pretty(tokens)?;
+    let plain_json = serde_json::to_string(tokens)?;
+    let ciphertext = hermes_state::secrets::protect_secret(&plain_json).map_err(|e| {
+        crate::store::AuthStoreError::Io(std::io::Error::other(format!(
+            "MCP token encryption failed: {e}"
+        )))
+    })?;
+    let envelope = serde_json::json!({
+        "encrypted": true,
+        "v": 1,
+        "ciphertext": ciphertext,
+    });
+    let json = serde_json::to_string_pretty(&envelope)?;
 
     let fname = path
         .file_name()
@@ -97,10 +110,23 @@ pub fn load_mcp_tokens(server_name: &str) -> Option<Value> {
     load_mcp_tokens_from(&dir, server_name)
 }
 
-/// Path-explicit variant of `load_mcp_tokens`.
+/// Path-explicit variant of `load_mcp_tokens`. Transparently decrypts encrypted envelopes
+/// (or raw `enc:...` ciphertexts) and falls back to legacy plaintext JSON files.
 fn load_mcp_tokens_from(dir: &Path, server_name: &str) -> Option<Value> {
     let raw = std::fs::read_to_string(token_file_path(dir, server_name)).ok()?;
-    serde_json::from_str(&raw).ok()
+    let trimmed = raw.trim();
+    if hermes_state::secrets::is_encrypted_value(trimmed) {
+        let plain = hermes_state::secrets::unprotect_secret(trimmed).ok()?;
+        return serde_json::from_str(&plain).ok();
+    }
+    let parsed: Value = serde_json::from_str(trimmed).ok()?;
+    if parsed.get("encrypted").and_then(Value::as_bool) == Some(true)
+        && let Some(ct) = parsed.get("ciphertext").and_then(Value::as_str)
+    {
+        let plain = hermes_state::secrets::unprotect_secret(ct).ok()?;
+        return serde_json::from_str(&plain).ok();
+    }
+    Some(parsed)
 }
 
 /// Removes the MCP-OAuth token file for `server_name`; true when a file was removed.
@@ -137,17 +163,50 @@ mod tests {
             "expires_in": 3600,
         });
 
-        // Save (sanitized filename) → file exists.
+        // Save (sanitized filename) → file exists and tokens are encrypted at rest.
         let path = save_mcp_tokens_in(&dir, "My Server!", &tokens).unwrap();
         assert_eq!(
             path.file_name().and_then(|f| f.to_str()),
             Some("My_Server_.json")
         );
         assert!(path.exists());
+        let raw_on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !raw_on_disk.contains("mcp-at-123"),
+            "plaintext access_token must not appear raw on disk: {raw_on_disk}"
+        );
+        assert!(
+            !raw_on_disk.contains("mcp-rt-456"),
+            "plaintext refresh_token must not appear raw on disk: {raw_on_disk}"
+        );
+        let env_json: Value = serde_json::from_str(&raw_on_disk).unwrap();
+        assert_eq!(env_json["encrypted"], serde_json::json!(true));
+        assert!(
+            env_json["ciphertext"]
+                .as_str()
+                .is_some_and(hermes_state::secrets::is_encrypted_value)
+        );
 
         // Load round-trips the value.
         let loaded = load_mcp_tokens_from(&dir, "My Server!").expect("tokens must load");
         assert_eq!(loaded, tokens);
+
+        // Legacy plaintext JSON files still load cleanly and upgrade to encrypted on next save.
+        let legacy_path = token_file_path(&dir, "legacy-srv");
+        let legacy_tokens = serde_json::json!({ "access_token": "legacy-plain-secret-999" });
+        std::fs::write(&legacy_path, serde_json::to_string_pretty(&legacy_tokens).unwrap())
+            .unwrap();
+        assert_eq!(
+            load_mcp_tokens_from(&dir, "legacy-srv").as_ref(),
+            Some(&legacy_tokens)
+        );
+        save_mcp_tokens_in(&dir, "legacy-srv", &legacy_tokens).unwrap();
+        let upgraded_raw = std::fs::read_to_string(&legacy_path).unwrap();
+        assert!(!upgraded_raw.contains("legacy-plain-secret-999"));
+        assert_eq!(
+            load_mcp_tokens_from(&dir, "legacy-srv").as_ref(),
+            Some(&legacy_tokens)
+        );
 
         // Remove → true once, false when already gone.
         assert!(remove_mcp_tokens_in(&dir, "My Server!"));

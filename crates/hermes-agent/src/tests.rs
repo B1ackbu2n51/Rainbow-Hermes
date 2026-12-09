@@ -2100,6 +2100,7 @@ fn delegation_matrix_resolves_role_keywords_and_profile_persona() {
             model: "qwen-fast".to_string(),
             toolset: "readonly".to_string(),
             instructions: "Nur lesen, keine Dateien ändern.".to_string(),
+            ..Default::default()
         },
         DelegationMatrixRule {
             id: "analyse".to_string(),
@@ -2109,6 +2110,7 @@ fn delegation_matrix_resolves_role_keywords_and_profile_persona() {
             model: String::new(),
             toolset: "readonly".to_string(),
             instructions: String::new(),
+            ..Default::default()
         },
     ];
 

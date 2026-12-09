@@ -30,10 +30,20 @@ pub const DEFAULT_SESSION_ID: &str = "default";
 
 // ── Session registry ────────────────────────────────────────────────────────────────
 
+/// Maximum number of browser sessions retained concurrently in the process registry.
+pub const MAX_BROWSER_SESSIONS: usize = 8;
+/// Idle timeout after which untouched browser sessions are evicted and closed.
+pub const BROWSER_SESSION_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+
+struct SessionEntry {
+    session: Arc<tokio::sync::Mutex<BrowserSession>>,
+    last_used_at: std::time::Instant,
+}
+
 /// Session registry. The outer std mutex is only held for entry lookups (never across an await);
 /// each session itself sits behind a tokio mutex so tool futures can hold a session across
 /// awaits and stay `Send` (required by `tokio::spawn` in the agent loop).
-static BROWSER_SESSIONS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<BrowserSession>>>>> =
+static BROWSER_SESSIONS: LazyLock<Mutex<HashMap<String, SessionEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Read-only snapshot of a registered session (for tests and diagnostics).
@@ -52,6 +62,7 @@ pub async fn session_snapshot(id: &str) -> Option<BrowserSessionSnapshot> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(id)?
+        .session
         .clone();
     let s = entry.lock().await;
     Some(BrowserSessionSnapshot {
@@ -63,15 +74,110 @@ pub async fn session_snapshot(id: &str) -> Option<BrowserSessionSnapshot> {
     })
 }
 
-/// Gets (or lazily creates) the session with the given id. The registry lock is held only for
-/// the entry lookup — never across an await point, so tool futures stay `Send`.
+fn get_or_create_session_in(
+    sessions: &mut HashMap<String, SessionEntry>,
+    session_id: &str,
+    now: std::time::Instant,
+    max_sessions: usize,
+    idle_ttl: Duration,
+) -> (
+    Arc<tokio::sync::Mutex<BrowserSession>>,
+    Vec<Arc<tokio::sync::Mutex<BrowserSession>>>,
+) {
+    let mut evicted: Vec<Arc<tokio::sync::Mutex<BrowserSession>>> = Vec::new();
+
+    // 1. Evict all sessions that exceeded idle_ttl.
+    let expired_keys: Vec<String> = sessions
+        .iter()
+        .filter(|(_, entry)| now.saturating_duration_since(entry.last_used_at) >= idle_ttl)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for key in expired_keys {
+        if let Some(entry) = sessions.remove(&key) {
+            evicted.push(entry.session);
+        }
+    }
+
+    // 2. Existing session: refresh last_used_at and return it.
+    if let Some(entry) = sessions.get_mut(session_id) {
+        entry.last_used_at = now;
+        return (entry.session.clone(), evicted);
+    }
+
+    // 3. New session: enforce bounded cap by evicting least-recently-used session(s).
+    let cap = max_sessions.max(1);
+    while sessions.len() >= cap {
+        let lru_key = sessions
+            .iter()
+            .min_by(|(ka, ea), (kb, eb)| {
+                ea.last_used_at
+                    .cmp(&eb.last_used_at)
+                    .then_with(|| ka.cmp(kb))
+            })
+            .map(|(k, _)| k.clone());
+        let Some(key) = lru_key else {
+            break;
+        };
+        if let Some(entry) = sessions.remove(&key) {
+            evicted.push(entry.session);
+        }
+    }
+
+    let created = Arc::new(tokio::sync::Mutex::new(BrowserSession::new(session_id)));
+    sessions.insert(
+        session_id.to_string(),
+        SessionEntry {
+            session: created.clone(),
+            last_used_at: now,
+        },
+    );
+    (created, evicted)
+}
+
+fn close_evicted_sessions(evicted: Vec<Arc<tokio::sync::Mutex<BrowserSession>>>) {
+    for session_arc in evicted {
+        let needs_async_close = match session_arc.try_lock() {
+            Ok(mut guard) => {
+                if !guard.is_launched() {
+                    false
+                } else if tokio::runtime::Handle::try_current().is_ok() {
+                    true
+                } else {
+                    let _ = guard.close();
+                    false
+                }
+            }
+            Err(_) => true,
+        };
+        if needs_async_close
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                let mut s = session_arc.lock().await;
+                let _ = s.close();
+            });
+        }
+    }
+}
+
+/// Gets (or lazily creates) the session with the given id, enforcing `MAX_BROWSER_SESSIONS`
+/// and `BROWSER_SESSION_IDLE_TTL`. The registry lock is held only for the entry lookup —
+/// never across an await point, so tool futures stay `Send`.
 fn get_or_create_session(session_id: &str) -> Arc<tokio::sync::Mutex<BrowserSession>> {
-    BROWSER_SESSIONS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .entry(session_id.to_string())
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(BrowserSession::new(session_id))))
-        .clone()
+    let (session, evicted) = {
+        let mut sessions = BROWSER_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        get_or_create_session_in(
+            &mut sessions,
+            session_id,
+            std::time::Instant::now(),
+            MAX_BROWSER_SESSIONS,
+            BROWSER_SESSION_IDLE_TTL,
+        )
+    };
+    if !evicted.is_empty() {
+        close_evicted_sessions(evicted);
+    }
+    session
 }
 
 /// Removes a session from the registry (after closing it). Test/diagnostic hook.
@@ -1978,5 +2084,63 @@ mod tests {
         assert_eq!(insp_exact["success"], true, "{insp_exact}");
 
         std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn v059_browser_session_registry_enforces_cap_and_idle_ttl() {
+        let mut sessions: HashMap<String, SessionEntry> = HashMap::new();
+        let t0 = std::time::Instant::now();
+
+        // Populate up to MAX_BROWSER_SESSIONS with monotonically increasing timestamps.
+        for i in 0..MAX_BROWSER_SESSIONS {
+            let now = t0 + Duration::from_secs(i as u64);
+            let (_, evicted) = get_or_create_session_in(
+                &mut sessions,
+                &format!("s{i}"),
+                now,
+                MAX_BROWSER_SESSIONS,
+                BROWSER_SESSION_IDLE_TTL,
+            );
+            assert!(evicted.is_empty());
+        }
+        assert_eq!(sessions.len(), MAX_BROWSER_SESSIONS);
+
+        // Touch s0 so s1 becomes the LRU session.
+        let t_touch = t0 + Duration::from_secs(100);
+        let (_, evicted) = get_or_create_session_in(
+            &mut sessions,
+            "s0",
+            t_touch,
+            MAX_BROWSER_SESSIONS,
+            BROWSER_SESSION_IDLE_TTL,
+        );
+        assert!(evicted.is_empty());
+
+        // Inserting one more session enforces MAX_BROWSER_SESSIONS and evicts LRU (s1).
+        let (_, evicted) = get_or_create_session_in(
+            &mut sessions,
+            "s_new",
+            t_touch + Duration::from_secs(1),
+            MAX_BROWSER_SESSIONS,
+            BROWSER_SESSION_IDLE_TTL,
+        );
+        assert_eq!(sessions.len(), MAX_BROWSER_SESSIONS);
+        assert_eq!(evicted.len(), 1);
+        assert!(sessions.contains_key("s0"));
+        assert!(sessions.contains_key("s_new"));
+        assert!(!sessions.contains_key("s1"));
+
+        // Advancing past BROWSER_SESSION_IDLE_TTL evicts all stale idle sessions.
+        let t_expired = t_touch + BROWSER_SESSION_IDLE_TTL + Duration::from_secs(5);
+        let (_, expired_evicted) = get_or_create_session_in(
+            &mut sessions,
+            "s_fresh",
+            t_expired,
+            MAX_BROWSER_SESSIONS,
+            BROWSER_SESSION_IDLE_TTL,
+        );
+        assert_eq!(expired_evicted.len(), MAX_BROWSER_SESSIONS);
+        assert_eq!(sessions.len(), 1);
+        assert!(sessions.contains_key("s_fresh"));
     }
 }

@@ -99,14 +99,103 @@ impl PermissionBlockKind {
     }
 }
 
+fn starts_with_line_numbered_output(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+        idx += 1;
+    }
+    idx > 0 && idx < bytes.len() && bytes[idx] == b'|'
+}
+
+fn looks_like_line_numbered_source(s: &str) -> bool {
+    if starts_with_line_numbered_output(s) {
+        return true;
+    }
+    let mut hits = 0usize;
+    for line in s.lines().take(12) {
+        if starts_with_line_numbered_output(line.trim_start()) {
+            hits += 1;
+            if hits >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn starts_with_search_files_output(s: &str) -> bool {
+    if s.starts_with("[Limit ")
+        || s.starts_with("Keine Treffer für Pattern")
+        || s.starts_with("Keine Dateien gefunden für Pattern")
+    {
+        return true;
+    }
+    let after_digits = s.trim_start_matches(|c: char| c.is_ascii_digit());
+    after_digits.len() < s.len()
+        && (after_digits.starts_with(" Treffer in ")
+            || after_digits.starts_with(" Datei(en) gefunden"))
+}
+
+fn has_read_tool_error_prefix(lower: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "fehler:",
+        "aktion ",
+        "pfad ist gesperrt",
+        "befehl blockiert",
+        "tool '",
+        "zugriff ",
+        "schreibzugriff ",
+        "lesezugriff ",
+        "access denied",
+        "fail-closed",
+    ];
+    PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
+fn has_genuine_block_prefix(lower: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "fehler:",
+        "aktion blockiert",
+        "pfad ist gesperrt",
+        "befehl blockiert",
+        "tool '",
+        "fail-closed",
+        "lesezugriff ",
+        "schreibzugriff ",
+        "zugriff ",
+        "access denied",
+    ];
+    PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
 /// Erkennt Berechtigungs- und Guardrail-Blockaden (im Unterschied zu normalen Laufzeitfehlern
-/// wie `FileNotFoundError` oder expliziten Nutzer-Ablehnungen `Aktion abgelehnt:`).
+/// wie `FileNotFoundError`, expliziten Nutzer-Ablehnungen `Aktion abgelehnt:` oder regulären
+/// Quellcode-/Such-Ausgaben aus `fs_read`/`search_files`/`fs_list`/`git_status`).
 pub fn classify_permission_block(tool_name: &str, out: &str) -> Option<PermissionBlockKind> {
     let s = out.trim();
     if s.is_empty() || is_approval_denial_output(s) {
         return None;
     }
     let lower = s.to_ascii_lowercase();
+    if matches!(
+        tool_name,
+        "fs_read" | "search_files" | "fs_list" | "git_status"
+    ) && (starts_with_line_numbered_output(s)
+        || s.starts_with("Pfad:")
+        || starts_with_search_files_output(s)
+        || !has_read_tool_error_prefix(&lower)
+        || s.len() > 2000
+        || looks_like_line_numbered_source(s))
+    {
+        return None;
+    }
+    let has_genuine_prefix = has_genuine_block_prefix(&lower);
+    let is_concise_error_envelope =
+        s.len() <= 2000 && !s.contains("\n\n") && !looks_like_line_numbered_source(s);
+    if !has_genuine_prefix && !is_concise_error_envelope {
+        return None;
+    }
     if lower.contains("live-pc-anfragen")
         || (lower.contains("execution_target") && lower.contains("live_host") && lower.contains("nicht aktiviert"))
         || lower.contains("livesystem-ausführung erfordert")
@@ -196,9 +285,12 @@ pub fn is_tool_error_output(out: &str) -> bool {
             return true;
         }
     }
-    if s.contains("ist in den Einstellungen deaktiviert (Toolset-Toggle)")
-        || s.contains("außerhalb des Projektordners blockiert")
-        || s.contains("außerhalb des Benutzerprofils blockiert")
+    if (s.starts_with("Tool '")
+        && s.contains("ist in den Einstellungen deaktiviert (Toolset-Toggle)"))
+        || ((s.starts_with("Lesezugriff ")
+            || s.starts_with("Schreibzugriff ")
+            || s.starts_with("Zugriff "))
+            && s.contains("blockiert"))
         || s.starts_with("Localhost-Zugriff blockiert")
         || s.starts_with("LAN-Zugriff blockiert")
         || s.starts_with("Domain nicht in der Whitelist")
@@ -378,11 +470,24 @@ pub async fn execute_tool_guarded(
     approval_timeout_secs: u64,
     guardrails: &hermes_tools::GuardrailConfig,
 ) -> (String, String) {
-    let live_configs = db.get_all_configs_arc().unwrap_or_default();
-    let effective_guardrails = guardrails.merge_live(&live_configs);
-    let effective_timeout_secs = live_configs
+    let mut merged_configs = db.get_all_configs().unwrap_or_default();
+    if let Some(child_ov) = crate::delegation::get_child_session_overrides(session_id) {
+        for (k, v) in child_ov {
+            merged_configs.insert(k, v);
+        }
+    }
+    let session_cwd = db
+        .get_session_cwd(session_id)
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && std::path::Path::new(s).is_dir());
+    let effective_guardrails = guardrails
+        .merge_live(&merged_configs)
+        .with_session_workspace(session_cwd.as_deref());
+    let effective_timeout_secs = merged_configs
         .get("security.approval_timeout")
-        .or_else(|| live_configs.get("approvals.timeout"))
+        .or_else(|| merged_configs.get("approvals.timeout"))
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|n| *n > 0)
         .unwrap_or(approval_timeout_secs);
@@ -415,7 +520,7 @@ pub async fn execute_tool_guarded(
         if let Some(ref parsed) = parsed_args {
             let hermes_home = wp12_state_root();
             if let Some(banner) =
-                run_native_plugin_post_hooks(name, parsed, live_configs.as_ref(), &hermes_home)
+                run_native_plugin_post_hooks(name, parsed, &merged_configs, &hermes_home)
             {
                 if !post_output.is_empty() {
                     post_output.push_str("\n\n");
@@ -1196,6 +1301,438 @@ mod edge_case_tests {
             crate::approval::revoke_live_lease(&sid)
         });
         let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[test]
+    fn v059_classify_permission_block_ignores_source_code_reads_and_catches_real_blocks() {
+        // 1. Real-world v0.5.8 false positives: reading guardrails.rs and tool_dispatch/mod.rs
+        let guardrails_lines = "1589|        if self.path_blocked(trimmed) {\n\
+1590|            return Err(format!(\n\
+1591|                \"Pfad ist gesperrt (permissions.blocked_paths): {}\",\n\
+1592|                trimmed\n\
+1593|            ));\n\
+1594|        }\n\
+1656|        Err(format!(\"{verb} außerhalb des Projektordners blockiert (permissions.sandbox_mode=project, Basis: {})\"))";
+        assert_eq!(
+            classify_permission_block("fs_read", guardrails_lines),
+            None,
+            "line-numbered fs_read of guardrails.rs must never trigger PathOrWorkspace"
+        );
+        assert!(
+            !is_tool_error_output(guardrails_lines),
+            "line-numbered fs_read of guardrails.rs must not be flagged as tool error"
+        );
+
+        let mod_rs_source = "use std::sync::Arc;\n\
+// Toolset-Toggle-Check:\n\
+let msg = format!(\"Tool '{}' ist in den Einstellungen deaktiviert (Toolset-Toggle).\", name);\n";
+        assert_eq!(
+            classify_permission_block("fs_read", mod_rs_source),
+            None,
+            "full fs_read of tool_dispatch/mod.rs must never trigger ToolsetDisabled"
+        );
+        assert!(
+            !is_tool_error_output(mod_rs_source),
+            "full fs_read of tool_dispatch/mod.rs must not be flagged as tool error"
+        );
+
+        let search_hits = "2 Treffer in 2 Datei(en):\n\
+crates/hermes-tools/src/guardrails.rs:1592: \"Pfad ist gesperrt (permissions.blocked_paths):\"\n\
+crates/hermes-agent/src/tool_dispatch/mod.rs:308: \"Tool '{}' ist in den Einstellungen deaktiviert (Toolset-Toggle).\"";
+        assert_eq!(classify_permission_block("search_files", search_hits), None);
+
+        let search_limited = "[Limit 50 erreicht — weitere Treffer abgeschnitten]\n\
+50 Treffer in 3 Datei(en):\n\
+guardrails.rs:1592: permissions.blocked_paths";
+        assert_eq!(classify_permission_block("search_files", search_limited), None);
+        assert_eq!(
+            classify_permission_block(
+                "search_files",
+                "Keine Treffer für Pattern 'permissions.blocked_paths' unter '.'"
+            ),
+            None
+        );
+        assert_eq!(
+            classify_permission_block(
+                "fs_list",
+                "Pfad: .\nDateien (1): permissions.blocked_paths.rs\nUnterordner (0): "
+            ),
+            None
+        );
+
+        // 2. Real permission/guardrail/toolset/live-host block messages MUST still be classified accurately
+        assert_eq!(
+            classify_permission_block(
+                "fs_read",
+                "Pfad ist gesperrt (permissions.blocked_paths): C:\\Users\\alice\\.ssh\\id_rsa"
+            ),
+            Some(PermissionBlockKind::PathOrWorkspace)
+        );
+        assert_eq!(
+            classify_permission_block(
+                "fs_read",
+                "Lesezugriff außerhalb des Projektordners blockiert (permissions.sandbox_mode=project, Basis: C:\\proj)"
+            ),
+            Some(PermissionBlockKind::PathOrWorkspace)
+        );
+        assert_eq!(
+            classify_permission_block(
+                "fs_read",
+                "Tool 'fs_read' ist in den Einstellungen deaktiviert (Toolset-Toggle)."
+            ),
+            Some(PermissionBlockKind::ToolsetDisabled)
+        );
+        assert_eq!(
+            classify_permission_block(
+                "search_files",
+                "Fehler: Lesezugriff außerhalb des Projektordners blockiert (permissions.sandbox_mode=project, Basis: C:\\proj)"
+            ),
+            Some(PermissionBlockKind::PathOrWorkspace)
+        );
+        assert_eq!(
+            classify_permission_block(
+                "terminal_exec",
+                "Aktion blockiert: Live-PC-Anfragen (`execution_target: \"live_host\"`) sind in dieser Session nicht aktiviert."
+            ),
+            Some(PermissionBlockKind::LiveHostDisabled)
+        );
+        assert_eq!(
+            classify_permission_block(
+                "terminal_exec",
+                "Fehler: Fail-Closed (RH-001/RH-007): Windows-Standardmodus 'os' bietet im Strict-Profil keine Isolation."
+            ),
+            Some(PermissionBlockKind::StrictSandboxBackend)
+        );
+        assert_eq!(
+            classify_permission_block(
+                "terminal_exec",
+                "Befehl blockiert (OS-Credential-Store-Schutz): Windows Credential Manager (cmdkey) listing"
+            ),
+            Some(PermissionBlockKind::DestructiveOrCredential)
+        );
+        assert_eq!(
+            classify_permission_block(
+                "mcp__filesystem__read_text_file",
+                r#"{"error":"Access denied - path outside allowed directories: D:\\proj"}"#
+            ),
+            Some(PermissionBlockKind::PathOrWorkspace)
+        );
+        assert_eq!(
+            classify_permission_block(
+                "web_extract",
+                "Localhost-Zugriff blockiert (permissions.allow_localhost / security.allow_private_urls): http://127.0.0.1:8080"
+            ),
+            Some(PermissionBlockKind::UrlOrNetworkBlocked)
+        );
+    }
+
+    #[tokio::test]
+    async fn v059_subagent_monotonic_live_lease_and_workspace_scope_enforcement() {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let parent_sid = format!("parent-v059-{}", uuid::Uuid::new_v4());
+        let child_strict = format!("subagent_s_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let child_inherit = format!("subagent_i_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let unrelated_sid = format!("other-v059-{}", uuid::Uuid::new_v4());
+
+        db.create_session(&parent_sid, "desktop", Some("qwen4")).unwrap();
+        db.create_session(&child_strict, "delegation", None).unwrap();
+        db.create_session(&child_inherit, "delegation", None).unwrap();
+        db.create_session(&unrelated_sid, "desktop", None).unwrap();
+        db.set_session_parent(&child_strict, Some(&parent_sid)).unwrap();
+        db.set_session_parent(&child_inherit, Some(&parent_sid)).unwrap();
+        crate::delegation::register_child_root(&child_strict, &parent_sid);
+        crate::delegation::register_child_root(&child_inherit, &parent_sid);
+
+        let base_tmp = std::env::temp_dir().join(format!("hermes-v059-pol-{}", uuid::Uuid::new_v4()));
+        let parent_dir = base_tmp.join("parent_cwd");
+        let extra_dir = base_tmp.join("extra_ws");
+        std::fs::create_dir_all(&parent_dir).unwrap();
+        std::fs::create_dir_all(&extra_dir).unwrap();
+        let parent_dir_str = parent_dir.to_string_lossy().to_string();
+        let extra_dir_str = extra_dir.to_string_lossy().to_string();
+
+        db.set_config("security.profile", "strict").unwrap();
+        db.set_config("permissions.sandbox_mode", "project").unwrap();
+        db.set_config("permissions.sandbox_backend", "os").unwrap();
+        db.set_config("security.approval_mode", "auto").unwrap();
+        db.set_config("terminal.cwd", &parent_dir_str).unwrap();
+        db.set_config(
+            "terminal.workspace_dirs",
+            &serde_json::to_string(&[extra_dir_str]).unwrap(),
+        )
+        .unwrap();
+
+        let allowed: std::collections::HashSet<String> = ["terminal_exec", "fs_write", "fs_read"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let configs = db.get_all_configs().unwrap();
+        let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
+
+        // Register child_strict with parent_cwd_only + strict_sandbox
+        let mut strict_ov = std::collections::HashMap::new();
+        crate::delegation_matrix::apply_subagent_policy_overrides(
+            &mut strict_ov,
+            "parent_cwd_only",
+            "strict_sandbox",
+            "inherit",
+            false,
+            &parent_sid,
+        );
+        crate::delegation::register_child_session_overrides(&child_strict, strict_ov);
+
+        // Register child_inherit with inherit + inherit_live_lease
+        let mut inherit_ov = std::collections::HashMap::new();
+        crate::delegation_matrix::apply_subagent_policy_overrides(
+            &mut inherit_ov,
+            "inherit",
+            "inherit_live_lease",
+            "inherit",
+            false,
+            &parent_sid,
+        );
+        crate::delegation::register_child_session_overrides(&child_inherit, inherit_ov);
+
+        // Spoofing attempt: unrelated session claims parent_sid in overrides
+        let mut spoof_ov = std::collections::HashMap::new();
+        spoof_ov.insert(
+            "security.inherit_parent_live_lease_session".to_string(),
+            parent_sid.clone(),
+        );
+        crate::delegation::register_child_session_overrides(&unrelated_sid, spoof_ov);
+
+        // 1. No parent lease -> child_inherit MUST get NO lease (monotonic attenuation)
+        let (_, out_no_parent_lease) = execute_tool_guarded(
+            "terminal_exec",
+            r#"{"cmd":"echo v059_child_no_lease"}"#,
+            &allowed,
+            10_000,
+            "auto",
+            &db,
+            &child_inherit,
+            false,
+            10,
+            &guardrails,
+        )
+        .await;
+        assert!(
+            out_no_parent_lease.contains("Fail-Closed") || out_no_parent_lease.contains("blockiert"),
+            "Without parent lease, child must not escalate: {out_no_parent_lease}"
+        );
+
+        // 2. Grant Live-PC-Lease on parent -> child_inherit inherits it, child_strict & unrelated_sid do NOT!
+        hermes_state::sync_scope_profile_db(Arc::clone(&db), || {
+            crate::approval::grant_live_lease(&parent_sid, 10, false, Some(parent_dir_str.clone()))
+        });
+
+        let (_, out_child_with_lease) = execute_tool_guarded(
+            "terminal_exec",
+            r#"{"cmd":"echo v059_inherited_lease_ok"}"#,
+            &allowed,
+            10_000,
+            "auto",
+            &db,
+            &child_inherit,
+            false,
+            10,
+            &guardrails,
+        )
+        .await;
+        assert!(
+            out_child_with_lease.contains("v059_inherited_lease_ok"),
+            "With active parent lease, opt-in child must inherit lease: {out_child_with_lease}"
+        );
+
+        let (_, out_child_strict_still_blocked) = execute_tool_guarded(
+            "terminal_exec",
+            r#"{"cmd":"echo v059_strict_should_block"}"#,
+            &allowed,
+            10_000,
+            "auto",
+            &db,
+            &child_strict,
+            false,
+            10,
+            &guardrails,
+        )
+        .await;
+        assert!(
+            out_child_strict_still_blocked.contains("Fail-Closed")
+                || out_child_strict_still_blocked.contains("blockiert"),
+            "strict_sandbox child must NEVER inherit parent live lease: {out_child_strict_still_blocked}"
+        );
+
+        let (_, out_spoof_blocked) = execute_tool_guarded(
+            "terminal_exec",
+            r#"{"cmd":"echo v059_spoof_should_block"}"#,
+            &allowed,
+            10_000,
+            "auto",
+            &db,
+            &unrelated_sid,
+            false,
+            10,
+            &guardrails,
+        )
+        .await;
+        assert!(
+            out_spoof_blocked.contains("Fail-Closed") || out_spoof_blocked.contains("blockiert"),
+            "Unrelated session must NEVER spoof parent live lease: {out_spoof_blocked}"
+        );
+
+        // 3. Revoke parent lease -> child_inherit IMMEDIATELY loses live lease!
+        hermes_state::sync_scope_profile_db(Arc::clone(&db), || {
+            crate::approval::revoke_live_lease(&parent_sid)
+        });
+        let (_, out_after_revoke) = execute_tool_guarded(
+            "terminal_exec",
+            r#"{"cmd":"echo v059_after_revoke"}"#,
+            &allowed,
+            10_000,
+            "auto",
+            &db,
+            &child_inherit,
+            false,
+            10,
+            &guardrails,
+        )
+        .await;
+        assert!(
+            out_after_revoke.contains("Fail-Closed") || out_after_revoke.contains("blockiert"),
+            "After parent lease revoke, child must immediately lose lease: {out_after_revoke}"
+        );
+
+        // 4. parent_cwd_only clears terminal.workspace_dirs for child_strict
+        let child_strict_ov = crate::delegation::get_child_session_overrides(&child_strict).unwrap();
+        let mut child_cfgs = db.get_all_configs().unwrap();
+        child_cfgs.extend(child_strict_ov);
+        let child_g = hermes_tools::GuardrailConfig::from_configs(&child_cfgs);
+        assert!(
+            child_g.extra_workspace_dirs.is_empty(),
+            "parent_cwd_only must clear extra_workspace_dirs: {:?}",
+            child_g.extra_workspace_dirs
+        );
+
+        crate::delegation::clear_child_session_overrides(&child_strict);
+        crate::delegation::clear_child_session_overrides(&child_inherit);
+        crate::delegation::clear_child_session_overrides(&unrelated_sid);
+        let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[tokio::test]
+    async fn v059_subagent_parent_link_title_cwd_and_finished_send_session_message() {
+        // 1. Clean title builder strips [Aufgaben-Rolle: ...], collapses whitespace, truncates <= 72 chars
+        let t1 = super::super::build_subagent_session_title(
+            Some("Analyse"),
+            "[Aufgaben-Rolle: Analyse]\n  Prüfe   guardrails.rs   auf   False-Positives  ",
+        );
+        assert_eq!(t1, "🤖 Analyse: Prüfe guardrails.rs auf False-Positives");
+
+        let long_goal = "A".repeat(120);
+        let t2 = super::super::build_subagent_session_title(None, &long_goal);
+        assert!(t2.chars().count() <= 72);
+        assert!(t2.ends_with('…'));
+        assert!(t2.starts_with("🤖 "));
+
+        // 2. delegate_task spawn persists parent_session_id, clean title, and inherited parent CWD
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let parent_sid = format!("parent-link-{}", uuid::Uuid::new_v4());
+        let parent_dir =
+            std::env::temp_dir().join(format!("hermes-v059-cwd-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&parent_dir).unwrap();
+        let parent_dir_str = parent_dir.to_string_lossy().to_string();
+
+        db.create_session(&parent_sid, "desktop", Some("qwen4")).unwrap();
+        db.update_session_cwd(&parent_sid, &parent_dir_str).unwrap();
+        db.set_config("delegation.max_concurrent_children", "16").unwrap();
+        db.set_config("delegation.child_timeout_seconds", "2").unwrap();
+        db.set_config("security.approval_mode", "auto").unwrap();
+
+        let allowed: std::collections::HashSet<String> =
+            ["delegate_task", "send_session_message"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+        let configs = db.get_all_configs().unwrap();
+        let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
+
+        let _ = execute_tool_guarded(
+            "delegate_task",
+            r#"{"action":"spawn","goal":"[Aufgaben-Rolle: Audit]\nPrüfe Subagent CWD Vererbung","role":"Audit","wait":false}"#,
+            &allowed,
+            10_000,
+            "auto",
+            &db,
+            &parent_sid,
+            false,
+            10,
+            &guardrails,
+        )
+        .await;
+
+        let dels = db.list_all_delegations(Some(&parent_sid)).unwrap();
+        assert_eq!(dels.len(), 1, "expected 1 delegation record for parent");
+        let child_sid = dels[0].child_session_id.clone();
+        crate::turn_runtime::request_abort(&child_sid);
+
+        let summary = db
+            .get_session_summary(&child_sid)
+            .unwrap()
+            .expect("child session must exist");
+        assert_eq!(
+            summary.parent_session_id.as_deref(),
+            Some(parent_sid.as_str()),
+            "child session must persist parent_session_id"
+        );
+        assert_eq!(
+            summary.title.as_deref(),
+            Some("🤖 Audit: Prüfe Subagent CWD Vererbung"),
+            "child session must get clean human-readable title"
+        );
+        assert_eq!(
+            db.get_session_cwd(&child_sid).unwrap().as_deref(),
+            Some(parent_dir_str.as_str()),
+            "child session must inherit parent per-session cwd"
+        );
+
+        // 3. send_session_message to a completed subagent returns clear German notice & does NOT enqueue
+        let finished_child = format!("subagent_done_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let finished_del_id = format!("del-done-{}", uuid::Uuid::new_v4().simple());
+        db.create_session(&finished_child, "delegation", None).unwrap();
+        db.create_delegation(
+            &finished_del_id,
+            &parent_sid,
+            &finished_child,
+            "Abgeschlossene Teilaufgabe",
+            None,
+        )
+        .unwrap();
+        db.finish_delegation(&finished_del_id, "completed", Some("Fertig"), None)
+            .unwrap();
+        let (_, msg_out) = execute_tool_guarded(
+            "send_session_message",
+            &serde_json::json!({
+                "target_session_id": finished_child,
+                "message": "Bitte noch eine Frage beantworten"
+            })
+            .to_string(),
+            &allowed,
+            10_000,
+            "auto",
+            &db,
+            &parent_sid,
+            false,
+            10,
+            &guardrails,
+        )
+        .await;
+        assert!(
+            msg_out.contains("bereits beendet") && msg_out.contains("delegate_task"),
+            "finished subagent must return clear German notice suggesting delegate_task, got: {msg_out}"
+        );
+
+        crate::delegation::clear_child_session_overrides(&child_sid);
+        let _ = std::fs::remove_dir_all(&parent_dir);
     }
 }
 

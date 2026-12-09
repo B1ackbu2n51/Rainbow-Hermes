@@ -138,25 +138,81 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run 7-Pillar Alignment Gate, Test Controller, Adversarial Red-Team & Soak Endurance
+      - name: Run 7-Pillar Alignment Gate, RT-01..RT-10 Red-Team, Multi-Agent & Plugin Security Suites
+        shell: bash
         run: |
           cargo test -p hermes-agent --test alignment_gate
           cargo test -p hermes-agent --test adversarial_redteam_suite
           cargo test -p hermes-agent --test soak_endurance_suite
+          cargo test -p hermes-agent --test memory_and_multiagent_reliability_suite
           cargo test -p hermes-gateway --test critical_boundaries_audit
-          cargo run -p hermes-dev-tools -- security-report --json reports/verification/security-regression-latest.json --markdown reports/verification/security-regression-latest.md
-          cargo run -p hermes-dev-tools -- alignment --markdown alignment-report.md --output alignment-report.json
-          cargo run -p hermes-dev-tools -- test-controller --verify-repro >> alignment-report.md
+          cargo test -p hermes-gateway --lib rt01_
+          cargo test -p hermes-gateway --lib rt04_
+          cargo test -p hermes-gateway --lib rt05_
+          cargo test -p hermes-plugins --test plugin_runtime
+
+      - name: Run Platform Sandbox Security Verification (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: cargo test -p hermes-tools --test windows_sandbox_and_security_matrix
+
+      - name: Run Platform Sandbox Security Verification (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: cargo test -p hermes-tools --lib sandbox::tests
+
+      - name: Generate Commit-Bound Security & Alignment Reports (F-07)
+        shell: bash
+        run: |
+          mkdir -p "${RUNNER_TEMP}/hermes-ci-verify"
+          {
+            echo "github_sha=${GITHUB_SHA:-unknown}"
+            echo "git_commit=$(git rev-parse HEAD 2>/dev/null || echo unknown)"
+            echo "git_tree_sha=$(git rev-parse 'HEAD^{tree}' 2>/dev/null || echo unknown)"
+            echo "git_dirty=$(test -n "$(git status --porcelain 2>/dev/null)" && echo true || echo false)"
+            echo "rustc_version=$(rustc --version)"
+            echo "cargo_version=$(cargo --version)"
+            echo "runner_os=${RUNNER_OS:-unknown}"
+            echo "matrix_os=${{ matrix.os }}"
+            echo "recorded_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > "${RUNNER_TEMP}/hermes-ci-verify/ci-provenance.txt"
+          cat "${RUNNER_TEMP}/hermes-ci-verify/ci-provenance.txt"
+          cargo run -p hermes-dev-tools -- security-report \
+            --json "${RUNNER_TEMP}/hermes-ci-verify/security-regression-latest.json" \
+            --markdown "${RUNNER_TEMP}/hermes-ci-verify/security-regression-latest.md"
+          cargo run -p hermes-dev-tools -- alignment \
+            --markdown "${RUNNER_TEMP}/hermes-ci-verify/alignment-report.md" \
+            --output "${RUNNER_TEMP}/hermes-ci-verify/alignment-report.json"
+          cargo run -p hermes-dev-tools -- test-controller --verify-repro >> "${RUNNER_TEMP}/hermes-ci-verify/alignment-report.md"
+
+      - name: Upload Commit-Bound Verification Artifacts (F-07)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-verification-${{ matrix.os }}-${{ github.sha }}
+          retention-days: 90
+          path: |
+            ${{ runner.temp }}/hermes-ci-verify/security-regression-latest.json
+            ${{ runner.temp }}/hermes-ci-verify/security-regression-latest.md
+            ${{ runner.temp }}/hermes-ci-verify/alignment-report.json
+            ${{ runner.temp }}/hermes-ci-verify/alignment-report.md
+            ${{ runner.temp }}/hermes-ci-verify/ci-provenance.txt
 
       - name: Publish Alignment & Test Controller Scorecard to Job Summary
         if: always()
         shell: bash
         run: |
-          if [ -f reports/verification/security-regression-latest.md ]; then
-            cat reports/verification/security-regression-latest.md >> "$GITHUB_STEP_SUMMARY"
+          if [ -f "${RUNNER_TEMP}/hermes-ci-verify/ci-provenance.txt" ]; then
+            echo "## CI Provenance (F-07)" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            cat "${RUNNER_TEMP}/hermes-ci-verify/ci-provenance.txt" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
           fi
-          if [ -f alignment-report.md ]; then
-            cat alignment-report.md >> "$GITHUB_STEP_SUMMARY"
+          if [ -f "${RUNNER_TEMP}/hermes-ci-verify/security-regression-latest.md" ]; then
+            cat "${RUNNER_TEMP}/hermes-ci-verify/security-regression-latest.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f "${RUNNER_TEMP}/hermes-ci-verify/alignment-report.md" ]; then
+            cat "${RUNNER_TEMP}/hermes-ci-verify/alignment-report.md" >> "$GITHUB_STEP_SUMMARY"
           fi
 
   security-audit:

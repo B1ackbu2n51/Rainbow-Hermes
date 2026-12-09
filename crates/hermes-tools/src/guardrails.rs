@@ -1924,8 +1924,49 @@ impl GuardrailConfig {
         host == "local" || host.ends_with(".local")
     }
 
+    /// Parst alternative IPv4-Darstellungen (Dezimal-Integer wie `2130706433`, Hex `0x7f000001`,
+    /// Oktal `0177.0.0.1`, Kurzformen wie `127.1` / `169.254.43518`) gemäß BSD-`inet_aton`-Regeln
+    /// als Defense-in-Depth neben der URL-Normalisierung.
+    pub(crate) fn parse_nonstandard_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+        let clean = Self::normalize_url_host(host);
+        if clean.is_empty() || clean.contains(':') {
+            return None;
+        }
+        let parts: Vec<&str> = clean.split('.').collect();
+        if parts.is_empty() || parts.len() > 4 || parts.iter().any(|p| p.is_empty()) {
+            return None;
+        }
+        let mut nums: Vec<u32> = Vec::with_capacity(parts.len());
+        for part in parts {
+            let val = if let Some(hex) = part.strip_prefix("0x") {
+                if hex.is_empty() {
+                    return None;
+                }
+                u32::from_str_radix(hex, 16).ok()?
+            } else if let Some(oct) = part.strip_prefix('0')
+                && !oct.is_empty()
+            {
+                u32::from_str_radix(oct, 8).ok()?
+            } else {
+                part.parse::<u32>().ok()?
+            };
+            nums.push(val);
+        }
+        let addr_u32 = match nums.as_slice() {
+            [a] => *a,
+            [a, b] if *a <= 0xff && *b <= 0x00ff_ffff => (*a << 24) | *b,
+            [a, b, c] if *a <= 0xff && *b <= 0xff && *c <= 0xffff => (*a << 24) | (*b << 16) | *c,
+            [a, b, c, d] if *a <= 0xff && *b <= 0xff && *c <= 0xff && *d <= 0xff => {
+                (*a << 24) | (*b << 16) | (*c << 8) | *d
+            }
+            _ => return None,
+        };
+        Some(std::net::Ipv4Addr::from(addr_u32))
+    }
+
     /// Strenger Redirect-Hop-Guard für `WEB_HTTP_CLIENT` (`web_extract`): blockiert JEDEN
-    /// HTTP-Redirect auf Nicht-HTTP(S), Userinfo-URLs, Localhost oder private/Link-Local/Metadata-IPs.
+    /// HTTP-Redirect auf Nicht-HTTP(S), Userinfo-URLs, Localhost oder private/Link-Local/Metadata-IPs
+    /// (inkl. Kurz-/Oktal-/Dezimal-IPv4-Formen und IPv4-mapped IPv6).
     pub fn check_redirect_url(url: &reqwest::Url) -> Result<(), String> {
         let scheme = url.scheme();
         if scheme != "http" && scheme != "https" {
@@ -1943,7 +1984,11 @@ impl GuardrailConfig {
             {
                 return Err(format!("SSRF-Redirect auf internen Host blockiert: {h}"));
             }
-            if let Ok(ip) = h.parse::<std::net::IpAddr>()
+            let parsed_ip = h
+                .parse::<std::net::IpAddr>()
+                .ok()
+                .or_else(|| Self::parse_nonstandard_ipv4(&h).map(std::net::IpAddr::V4));
+            if let Some(ip) = parsed_ip
                 && (Self::is_cloud_metadata_ip(ip) || Self::is_ssrf_blocked_ip(ip))
             {
                 return Err(format!("SSRF-Redirect auf private/lokale IP blockiert: {ip}"));
@@ -2031,8 +2076,12 @@ impl GuardrailConfig {
             return Ok(());
         }
 
-        // IPv4 / IPv6 (Url::parse normalisiert auch Integer-/Oktal-/Hex-IPs wie 2130706433 → 127.0.0.1!)
-        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        // IPv4 / IPv6 (inkl. Integer-/Oktal-/Hex-/Kurz-IPv4 wie 2130706433 / 127.1 → 127.0.0.1)
+        if let Some(ip) = host
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .or_else(|| Self::parse_nonstandard_ipv4(&host).map(std::net::IpAddr::V4))
+        {
             if Self::is_cloud_metadata_ip(ip) {
                 return Err(format!("Cloud-Metadata-IP blockiert: {}", raw_url));
             }
@@ -2113,7 +2162,11 @@ impl GuardrailConfig {
         }
         let port = parsed.port_or_known_default().unwrap_or(80);
 
-        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if let Some(ip) = host
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .or_else(|| Self::parse_nonstandard_ipv4(&host).map(std::net::IpAddr::V4))
+        {
             if Self::is_cloud_metadata_ip(ip) {
                 return Err(format!("Cloud-Metadata-IP blockiert: {url}"));
             }
@@ -2164,6 +2217,33 @@ impl GuardrailConfig {
             }
         }
         Ok(addrs)
+    }
+
+    /// Einheitliche Outbound-URL-Fassade mit DNS-Pinning: parst und validiert Scheme (`http`/`https`),
+    /// verbietet Userinfo (`@`), prüft Domain-Whitelist, blockiert Cloud-Metadata (immer) sowie
+    /// private/Localhost-IPs NACH der DNS-Auflösung gemäß `self`, und liefert die normalisierte URL
+    /// zusammen mit den gepinnten `SocketAddr`-Zieladressen für `reqwest::Client::builder().resolve_to_addrs(...)`.
+    pub async fn resolve_and_validate_outbound_url(
+        &self,
+        raw_url: &str,
+    ) -> Result<(reqwest::Url, Vec<std::net::SocketAddr>), String> {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() {
+            return Err("Leere URL abgelehnt".to_string());
+        }
+        let mut parsed = reqwest::Url::parse(trimmed)
+            .map_err(|e| format!("Ungültige URL '{raw_url}': {e}"))?;
+        let addrs = self.check_url_with_dns(trimmed).await?;
+        if let Some(host_raw) = parsed.host_str().map(str::to_string) {
+            let clean = Self::normalize_url_host(&host_raw);
+            if host_raw.ends_with('.')
+                && clean.parse::<std::net::IpAddr>().is_err()
+                && !clean.is_empty()
+            {
+                let _ = parsed.set_host(Some(&clean));
+            }
+        }
+        Ok((parsed, addrs))
     }
 
     /// Statischer Outbound-URL-Guard mit DNS-Auflösung: blockiert immer Cloud-Metadata-Hosts/-IPs
@@ -3430,5 +3510,89 @@ mod tests {
             g.command_blocked_path_reason("cargo test --workspace").is_none(),
             "normal cargo test must not be falsely blocked"
         );
+    }
+
+    #[tokio::test]
+    async fn v059_resolve_and_validate_outbound_url_and_shorthand_ipv4_hardening() {
+        // Non-standard / shorthand IPv4 forms
+        assert_eq!(
+            GuardrailConfig::parse_nonstandard_ipv4("2130706433"),
+            Some(std::net::Ipv4Addr::new(127, 0, 0, 1))
+        );
+        assert_eq!(
+            GuardrailConfig::parse_nonstandard_ipv4("127.1"),
+            Some(std::net::Ipv4Addr::new(127, 0, 0, 1))
+        );
+        assert_eq!(
+            GuardrailConfig::parse_nonstandard_ipv4("0177.0.0.1"),
+            Some(std::net::Ipv4Addr::new(127, 0, 0, 1))
+        );
+        assert_eq!(
+            GuardrailConfig::parse_nonstandard_ipv4("0x7f000001"),
+            Some(std::net::Ipv4Addr::new(127, 0, 0, 1))
+        );
+        assert_eq!(
+            GuardrailConfig::parse_nonstandard_ipv4("169.254.43518"),
+            Some(std::net::Ipv4Addr::new(169, 254, 169, 254))
+        );
+        assert_eq!(GuardrailConfig::parse_nonstandard_ipv4("example.com"), None);
+
+        // Redirect hardening covers decimal/short/octal IPv4 and IPv4-mapped IPv6
+        for bad in [
+            "http://2130706433/",
+            "http://127.1/",
+            "http://0177.0.0.1/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://[fd00:ec2::254]/",
+            "http://user:pass@example.com/",
+        ] {
+            let u = reqwest::Url::parse(bad).unwrap();
+            assert!(
+                GuardrailConfig::check_redirect_url(&u).is_err(),
+                "check_redirect_url must block {bad}"
+            );
+        }
+
+        // Strict default guard blocks loopback & metadata
+        let strict = GuardrailConfig::default();
+        assert!(
+            strict
+                .resolve_and_validate_outbound_url("http://127.0.0.1:8080/health")
+                .await
+                .is_err()
+        );
+        assert!(
+            strict
+                .resolve_and_validate_outbound_url("http://169.254.169.254/latest/meta-data/")
+                .await
+                .is_err()
+        );
+
+        // Private/localhost opt-in returns pinned SocketAddr for loopback, STILL blocks metadata!
+        let local_ok = GuardrailConfig {
+            allow_private_urls: true,
+            allow_localhost: true,
+            ..GuardrailConfig::default()
+        };
+        let (parsed, addrs) = local_ok
+            .resolve_and_validate_outbound_url("http://127.0.0.1:8080/ok")
+            .await
+            .unwrap();
+        assert_eq!(parsed.host_str(), Some("127.0.0.1"));
+        assert_eq!(
+            addrs,
+            vec![std::net::SocketAddr::from(([127, 0, 0, 1], 8080))]
+        );
+        for meta in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+        ] {
+            assert!(
+                local_ok.resolve_and_validate_outbound_url(meta).await.is_err(),
+                "metadata must ALWAYS be blocked even with allow_private_urls=true: {meta}"
+            );
+        }
     }
 }

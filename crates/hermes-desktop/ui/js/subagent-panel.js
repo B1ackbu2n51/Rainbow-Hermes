@@ -61,6 +61,37 @@
         }
     }
 
+    function getAllDelegations() {
+        const out = [];
+        for (const map of bySession.values()) {
+            if (!map) continue;
+            for (const it of map.values()) {
+                if (it) out.push(it);
+            }
+        }
+        return out;
+    }
+
+    function hasPendingApprovalForChild(childSid) {
+        if (!childSid) return false;
+        const pending = global.__pendingApprovalSessionIds;
+        if (!pending) return false;
+        const key = String(childSid);
+        if (typeof pending.has === 'function') return pending.has(key);
+        if (Array.isArray(pending)) return pending.includes(key);
+        return false;
+    }
+
+    function hasPendingClarifyForChild(childSid) {
+        if (!childSid) return false;
+        const pending = global.__pendingClarifySessionIds;
+        if (!pending) return false;
+        const key = String(childSid);
+        if (typeof pending.has === 'function') return pending.has(key);
+        if (Array.isArray(pending)) return pending.includes(key);
+        return false;
+    }
+
     function getVisibleItems(sid) {
         const map = bySession.get(sid);
         if (!map) return [];
@@ -263,7 +294,9 @@
     }
 
     function setActiveSession(sessionId) {
-        activeSessionId = sessionId || null;
+        const nextSid = sessionId || null;
+        const changed = nextSid !== activeSessionId;
+        activeSessionId = nextSid;
         if (selectedId) {
             const map = activeSessionId ? bySession.get(activeSessionId) : null;
             if (!map || !map.has(selectedId)) selectedId = null;
@@ -271,6 +304,14 @@
         render();
         renderTodoBar();
         if (activeSessionId) refresh(activeSessionId);
+        if (changed) {
+            if (typeof global.refreshPendingRequests === 'function') {
+                global.refreshPendingRequests();
+            }
+            if (typeof global.renderSessionTree === 'function' && activeSessionId) {
+                global.renderSessionTree();
+            }
+        }
     }
 
     function select(id) {
@@ -333,9 +374,16 @@
             const isLive = it.status === 'running' || it.status === 'queued';
             const shortId = String(it.id || '').slice(0, 8);
             const elapsed = formatElapsed(it.created_at, it.finished_at);
+            const hasPendingApproval = isLive && hasPendingApprovalForChild(it.child_session_id);
+            const hasPendingClarify = isLive && !hasPendingApproval && hasPendingClarifyForChild(it.child_session_id);
+            const approvalPill = hasPendingApproval
+                ? '<span class="h-subagent-approval-pill" title="Subagent wartet auf deine Freigabe im Hauptchat">🛡️ Freigabe offen</span>'
+                : (hasPendingClarify
+                    ? '<span class="h-subagent-approval-pill" title="Subagent wartet auf deine Antwort im Hauptchat">❓ Rückfrage offen</span>'
+                    : '');
             const subtitle = isLive
-                ? `Child ${esc(it.child_session_id || shortId)} · läuft…`
-                : esc((it.error || it.result_summary || it.status || '').replace(/\s+/g, ' ').slice(0, 110));
+                ? `Child ${it.child_session_id || shortId} · ${hasPendingApproval ? 'wartet auf Freigabe…' : (hasPendingClarify ? 'wartet auf Antwort…' : 'läuft…')}`
+                : String(it.error || it.result_summary || it.status || '').replace(/\s+/g, ' ').slice(0, 110);
 
             const dismissBtn = !isLive
                 ? `<button type="button" class="h-queue-btn" data-sub-action="dismiss" data-sub-id="${esc(it.id)}" title="Aus Leiste ausblenden">✕</button>`
@@ -350,7 +398,7 @@
                     <div class="h-subagent-controls">
                         <input type="text" class="h-queue-edit-input h-subagent-steer-input" data-sub-id="${esc(it.id)}" value="${esc(draftVal)}" placeholder="Hinweis / Steer an Subagent senden…" />
                         <button type="button" class="h-subagent-btn-primary" data-sub-action="steer" data-sub-id="${esc(it.id)}" title="Sanfte Kurskorrektur einspeisen">🧭 Steer</button>
-                        <button type="button" class="h-subagent-btn-primary" style="background:#d97706;" data-sub-action="steer-interrupt" data-sub-id="${esc(it.id)}" title="Laufendes Streaming sofort unterbrechen und umlenken">⚡ Interrupt</button>
+                        <button type="button" class="h-subagent-btn-warn" data-sub-action="steer-interrupt" data-sub-id="${esc(it.id)}" title="Laufendes Streaming sofort unterbrechen und umlenken">⚡ Interrupt</button>
                         <button type="button" class="h-subagent-btn-danger" data-sub-action="interrupt" data-sub-id="${esc(it.id)}">⏹ Stop</button>
                     </div>
                     ${fb ? `<div class="h-subagent-feedback ${fb.error ? 'is-error' : ''}">${esc(fb.msg)}</div>` : ''}
@@ -376,11 +424,12 @@
             }
 
             return `
-                <div class="h-subagent-row-wrap ${isSelected ? 'is-selected' : ''}">
+                <div class="h-subagent-row-wrap ${isSelected ? 'is-selected' : ''} ${(hasPendingApproval || hasPendingClarify) ? 'has-pending-approval' : ''}">
                     <div class="h-subagent-row" data-sub-action="toggle-select" data-sub-id="${esc(it.id)}">
                         ${statusGlyphHtml(it.status)}
                         <span class="h-subagent-goal">${esc(it.goal || 'Subagent')}</span>
                         <span class="h-subagent-meta">${esc(subtitle)}</span>
+                        ${approvalPill}
                         ${elapsed ? `<span class="h-subagent-timer" data-sub-timer-id="${esc(it.id)}">${esc(elapsed)}</span>` : ''}
                         <button type="button" class="h-queue-btn" data-sub-action="toggle-select" data-sub-id="${esc(it.id)}" title="Details &amp; Transkript">${isSelected ? '▴' : '▾'}</button>
                         ${dismissBtn}
@@ -786,12 +835,55 @@
             : (rawStatus === 'failed' || rawStatus === 'timed_out' || rawStatus === 'stopped')
               ? 'is-error'
               : 'is-running';
-        const goalTitle = (m && m.goal) || delObj.goal || argObj.goal || argObj.task || argObj.prompt || tc.args_summary || 'Subagent-Delegation';
+        const rawAction = String(argObj.action || delObj.action || '').trim().toLowerCase();
+        const shortId = delId ? String(delId).slice(0, 8) : '';
+        const idSuffix = shortId ? ` #${esc(shortId)}` : '';
+        const explicitGoal = String((m && m.goal) || delObj.goal || argObj.goal || argObj.task || argObj.prompt || '').trim();
+        const rawArgsSummary = tc && tc.args_summary ? String(tc.args_summary).trim() : '';
+        const nonJsonSummary = (rawArgsSummary && !rawArgsSummary.startsWith('{') && !rawArgsSummary.startsWith('['))
+            ? rawArgsSummary
+            : '';
+        let titleHtml = '';
+        if (rawAction === 'wait' && !argObj.goal && !argObj.task && !argObj.prompt) {
+            titleHtml = explicitGoal
+                ? `⏳ Warte auf Subagent${idSuffix}: ${esc(explicitGoal.slice(0, 90))}`
+                : `⏳ Warte auf Subagent${idSuffix}`;
+        } else if (rawAction === 'status' && !argObj.goal && !argObj.task && !argObj.prompt) {
+            titleHtml = explicitGoal
+                ? `🔎 Status Subagent${idSuffix}: ${esc(explicitGoal.slice(0, 90))}`
+                : `🔎 Status von Subagent${idSuffix}`;
+        } else if ((rawAction === 'stop' || rawAction === 'cancel' || rawAction === 'interrupt') && !argObj.goal && !argObj.task && !argObj.prompt) {
+            titleHtml = explicitGoal
+                ? `⏹ Stoppe Subagent${idSuffix}: ${esc(explicitGoal.slice(0, 90))}`
+                : `⏹ Stoppe Subagent${idSuffix}`;
+        } else if (rawAction === 'steer' && !argObj.goal && !argObj.task && !argObj.prompt) {
+            titleHtml = `🧭 Steuere Subagent${idSuffix}`;
+        } else if (rawAction === 'list' && !argObj.goal && !argObj.task && !argObj.prompt) {
+            titleHtml = '📋 Subagenten-Übersicht';
+        } else {
+            const goalTitle = explicitGoal || nonJsonSummary || (shortId ? `#${shortId}` : 'Subagent-Delegation');
+            titleHtml = `🤖 Subagent: ${esc(String(goalTitle).slice(0, 110))}`;
+        }
         const descFromArgs = (m && m.context) || delObj.context || argObj.context || argObj.description || '';
         const assignedProfile = delObj.assigned_profile || argObj.profile || '';
         const assignedRole = delObj.assigned_role || argObj.role || '';
         const resultText = (m && m.resultSummary) || delObj.result_summary || delObj.error || delObj.note || '';
-        const summaryText = resultText || descFromArgs || (done ? String(tc.output || '') : 'Subagent arbeitet…');
+        let fallbackOutput = '';
+        if (done && tc && tc.output !== null && tc.output !== undefined) {
+            if (parsed && typeof parsed === 'object') {
+                fallbackOutput = String(parsed.message || parsed.summary || '').trim()
+                    || (rawStatus === 'completed'
+                        ? 'Subagent erfolgreich abgeschlossen.'
+                        : rawStatus === 'stopped'
+                            ? 'Subagent wurde gestoppt.'
+                            : rawStatus === 'running' || rawStatus === 'started'
+                                ? 'Subagent arbeitet noch…'
+                                : String(tc.output || ''));
+            } else {
+                fallbackOutput = String(tc.output || '');
+            }
+        }
+        const summaryText = resultText || descFromArgs || fallbackOutput || (rawAction === 'wait' ? 'Warte auf Ergebnis des Subagenten…' : 'Subagent arbeitet…');
         const contextBlock = (descFromArgs && resultText && descFromArgs !== resultText)
             ? `<div class="delegate-tool-context">${esc(String(descFromArgs).slice(0, 400))}</div>`
             : '';
@@ -805,7 +897,7 @@
         return `
             <div class="delegate-tool-card ${statusCls}" data-delegate-card="">
                 <div class="delegate-tool-header">
-                    <span class="delegate-tool-title">🤖 Subagent: ${esc(String(goalTitle).slice(0, 110))}</span>
+                    <span class="delegate-tool-title">${titleHtml}</span>
                     <span class="delegate-tool-badge ${statusCls}">${statusLabel}</span>
                 </div>
                 <div class="delegate-tool-meta">
@@ -836,6 +928,7 @@
         buildDelegateToolCard,
         buildTodoToolCard,
         getItemsForSession: (sid) => getVisibleItems(sid),
+        getAllDelegations,
         getTodosForSession: (sid) => (todosBySession.get(sid) ? todosBySession.get(sid).todos : []),
         clearAllForTests: () => {
             bySession.clear();

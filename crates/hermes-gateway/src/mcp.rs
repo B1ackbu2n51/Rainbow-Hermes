@@ -1619,28 +1619,37 @@ impl McpManager {
 
         #[cfg(windows)]
         struct ChildKillGuard {
-            child: hermes_tools::sandbox::win_restricted_token::SuspendedJobChild,
+            child: Option<hermes_tools::sandbox::win_restricted_token::SuspendedJobChild>,
             ephemeral_work_dir: PathBuf,
         }
         #[cfg(not(windows))]
         struct ChildKillGuard {
-            child: std::process::Child,
+            child: Option<std::process::Child>,
             ephemeral_work_dir: PathBuf,
         }
         impl Drop for ChildKillGuard {
             fn drop(&mut self) {
                 #[cfg(windows)]
                 {
-                    self.child.terminate();
-                }
-                #[cfg(unix)]
-                {
-                    let _ = hermes_tools::sandbox::kill_process_group(self.child.id());
+                    if let Some(child) = self.child.take() {
+                        // RT-05: `SuspendedJobChild` owns `job_guard: ChildJobGuard` configured with
+                        // `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Calling `terminate()` kills the primary
+                        // process immediately, and dropping `child` closes the Windows Job Object handle
+                        // so the entire descendant process tree is terminated BEFORE removing `ephemeral_work_dir`.
+                        child.terminate();
+                        drop(child);
+                    }
                 }
                 #[cfg(not(windows))]
                 {
-                    let _ = self.child.kill();
-                    let _ = self.child.wait();
+                    if let Some(mut child) = self.child.take() {
+                        #[cfg(unix)]
+                        {
+                            let _ = hermes_tools::sandbox::kill_process_group(child.id());
+                        }
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
                 }
                 let _ = std::fs::remove_dir_all(&self.ephemeral_work_dir);
             }
@@ -1661,7 +1670,30 @@ impl McpManager {
 
         let (cmd, launch_args) =
             Self::resolve_stdio_launch(entry).ok_or_else(|| "Kein Command konfiguriert".to_string())?;
-        if matches!(backend, hermes_tools::sandbox::SandboxBackend::Os) && !Self::command_exists(&cmd) {
+
+        // RT-05: Atomically verify command allowlist + SHA-256 pin right before spawn and keep the
+        // open read-only handle (`FILE_SHARE_READ` on Windows) alive across process creation so the
+        // binary cannot be swapped on disk between hashing and spawn.
+        let verified_cmd = policy.validate_and_resolve_command(&cmd)?;
+        let resolved_host_cmd = verified_cmd
+            .resolved_path
+            .as_deref()
+            .map(crate::mcp_security::strip_windows_verbatim_prefix)
+            .map(|p| p.to_string_lossy().to_string());
+        // For native host execution (`Os` / `Bwrap`), spawn the exact verified canonical binary path
+        // instead of re-resolving bare `cmd` from `PATH`. Container/WSL backends execute `cmd` inside guest.
+        let spawn_cmd = match &backend {
+            hermes_tools::sandbox::SandboxBackend::Os
+            | hermes_tools::sandbox::SandboxBackend::Bwrap => {
+                resolved_host_cmd.as_deref().unwrap_or(&cmd).to_string()
+            }
+            _ => cmd.clone(),
+        };
+        let pinned_binary_handle = verified_cmd._pinned_handle;
+
+        if matches!(backend, hermes_tools::sandbox::SandboxBackend::Os)
+            && !Self::command_exists(&spawn_cmd)
+        {
             return Err(format!("Binary nicht gefunden: {}", cmd));
         }
 
@@ -1698,14 +1730,14 @@ impl McpManager {
             let (prog, spawn_args) =
                 match crate::mcp_security::wrap_mcp_stdio_command_for_backend(
                     &backend,
-                    &cmd,
+                    &spawn_cmd,
                     &launch_args,
                     &work_dir,
                     &extra_ro_dirs,
                     policy.allow_network,
                 ) {
                     Ok(Some((wprog, wargs))) => (wprog, wargs),
-                    Ok(None) => (cmd.clone(), launch_args.clone()),
+                    Ok(None) => (spawn_cmd.clone(), launch_args.clone()),
                     Err(e) => {
                         let _ = std::fs::remove_dir_all(&work_dir);
                         return Err(e);
@@ -1744,7 +1776,7 @@ impl McpManager {
                 }
             };
             ChildKillGuard {
-                child: spawned,
+                child: Some(spawned),
                 ephemeral_work_dir: work_dir,
             }
         };
@@ -1752,7 +1784,7 @@ impl McpManager {
         #[cfg(not(windows))]
         let mut child_guard = {
             let mut command = match Self::build_stdio_command(
-                &cmd,
+                &spawn_cmd,
                 &launch_args,
                 &entry.env,
                 &backend,
@@ -1775,15 +1807,18 @@ impl McpManager {
                 }
             };
             ChildKillGuard {
-                child: spawned,
+                child: Some(spawned),
                 ephemeral_work_dir: work_dir,
             }
         };
 
+        // Release the TOCTOU binary lock handle now that the verified executable has been spawned.
+        drop(pinned_binary_handle);
+
         let stdout = child_guard
             .child
-            .stdout
-            .take()
+            .as_mut()
+            .and_then(|c| c.stdout.take())
             .ok_or_else(|| "Kein stdout-Handle".to_string())?;
         let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
         std::thread::spawn(move || {
@@ -1804,8 +1839,8 @@ impl McpManager {
 
         let mut stdin = child_guard
             .child
-            .stdin
-            .take()
+            .as_mut()
+            .and_then(|c| c.stdin.take())
             .ok_or_else(|| "Kein stdin-Handle".to_string())?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
         let poll_interval = std::time::Duration::from_millis(100);

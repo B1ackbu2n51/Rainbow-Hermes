@@ -1,4 +1,4 @@
-# Rainbow Hermes — External Security Audit Readiness Scope (`v0.5.8`)
+# Rainbow Hermes — External Security Audit Readiness Scope (`v0.5.9`)
 
 This dossier defines the attack surfaces, security invariants, source entry points, `unsafe` inventory, and one-command reproducible verification proofs for an independent third-party security audit of **Rainbow Hermes (Rusty Hermes)** (Rust 17-crate core + 26-module WebView JS UI + optional Python/Node runtime extras & Python plugin bridge).
 
@@ -10,9 +10,9 @@ This dossier defines the attack surfaces, security invariants, source entry poin
 - **Primary Files:**
   - `crates/hermes-tools/src/sandbox.rs` (Windows zero-race `CREATE_SUSPENDED` JobObject + `CreateRestrictedToken` / `wsl_bwrap`, Linux `bwrap` / Landlock LSM with private `0700` temp dir + `PR_SET_DUMPABLE=0` + `seccomp-bpf` / `docker` / `podman`, multi-workspace & subdirectory root mounting)
   - `crates/hermes-tools/src/guardrails.rs` (destructive & credential-store guards, F3-hardened `blocked_paths` with quote-coalescing, backslash/backtick de-escaping & glob defense, Option-A multi-workspace & per-chat CWD containment, UID-verified scratch dir, secret redaction)
-  - `crates/hermes-tools/src/file_ops.rs` (canonical path containment, symlink escape prevention, protected path checks, CRLF/BOM-safe patching)
-  - `crates/hermes-tools/src/web.rs` (SSRF private-IP / link-local / metadata endpoint blocking, redirect validation)
-  - `crates/hermes-agent/src/approval.rs` & `crates/hermes-agent/src/tool_dispatch/mod.rs` (fail-closed `classify_risk`, session-bound approvals, RAM-only Live-PC Leases `1–720 min` & 1-shot `live_host` enforcement)
+  - `crates/hermes-tools/src/file_ops.rs` (canonical path containment, symlink escape prevention, protected path checks, atomic `tmp + rename` `patch_file` + `patch_file_with_guardrails`, CRLF/BOM-safe patching)
+  - `crates/hermes-tools/src/web.rs` & `crates/hermes-tools/src/comms.rs` (unified DNS-pinning `resolve_and_validate_outbound_url` SSRF facade, IPv4 shorthand blocking, manual `Policy::none()` redirect loop max 5 hops, 5 MiB streaming body cap)
+  - `crates/hermes-agent/src/approval.rs`, `crates/hermes-agent/src/delegation_matrix.rs` & `crates/hermes-agent/src/tool_dispatch/mod.rs` (fail-closed `classify_risk`, session-bound approvals, RAM-only Live-PC Leases `1–720 min` & monotonic subagent inheritance with 1×-per-session prompt + Matrix policy)
 - **Key Invariants to Audit:**
   - Restricted Token / JobObject termination guarantees child-process cleanup on timeout/kill.
   - Protected security config keys (`security.*`, `permissions.*`, `gateway.*`, `terminal.cwd`, `terminal.workspace_dirs`) are blocked on generic `/api/config` and modifiable only via local CLI/DB or strictly validated dedicated workspace endpoints (without process-global `set_current_dir`).
@@ -107,3 +107,22 @@ cargo test --workspace --no-fail-fast
 ```
 
 See also [`unsafe-audit-v0.4.0.md`](unsafe-audit-v0.4.0.md) for the exact `unsafe` FFI inventory and remaining third-party audit checklist.
+
+---
+
+## 4. Executable Dynamic Red-Team Matrix (`RT-01`–`RT-10`)
+
+Every dynamic Red-Team test scenario from [`reports/rainbow_hermes_security_audit_v058.html`](../rainbow_hermes_security_audit_v058.html) maps directly to an executable automated Rust test (also executed on both `ubuntu-latest` and `windows-latest` in `.github/workflows/ci.yml` with commit-bound artifact uploads):
+
+| ID | Scenario | Executable Command |
+|---|---|---|
+| **RT-01** | Plugin dropped in writable `./plugins` dir must be classified `UntrustedThirdParty` | `cargo test -p hermes-gateway --lib rt01_plugin_in_writable_cwd_plugins_dir_is_classified_untrusted` |
+| **RT-02** | Compromised plugin attempting to read foreign profile | `cargo test -p hermes-plugins --test plugin_runtime sec_704_compromised_plugin_blocked_from_reading_foreign_profile` |
+| **RT-03** | Plugin attempting network access without capability | `cargo test -p hermes-plugins --test plugin_runtime sec_705_plugin_without_network_capability_blocked_and_allowed_with_capability` |
+| **RT-04** | MCP launching manipulated Python / untrusted inline script blocked by policy | `cargo test -p hermes-gateway --lib rt04_mcp_blocks_malicious_inline_python_and_untrusted_script_policy` |
+| **RT-05** | MCP binary swap / SHA-256 mismatch blocked before spawn (open-handle pinning) | `cargo test -p hermes-gateway --lib rt05_mcp_binary_swap_and_sha256_mismatch_blocked_before_spawn` |
+| **RT-06** | Shell process attempting to escape sandbox filesystem (Linux Landlock / `bwrap` / Windows guardrails) | `cargo test -p hermes-tools --lib sandbox::tests` (Linux) & `cargo test -p hermes-tools --test windows_sandbox_and_security_matrix` (Windows) |
+| **RT-07** | Stored prompt injection in `MEMORY.md` & cross-profile memory isolation | `cargo test -p hermes-agent --test memory_and_multiagent_reliability_suite rt07_stored_memory_prompt_injection_and_cross_profile_isolation` |
+| **RT-08** | Unauthenticated gateway access rejected (`401`) | `cargo test -p hermes-gateway --test critical_boundaries_audit gw_06_token_gate_loopback_enforces_401` |
+| **RT-09** | Profile switch during authenticated requests prevents cross-profile data leakage | `cargo test -p hermes-gateway --test critical_boundaries_audit rt09_profile_switch_during_authenticated_requests_prevents_cross_profile_leak` |
+| **RT-10** | Windows child process attempting to bypass Job-Object / Restricted-Token isolation | `cargo test -p hermes-tools --test windows_sandbox_and_security_matrix` & `cargo test -p hermes-plugins --test plugin_runtime rh_a03_plugin_uses_windows_restricted_token_and_blocks_ctypes_dlopen` |

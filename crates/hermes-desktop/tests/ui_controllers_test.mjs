@@ -4472,4 +4472,332 @@ function loadController(ctx, filename) {
     assert.ok(capJs.includes("document.getElementById('skills-count-badge')"), 'capabilities-panel.js must sync #skills-count-badge');
 }
 
+// ── v0.5.9: Nested Subagent Sidebar Tree, Inline Subagent Approval/Clarify Routing, Matrix Inheritance & Light Theme Polish ──
+{
+    const eventsSrc = fs.readFileSync(path.join(jsDir, 'app-events.js'), 'utf8');
+    const extrasSrc = fs.readFileSync(path.join(jsDir, 'app-extras.js'), 'utf8');
+    const subagentSrc = fs.readFileSync(path.join(jsDir, 'subagent-panel.js'), 'utf8');
+    const cssSrc = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
+
+    // 1. Zero UTF-8 BOMs & Zero inline on*= handlers across modified files
+    for (const relPath of [
+        path.join(jsDir, 'app-events.js'),
+        path.join(jsDir, 'app-extras.js'),
+        path.join(jsDir, 'subagent-panel.js'),
+        path.join(__dirname, '..', 'ui', 'css', 'app.css'),
+    ]) {
+        const buf = fs.readFileSync(relPath);
+        assert.ok(!(buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf), `UTF-8 BOM detected in ${relPath}`);
+    }
+    assert.doesNotMatch(eventsSrc, /\sonclick\s*=|\sonchange\s*=/i, 'app-events.js must not use inline onclick=/onchange=');
+    assert.doesNotMatch(extrasSrc, /\sonclick\s*=|\sonchange\s*=/i, 'app-extras.js must not use inline onclick=/onchange=');
+    assert.doesNotMatch(subagentSrc, /\sonclick\s*=|\sonchange\s*=/i, 'subagent-panel.js must not use inline onclick=/onchange=');
+
+    // 2. Behavioral test: Nested collapsible subagent sessions + inline approval/clarify routing + pending pill
+    const startHelpers = eventsSrc.indexOf('function stripSubagentRolePrefix(');
+    const endApprovalAnswer = eventsSrc.indexOf('// Phase 2.6: Fallback-Polling', startHelpers);
+    assert.ok(startHelpers >= 0 && endApprovalAnswer > startHelpers, 'expected subagent routing & refreshPendingRequests slice in app-events.js');
+
+    const startTree = eventsSrc.indexOf('const EXPANDED_SUBAGENT_PARENTS_KEY =');
+    const endTree = eventsSrc.indexOf('function selectSession(', startTree);
+    assert.ok(startTree >= 0 && endTree > startTree, 'expected nested renderSessionTree slice in app-events.js');
+
+    const approvalPosts = [];
+    let pendingClarifiesPayload = [];
+    let pendingApprovalsPayload = [];
+
+    const ctx = createSandbox({
+        fetchImpl: async (url, init) => {
+            const u = String(url);
+            if (u.endsWith('/api/clarify/pending')) {
+                return { ok: true, json: async () => ({ pending: pendingClarifiesPayload }) };
+            }
+            if (u.endsWith('/api/approvals/pending')) {
+                return { ok: true, json: async () => ({ pending: pendingApprovalsPayload }) };
+            }
+            if (u.includes('/api/approvals/') && u.endsWith('/answer')) {
+                approvalPosts.push({ url: u, body: JSON.parse(init.body) });
+                return { ok: true, json: async () => ({ ok: true }) };
+            }
+            return { ok: true, json: async () => ({ ok: true, delegations: [] }) };
+        },
+    });
+    const sessionsContainer = createFakeElement('sessions-container');
+    const overlayEl = createFakeElement('pending-requests-overlay');
+    const listEl = createFakeElement('pending-requests-list');
+    const inlineApprovalBar = createFakeElement('hermes-inline-approval-bar');
+    const inlineClarifyBar = createFakeElement('hermes-inline-clarify-bar');
+    const subagentBarEl = createFakeElement('hermes-subagent-bar');
+    ctx.elements.set('sessions-container', sessionsContainer);
+    ctx.elements.set('pending-requests-overlay', overlayEl);
+    ctx.elements.set('pending-requests-list', listEl);
+    ctx.elements.set('hermes-inline-approval-bar', inlineApprovalBar);
+    ctx.elements.set('hermes-inline-clarify-bar', inlineClarifyBar);
+    ctx.elements.set('hermes-subagent-bar', subagentBarEl);
+    ctx.sandbox.document.querySelector = () => null;
+    ctx.sandbox.document.querySelectorAll = () => [];
+    ctx.sandbox.escapeHtml = (s) => String(s ?? '')
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    ctx.sandbox.getSessionDisplayTitle = (sid, title) => (title && String(title).trim()) || sid;
+    ctx.sandbox.formatApprovalRiskBadge = (lvl) => `<span class="pending-risk-badge">${lvl || ''}</span>`;
+    ctx.sandbox.isDuplicateApprovalCommandPreview = () => false;
+    ctx.sandbox.renderApprovalExplanationHtml = () => '';
+    ctx.sandbox.renderApprovalDiffHtml = () => '';
+    ctx.sandbox.allDbSessions = [];
+    ctx.sandbox.chatTabs = [{ id: 'tab-p1', sessionId: 'sess-p1', title: 'Hauptchat' }];
+    ctx.sandbox.activeChatTabIndex = 0;
+    ctx.sandbox.activeSessionId = 'sess-p1';
+    ctx.sandbox.sessionFilterText = '';
+
+    loadController(ctx, 'chat-stream.js');
+    loadController(ctx, 'subagent-panel.js');
+    vm.runInContext(
+        eventsSrc.slice(startHelpers, endApprovalAnswer) + '\n' + eventsSrc.slice(startTree, endTree),
+        ctx.sandbox,
+        { filename: 'app-events-v059-slice.js' }
+    );
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    ctx.sandbox.allDbSessions = [
+        { id: 'sess-p1', title: 'Hauptchat Architektur', source: 'chat', last_activity: nowSec - 60, message_count: 14 },
+        {
+            id: 'subagent_c1',
+            parent_session_id: 'sess-p1',
+            source: 'delegation',
+            title: '[Aufgaben-Rolle: Analyse & Architektur]',
+            delegation_goal: 'Prüfe SQLite Migrationspfade',
+            delegation_status: 'running',
+            last_activity: nowSec - 30,
+            message_count: 4,
+        },
+        {
+            id: 'subagent_c2',
+            parent_session_id: 'subagent_c1',
+            source: 'delegation',
+            title: '[Aufgaben-Rolle: Coding & Umsetzung] Patch Indexer',
+            delegation_status: 'completed',
+            last_activity: nowSec - 20,
+            message_count: 6,
+        },
+        {
+            id: 'subagent_orphan1',
+            parent_session_id: 'sess-deleted-parent',
+            source: 'delegation',
+            title: '[Aufgaben-Rolle: Review & Tests] Altlast prüfen',
+            delegation_status: 'failed',
+            last_activity: nowSec - 500,
+            message_count: 2,
+        },
+    ];
+
+    // 2a. Default state: parent has collapsed toggle "▸ 🤖 2 Subagents" + pulsing "1 aktiv", children hidden, orphan bucket collapsed
+    ctx.sandbox.renderSessionTree(true);
+    assert.match(sessionsContainer.innerHTML, /Hauptchat Architektur/);
+    assert.match(sessionsContainer.innerHTML, /🤖 2 Subagents/);
+    assert.match(sessionsContainer.innerHTML, /1 aktiv/);
+    assert.doesNotMatch(sessionsContainer.innerHTML, /Prüfe SQLite Migrationspfade/, 'children must start collapsed by default');
+    assert.match(sessionsContainer.innerHTML, /🤖 Verwaiste Subagents \(1\)/);
+    assert.doesNotMatch(sessionsContainer.innerHTML, /Altlast prüfen/, 'orphan bucket must start collapsed by default');
+
+    // 2b. Toggle expand persists in localStorage and renders cleaned titles (delegation_goal + stripped role prefix) & depth-2 nested child
+    ctx.sandbox.toggleSubagentParentExpanded('sess-p1');
+    assert.match(ctx.storage.get('hermes.expandedSubagentParents') || '', /sess-p1/);
+    assert.match(sessionsContainer.innerHTML, /Prüfe SQLite Migrationspfade/);
+    assert.doesNotMatch(sessionsContainer.innerHTML, /\[Aufgaben-Rolle: Analyse &amp; Architektur\]/);
+    assert.match(sessionsContainer.innerHTML, /Patch Indexer/);
+    assert.match(sessionsContainer.innerHTML, /is-subagent-child is-subagent-nested/);
+    assert.match(sessionsContainer.innerHTML, /⏳/);
+    assert.match(sessionsContainer.innerHTML, /✅/);
+
+    // 2c. Collapse again, then auto-expand on search match for child
+    ctx.sandbox.toggleSubagentParentExpanded('sess-p1');
+    assert.doesNotMatch(sessionsContainer.innerHTML, /Prüfe SQLite Migrationspfade/);
+    ctx.sandbox.sessionFilterText = 'sqlite';
+    ctx.sandbox.renderSessionTree(true);
+    assert.match(sessionsContainer.innerHTML, /Prüfe SQLite Migrationspfade/, 'search matching a child must auto-expand parent');
+    ctx.sandbox.sessionFilterText = '';
+
+    // 2d. Auto-expand when activeSessionId / active tab IS one of the child subagents
+    ctx.sandbox.chatTabs[0].sessionId = 'subagent_c2';
+    ctx.sandbox.activeSessionId = 'subagent_c2';
+    ctx.sandbox.renderSessionTree(true);
+    assert.match(sessionsContainer.innerHTML, /Patch Indexer/, 'active child subagent must auto-expand parent');
+    ctx.sandbox.chatTabs[0].sessionId = 'sess-p1';
+    ctx.sandbox.activeSessionId = 'sess-p1';
+
+    // 2e. isChildSessionOf works via allDbSessions (depth 1 & depth 2) AND via HermesSubagents live delegations
+    assert.equal(ctx.sandbox.isChildSessionOf('subagent_c1', 'sess-p1'), true);
+    assert.equal(ctx.sandbox.isChildSessionOf('subagent_c2', 'sess-p1'), true);
+    assert.equal(ctx.sandbox.isChildSessionOf('subagent_orphan1', 'sess-p1'), false);
+    ctx.sandbox.HermesSubagents.setActiveSession('sess-p1');
+    ctx.sandbox.HermesSubagents.onEvent({
+        type: 'delegation_started',
+        session_id: 'sess-p1',
+        delegation_id: 'del-live-1',
+        child_session_id: 'subagent_live_only',
+        goal_preview: 'Live Subagent Task',
+    });
+    assert.equal(ctx.sandbox.isChildSessionOf('subagent_live_only', 'sess-p1'), true);
+
+    // 2f. refreshPendingRequests routes child subagent approval & clarify inline into parent chat with origin badge & exact F-05 child session binding
+    pendingApprovalsPayload = [
+        {
+            id: 'apr-child-1',
+            session_id: 'subagent_live_only',
+            tool_name: 'terminal',
+            risk_level: 'mutating',
+            input_summary: 'cargo test -p hermes-agent',
+        },
+        {
+            id: 'apr-other-1',
+            session_id: 'sess-unrelated',
+            tool_name: 'fs_write',
+            risk_level: 'mutating',
+            input_summary: 'other.txt',
+        },
+    ];
+    pendingClarifiesPayload = [
+        {
+            id: 'clr-child-1',
+            session_id: 'subagent_c1',
+            questions: [{ id: 'q1', question: 'Sandbox-Modus für Subagents?', choices: ['Strikt', 'Live-Lease miterben'] }],
+        },
+    ];
+    await ctx.sandbox.refreshPendingRequests();
+
+    assert.equal(inlineApprovalBar.style.display, 'flex');
+    assert.match(inlineApprovalBar.innerHTML, /🤖 Subagent \(Live Subagent Task\)/);
+    assert.match(inlineApprovalBar.innerHTML, /data-approval-session="subagent_live_only"/);
+    assert.doesNotMatch(inlineApprovalBar.innerHTML, /apr-other-1/, 'unrelated session approval must stay out of parent inline bar');
+    assert.match(listEl.innerHTML, /apr-other-1/, 'unrelated session approval should remain in overlay');
+    assert.equal(ctx.sandbox.window.__approvalSessionById['apr-child-1'], 'subagent_live_only');
+
+    assert.equal(inlineClarifyBar.style.display, 'flex');
+    assert.match(inlineClarifyBar.innerHTML, /🤖 Subagent \(Prüfe SQLite Migrationspfade\)/);
+    assert.match(inlineClarifyBar.innerHTML, /Sandbox-Modus für Subagents\?/);
+
+    // Verify F-05 exact child session_id is posted on answerApproval
+    await ctx.sandbox.answerApproval('apr-child-1', 'approve', 'subagent_live_only');
+    assert.equal(approvalPosts.length, 1);
+    assert.deepEqual(approvalPosts[0].body, { decision: 'approve', session_id: 'subagent_live_only' });
+
+    // Verify window.__pendingApprovalSessionIds exposes subagent session and renders "🛡️ Freigabe offen" pill in subagent-panel.js
+    assert.equal(ctx.sandbox.window.__pendingApprovalSessionIds.has('subagent_live_only'), true);
+    assert.match(subagentBarEl.innerHTML, /🛡️ Freigabe offen/);
+
+    // 3. Behavioral test: Subagent Matrix UI 3 inheritance columns + legacy hydration + serialization
+    const mCtx = createSandbox();
+    mCtx.sandbox.__HERMES_AUX_WIN = true;
+    const matrixMount = createFakeElement('agents-subagent-matrix-mount');
+    mCtx.elements.set('agents-subagent-matrix-mount', matrixMount);
+    mCtx.sandbox.escapeHtml = (s) => String(s ?? '')
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    mCtx.sandbox.window.__configCache = {
+        // Legacy saved rule omitting workspace_scope / sandbox_policy / approval_policy
+        'delegation.matrix': JSON.stringify([
+            { id: 'legacy', task: 'Altregel', keywords: 'alt', profile: '', model: '', toolset: 'readonly', instructions: 'Nur lesen' },
+        ]),
+    };
+    loadController(mCtx, 'i18n.js');
+    loadController(mCtx, 'app-extras.js');
+
+    const hydrated = mCtx.sandbox.getSubagentMatrixRows();
+    assert.equal(hydrated.length, 1);
+    assert.equal(hydrated[0].workspace_scope, 'inherit');
+    assert.equal(hydrated[0].sandbox_policy, 'ask');
+    assert.equal(hydrated[0].approval_policy, 'inherit');
+
+    mCtx.sandbox.renderSubagentMatrix('agents-subagent-matrix-mount');
+    assert.match(matrixMount.innerHTML, /data-matrix-field="workspace_scope"/);
+    assert.match(matrixMount.innerHTML, /Ordner: Wie Hauptchat/);
+    assert.match(matrixMount.innerHTML, /Ordner: Nur Chat-CWD/);
+    assert.match(matrixMount.innerHTML, /Ordner: Nur Lesen \(Chat-CWD\)/);
+    assert.match(matrixMount.innerHTML, /data-matrix-field="sandbox_policy"/);
+    assert.match(matrixMount.innerHTML, /Sandbox: 1× pro Chat fragen \(Standard\)/);
+    assert.match(matrixMount.innerHTML, /Sandbox: Erben \(ohne Live-Lease\)/);
+    assert.match(matrixMount.innerHTML, /Sandbox: Strikt erzwingen/);
+    assert.match(matrixMount.innerHTML, /Sandbox: Live-PC-Lease miterben/);
+    assert.match(matrixMount.innerHTML, /data-matrix-field="approval_policy"/);
+    assert.match(matrixMount.innerHTML, /Freigabe: Wie Hauptchat/);
+    assert.match(matrixMount.innerHTML, /Freigabe: Immer im Hauptchat fragen/);
+    assert.match(matrixMount.innerHTML, /Freigabe: Mutierend blockieren/);
+
+    // Verify reset defaults & DOM collection round-trip for all 3 new fields
+    await mCtx.sandbox.resetSubagentMatrixDefault('agents-subagent-matrix-mount');
+    const savedReset = JSON.parse(mCtx.savedConfigs.at(-1).v);
+    assert.equal(savedReset.length, 4);
+    for (const r of savedReset) {
+        assert.equal(r.workspace_scope, 'inherit');
+        assert.equal(r.sandbox_policy, 'ask');
+        assert.equal(r.approval_policy, 'inherit');
+    }
+    const fakeRow = {
+        querySelector: (sel) => {
+            const m = sel.match(/data-matrix-field="([^"]+)"/);
+            const map = {
+                id: 'sec_code',
+                task: 'Sicheres Coding',
+                keywords: 'code,patch',
+                profile: 'default',
+                model: '',
+                toolset: 'coding',
+                workspace_scope: 'parent_cwd_only',
+                sandbox_policy: 'strict_sandbox',
+                approval_policy: 'ask_always',
+                instructions: 'Minimal patchen',
+            };
+            return m ? { value: map[m[1]] ?? '' } : null;
+        },
+    };
+    matrixMount.querySelectorAll = (sel) => (sel === '.subagent-matrix-row' ? [fakeRow] : []);
+    await mCtx.sandbox.saveSubagentMatrixFromMount('agents-subagent-matrix-mount');
+    const savedCustom = JSON.parse(mCtx.savedConfigs.at(-1).v);
+    assert.equal(savedCustom[0].workspace_scope, 'parent_cwd_only');
+    assert.equal(savedCustom[0].sandbox_policy, 'strict_sandbox');
+    assert.equal(savedCustom[0].approval_policy, 'ask_always');
+
+    // 4. Behavioral test: buildDelegateToolCard human titles for wait/status/stop (never raw JSON)
+    const waitCard = ctx.sandbox.HermesSubagents.buildDelegateToolCard({
+        name: 'delegate_task',
+        args_summary: JSON.stringify({ action: 'wait', id: 'del-9876543210' }),
+        output: null,
+    });
+    assert.match(waitCard, /⏳ Warte auf Subagent #del-9876/);
+    assert.doesNotMatch(waitCard, /\{"action":"wait"/);
+
+    const statusCard = ctx.sandbox.HermesSubagents.buildDelegateToolCard({
+        name: 'delegate_task',
+        args_summary: JSON.stringify({ action: 'status', id: 'del-11223344' }),
+        output: JSON.stringify({ status: 'running', id: 'del-11223344' }),
+    });
+    assert.match(statusCard, /🔎 Status von Subagent #del-1122/);
+    assert.doesNotMatch(statusCard, /\{"action":"status"/);
+
+    const stopCard = ctx.sandbox.HermesSubagents.buildDelegateToolCard({
+        name: 'delegate_task',
+        args_summary: JSON.stringify({ action: 'stop', id: 'del-aabbccdd' }),
+        output: JSON.stringify({ status: 'stopped', id: 'del-aabbccdd' }),
+    });
+    assert.match(stopCard, /⏹ Stoppe Subagent #del-aabb/);
+    assert.doesNotMatch(stopCard, /\{"action":"stop"/);
+
+    // 5. Light-Theme & Sidebar Nested Subagent CSS coverage
+    assert.match(cssSrc, /body\.theme-light \.delegate-tool-card\s*\{/);
+    assert.match(cssSrc, /body\.theme-light \.delegate-tool-badge\s*\{[^}]*#ede9fe[^}]*#c4b5fd[^}]*#5b21b6/);
+    assert.match(cssSrc, /body\.theme-light \.delegate-tool-badge\.is-done\s*\{[^}]*#dcfce7[^}]*#15803d/);
+    assert.match(cssSrc, /body\.theme-light \.delegate-tool-badge\.is-error\s*\{[^}]*#fee2e2[^}]*#b91c1c/);
+    assert.match(cssSrc, /body\.theme-light \.delegate-tool-badge\.is-running\s*\{[^}]*#e0f2fe[^}]*#0369a1/);
+    assert.match(cssSrc, /body\.theme-light \.h-delegate-btn,\s*body\.theme-light \.h-subagent-btn-primary,\s*body\.theme-light \.h-subagent-btn-danger\s*\{[^}]*#ffffff[^}]*#cbd5e1[^}]*#0f172a/);
+    assert.match(cssSrc, /body\.theme-light \.h-subagent-transcript\s*\{[^}]*#f8fafc[^}]*#cbd5e1/);
+    assert.match(cssSrc, /body\.theme-light \.h-subagent-transcript-hdr\s*\{[^}]*#475569/);
+    assert.match(cssSrc, /body\.theme-light \.h-subagent-transcript-pre\s*\{[^}]*#1e293b/);
+    assert.match(cssSrc, /body\.theme-light \.h-subagent-timer\s*\{[^}]*#6d28d9/);
+    assert.match(cssSrc, /body\.theme-light \.h-subagent-dot\.is-done\s*\{[^}]*#15803d/);
+    assert.match(cssSrc, /body\.theme-light \.delegate-tool-summary\s*\{[^}]*#334155/);
+    assert.match(cssSrc, /\.session-subagent-toggle\s*\{/);
+    assert.match(cssSrc, /\.session-subagent-children\s*\{/);
+    assert.match(cssSrc, /\.session-item\.is-subagent-child\s*\{/);
+    assert.match(cssSrc, /body\.theme-light \.session-subagent-toggle\s*\{/);
+}
+
 console.log('ui_controllers_test.mjs: all assertions passed');

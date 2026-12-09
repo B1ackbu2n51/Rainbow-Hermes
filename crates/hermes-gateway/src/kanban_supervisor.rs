@@ -143,20 +143,47 @@ pub async fn dispatch_once_now(
     Ok(outcome)
 }
 
+async fn wait_for_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    let _ = rx.wait_for(|&v| v).await;
+}
+
 /// Startet den Hintergrund-Supervisor für:
 /// 1. Periodisches Live-Kanban-Dispatching (`kanban.auto_dispatch=true`)
 /// 2. Zeitgesteuerte Goal-Wakeups (`wake_at <= now`)
 /// 3. Event-gesteuerte Goal-Wakeups (`wake_event` über `event_bus`)
+///
+/// Abonniert automatisch das Gateway-Daemon-Shutdown-Signal (`subscribe_daemon_shutdown`),
+/// sodass beide Hintergrund-Tasks beim Herunterfahren sauber über `tokio::select!` enden.
 pub fn spawn(
     db: SwappedDb,
     agent: Arc<AgentLoop>,
     event_bus: tokio::sync::broadcast::Sender<String>,
 ) {
+    let shutdown_rx = crate::gateway_server::subscribe_daemon_shutdown();
+    let _ = spawn_with_shutdown(db, agent, event_bus, shutdown_rx);
+}
+
+/// Startet Tick- und Event-Loop des Kanban-/Goal-Supervisors mit explizitem Shutdown-Receiver
+/// (für sauberen Daemon-Shutdown und deterministische Unit-Tests).
+pub fn spawn_with_shutdown(
+    db: SwappedDb,
+    agent: Arc<AgentLoop>,
+    event_bus: tokio::sync::broadcast::Sender<String>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
     let db_tick = db.clone();
     let agent_tick = Arc::clone(&agent);
     let bus_tick = event_bus.clone();
-    tokio::spawn(async move {
+    let mut shutdown_tick = shutdown_rx.clone();
+    let tick_handle = tokio::spawn(async move {
         loop {
+            if *shutdown_tick.borrow() {
+                tracing::info!("Kanban-Supervisor Tick-Loop sauber per Shutdown-Signal beendet");
+                break;
+            }
             let cur_db = db_tick.current();
             let configs = cur_db.get_all_configs().unwrap_or_default();
             let interval_secs = configs
@@ -164,7 +191,14 @@ pub fn spawn(
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .unwrap_or(15)
                 .max(2);
-            tokio::time::sleep(std::time::Duration::from_secs(interval_secs)).await;
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut shutdown_tick) => {
+                    tracing::info!("Kanban-Supervisor Tick-Loop sauber per Shutdown-Signal beendet");
+                    break;
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(interval_secs)) => {}
+            }
 
             // Globaler Not-Aus / Pause-Flag respektieren (ESTOP)
             if hermes_agent::goals::is_system_paused(&cur_db) {
@@ -213,9 +247,18 @@ pub fn spawn(
 
     // 3. Event-gesteuerte Goal-Wakeups
     let mut rx = event_bus.subscribe();
-    tokio::spawn(async move {
+    let mut shutdown_evt = shutdown_rx;
+    let event_handle = tokio::spawn(async move {
         loop {
-            match rx.recv().await {
+            let recv_res = tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut shutdown_evt) => {
+                    tracing::info!("Kanban-Supervisor Event-Loop sauber per Shutdown-Signal beendet");
+                    break;
+                }
+                res = rx.recv() => res,
+            };
+            match recv_res {
                 Ok(raw) => {
                     let Ok(evt) = serde_json::from_str::<serde_json::Value>(&raw) else {
                         continue;
@@ -250,6 +293,8 @@ pub fn spawn(
             }
         }
     });
+
+    (tick_handle, event_handle)
 }
 
 #[cfg(test)]
@@ -334,5 +379,26 @@ mod tests {
         let task = post.get_task(&task_id).unwrap().unwrap();
         assert_eq!(task.status, "done");
         llm_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn spawn_with_shutdown_exits_tick_and_event_loops_cleanly_on_signal() {
+        let db = Arc::new(hermes_state::StateDb::open_in_memory().unwrap());
+        let sw = SwappedDb::new(Arc::clone(&db));
+        let agent = Arc::new(AgentLoop::new(db));
+        let (bus_tx, _bus_rx) = tokio::sync::broadcast::channel::<String>(8);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let (tick_handle, event_handle) = spawn_with_shutdown(sw, agent, bus_tx, shutdown_rx);
+        let _ = shutdown_tx.send_replace(true);
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), tick_handle)
+            .await
+            .expect("kanban tick loop must exit cleanly on shutdown signal")
+            .expect("kanban tick loop must not panic");
+        tokio::time::timeout(std::time::Duration::from_secs(2), event_handle)
+            .await
+            .expect("kanban event loop must exit cleanly on shutdown signal")
+            .expect("kanban event loop must not panic");
     }
 }

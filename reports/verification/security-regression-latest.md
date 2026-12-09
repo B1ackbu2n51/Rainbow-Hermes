@@ -1,18 +1,20 @@
 # Rainbow Hermes — Automated Security Regression Report
 
-- **Workspace Version:** `0.5.8` | **Git SHA:** `04238d253a` | **Overall Status:** ✅ ALL GATES PASSED
+- **Workspace Version:** `0.5.9` | **Git SHA:** `bac6cc5797` | **Overall Status:** ✅ ALL GATES PASSED
+- **Git Commit (40-char):** `bac6cc5797e57901c82706a4044d14c3814fa2a6` | **Git Tree SHA:** `8e9865192c118b9a04134f6126753f915d88fb16` | **Working Tree Dirty:** `true`
+- **Toolchain:** `rustc 1.99.1 (58cf8f9c3 2026-10-13)` | `cargo 1.99.1 (5f94df478 2026-08-27)`
 
 ## 1. Unified Single-Source-of-Truth Test Counts
 
-- **Total Literal Rust Tests (`#[test]` + `#[tokio::test]`):** `5778`
+- **Total Literal Rust Tests (`#[test]` + `#[tokio::test]`):** `5808`
 - **Test-Generating Macros:** `0` (Policy: `0`)
 
 | Security Suite / Module | Literal Tests |
 |---|---:|
 | `adversarial_redteam_suite` | 77 |
 | `alignment_gate` | 3 |
-| `critical_boundaries_audit` | 83 |
-| `memory_and_multiagent_reliability_suite` | 13 |
+| `critical_boundaries_audit` | 84 |
+| `memory_and_multiagent_reliability_suite` | 14 |
 | `prompt_guard_unit` | 28 |
 | `security_fuzz_differential_redteam_suite` | 20 |
 | `soak_endurance_suite` | 15 |
@@ -23,7 +25,7 @@
 | Gate | Observed | Requirement |
 |---|---|---|
 | Inline `on*=` attributes (`index.html` + `ui/js/*.js`) | `0` | `0` |
-| Delegated `data-on-*` handlers | `809` | Parsed & AST-validated |
+| Delegated `data-on-*` handlers | `815` | Parsed & AST-validated |
 | `csp-events.js` `eval()` / `new Function` | `false` | `false` |
 | `csp-events.js` AST Validator + DoS & Gadget Guardrails | `true` | `true` |
 | `DOMPurify.sanitize` calls missing `ALLOW_DATA_ATTR: false` | `0` | `0` |
@@ -41,11 +43,11 @@
 | Category | Count |
 |---|---:|
 | Production `unsafe {` blocks | 365 |
-| Test `unsafe {` blocks | 118 |
+| Test `unsafe {` blocks | 135 |
 | `unsafe extern` declarations | 25 |
 | `unsafe fn` definitions | 16 |
 | `unsafe impl` blocks | 8 |
-| **Total `unsafe` items** | **532** |
+| **Total `unsafe` items** | **549** |
 
 | Crate | Total `unsafe` |
 |---|---:|
@@ -57,7 +59,7 @@
 | `hermes-gateway` | 143 |
 | `hermes-installer` | 149 |
 | `hermes-pm` | 6 |
-| `hermes-state` | 22 |
+| `hermes-state` | 39 |
 | `hermes-testkit` | 9 |
 | `hermes-tools` | 142 |
 
@@ -65,25 +67,25 @@
 
 | Crate | Literal Tests |
 |---|---:|
-| `hermes-agent` | 1039 |
+| `hermes-agent` | 1046 |
 | `hermes-auth` | 147 |
-| `hermes-cli` | 266 |
+| `hermes-cli` | 267 |
 | `hermes-desktop` | 82 |
-| `hermes-dev-tools` | 91 |
-| `hermes-gateway` | 1057 |
+| `hermes-dev-tools` | 92 |
+| `hermes-gateway` | 1065 |
 | `hermes-installer` | 106 |
-| `hermes-platforms` | 571 |
+| `hermes-platforms` | 574 |
 | `hermes-plugins` | 180 |
 | `hermes-pm` | 185 |
-| `hermes-providers` | 341 |
+| `hermes-providers` | 342 |
 | `hermes-skills` | 131 |
-| `hermes-state` | 248 |
+| `hermes-state` | 252 |
 | `hermes-testkit` | 51 |
-| `hermes-tools` | 1065 |
+| `hermes-tools` | 1070 |
 | `hermes-tui` | 158 |
 | `hermes-types` | 60 |
 
 ## 6. Workspace Hygiene
 
 - **AGENTS.md Length:** `11771` / `12000` chars (`under_ceiling=true`)
-- **Mixed Line Endings (prod src + UI):** `0` | **Hardcoded Dev Paths (prod src + UI, incl. unit tests):** `65` | **Checked Files:** `285`
+- **Mixed Line Endings (prod src + UI):** `0` | **Hardcoded Dev Paths (prod src + UI, incl. unit tests):** `66` | **Checked Files:** `285`

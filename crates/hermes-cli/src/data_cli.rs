@@ -2593,7 +2593,7 @@ struct PhaseResult {
 
 /// Shell-Befehl mit Timeout ausführen (Windows: `cmd /C`, Unix: `sh -c`).
 /// Output geht in Temp-Dateien (keine Pipes → kein Buffer-Deadlock bei langen Builds).
-fn run_phase(phase: &str, command: &str, cwd: &Path, timeout_secs: f64) -> PhaseResult {
+async fn run_phase(phase: &str, command: &str, cwd: &Path, timeout_secs: f64) -> PhaseResult {
     let started = std::time::Instant::now();
     let scratch = std::env::temp_dir().join(format!("hermes-verify-{}-{}", phase, std::process::id()));
     let out_file = scratch.with_extension("out");
@@ -2641,7 +2641,7 @@ fn run_phase(phase: &str, command: &str, cwd: &Path, timeout_secs: f64) -> Phase
         }
     };
 
-    // Polling-Loop mit Deadline (try_wait statt blockierendem wait).
+    // Polling-Loop mit Deadline (try_wait statt blockierendem wait; async tokio::time::sleep).
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(timeout_secs);
     let mut status: Option<std::process::ExitStatus> = None;
     while status.is_none() {
@@ -2651,6 +2651,8 @@ fn run_phase(phase: &str, command: &str, cwd: &Path, timeout_secs: f64) -> Phase
                 if std::time::Instant::now() > deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = std::fs::remove_file(&out_file);
+                    let _ = std::fs::remove_file(&err_file);
                     return PhaseResult {
                         phase: phase.into(),
                         command: command.into(),
@@ -2660,9 +2662,11 @@ fn run_phase(phase: &str, command: &str, cwd: &Path, timeout_secs: f64) -> Phase
                         output_tail: format!("timed out after {:.0}s", timeout_secs),
                     };
                 }
-                std::thread::sleep(std::time::Duration::from_millis(150));
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
             }
             Err(e) => {
+                let _ = std::fs::remove_file(&out_file);
+                let _ = std::fs::remove_file(&err_file);
                 return PhaseResult {
                     phase: phase.into(),
                     command: command.into(),
@@ -2674,7 +2678,18 @@ fn run_phase(phase: &str, command: &str, cwd: &Path, timeout_secs: f64) -> Phase
             }
         }
     }
-    let status = status.unwrap();
+    let Some(status) = status else {
+        let _ = std::fs::remove_file(&out_file);
+        let _ = std::fs::remove_file(&err_file);
+        return PhaseResult {
+            phase: phase.into(),
+            command: command.into(),
+            ok: false,
+            timed_out: false,
+            duration_secs: started.elapsed().as_secs_f64(),
+            output_tail: "process exited without status".into(),
+        };
+    };
 
     // Output-Tail sammeln (letzte ~2 KB von stdout + stderr bei Fehlern).
     let mut tail = String::new();
@@ -2843,10 +2858,10 @@ pub async fn cmd_verify(
             }
         } else if phase_name == "start" {
             // Start ohne Port: Prozess muss kurz überleben (vereinfachte Readiness).
-            let r = run_phase("start", command, &root, ready_timeout.min(15.0));
+            let r = run_phase("start", command, &root, ready_timeout.min(15.0)).await;
             results.push(r);
         } else {
-            let r = run_phase(phase_name, command, &root, phase_timeout);
+            let r = run_phase(phase_name, command, &root, phase_timeout).await;
             if !r.ok && json_flag {
                 // JSON-Modus: trotzdem weiter (Report enthält alle Phasen).
             }
@@ -3042,5 +3057,18 @@ mod tests {
         let byte_err = import_zip_with_limits(&bomb_zip, true, 100, 1024, 80).unwrap_err();
         assert!(byte_err.to_string().contains("kumulatives Extraktionslimit"));
         assert!(!tmp.path().join("f2.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn v059_run_phase_async_reports_success_and_failure_without_panicking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ok_res = run_phase("test_ok", "echo hello_phase", tmp.path(), 10.0).await;
+        assert!(ok_res.ok, "expected success: {}", ok_res.output_tail);
+        assert!(!ok_res.timed_out);
+        assert!(ok_res.output_tail.contains("hello_phase"));
+
+        let fail_res = run_phase("test_fail", "exit 1", tmp.path(), 10.0).await;
+        assert!(!fail_res.ok);
+        assert!(!fail_res.timed_out);
     }
 }

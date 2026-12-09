@@ -42,15 +42,91 @@ pub use types::{
 
 pub struct GatewayServer;
 
+static DAEMON_SHUTDOWN_TX: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(false).0);
+
+/// Returns a shutdown watch receiver that flips to `true` when gateway daemon shutdown is signaled.
+pub fn subscribe_daemon_shutdown() -> tokio::sync::watch::Receiver<bool> {
+    DAEMON_SHUTDOWN_TX.subscribe()
+}
+
+/// Signals all background gateway daemon loops (cron scheduler, MCP keepalive sweep,
+/// kanban supervisor) to exit cleanly via `tokio::select!`.
+pub fn trigger_daemon_shutdown() {
+    let _ = DAEMON_SHUTDOWN_TX.send_replace(true);
+}
+
+#[cfg(not(test))]
+fn install_daemon_shutdown_signal_forwarder() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async {
+                let ctrl_c = async {
+                    let _ = tokio::signal::ctrl_c().await;
+                };
+                #[cfg(unix)]
+                let terminate = async {
+                    if let Ok(mut sig) =
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    {
+                        sig.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                #[cfg(not(unix))]
+                let terminate = std::future::pending::<()>();
+                tokio::select! {
+                    _ = ctrl_c => {}
+                    _ = terminate => {}
+                }
+                trigger_daemon_shutdown();
+            });
+        }
+    });
+}
+
+/// Awaits daemon shutdown without returning a `!Send` `watch::Ref` across `tokio::select!` arms.
+async fn wait_for_daemon_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    let _ = rx.wait_for(|&v| v).await;
+}
+
 impl GatewayServer {
+    /// Spawns the periodic cron scheduler wrapped in a `tokio::select!` graceful-shutdown gate
+    /// so background ticks terminate cleanly when `shutdown_rx` signals `true` (or closes).
+    pub(crate) fn spawn_cancellable_cron_loop(
+        state: AppState,
+        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            if *shutdown_rx.borrow() {
+                return;
+            }
+            tokio::select! {
+                biased;
+                _ = wait_for_daemon_shutdown(&mut shutdown_rx) => {
+                    tracing::info!("Cron-Scheduler-Task sauber per Shutdown-Signal beendet");
+                }
+                _ = Self::cron_scheduler_task(state) => {}
+            }
+        })
+    }
+
     pub fn create_router(state: AppState) -> Router {
         crate::pty_api::enrich_console_process_path();
         crate::mcp::McpManager::register_agent_bridge();
         lifecycle::register_pty_registry_for_shutdown(&state.pty_registry);
+        #[cfg(not(test))]
+        install_daemon_shutdown_signal_forwarder();
         // K-03: Echter Cron-Scheduler — prüft alle 20 s auf fällige Jobs und führt sie
-        // über den Agenten aus (früher gab es nur "run now", Jobs liefen nie automatisch).
+        // über den Agenten aus (mit sauberem Shutdown-Cancel über watch-Channel).
         let cron_state = state.clone();
-        tokio::spawn(Self::cron_scheduler_task(cron_state));
+        let _cron_handle =
+            Self::spawn_cancellable_cron_loop(cron_state, subscribe_daemon_shutdown());
 
         // Stage A: Event-Pump — routet event_bus-Events an attached JSON-RPC-Clients.
         state.start_rpc_event_pump();
@@ -63,12 +139,21 @@ impl GatewayServer {
         #[cfg(not(test))]
         {
             let keepalive_state = state.mcp_keepalive.clone();
+            let mut keepalive_shutdown = subscribe_daemon_shutdown();
             tokio::spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
                 loop {
-                    interval.tick().await;
-                    let st = keepalive_state.clone();
-                    let _ = tokio::task::spawn_blocking(move || McpManager::run_keepalive_sweep(&st)).await;
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_daemon_shutdown(&mut keepalive_shutdown) => {
+                            tracing::info!("MCP-Keepalive-Sweep sauber per Shutdown-Signal beendet");
+                            break;
+                        }
+                        _ = interval.tick() => {
+                            let st = keepalive_state.clone();
+                            let _ = tokio::task::spawn_blocking(move || McpManager::run_keepalive_sweep(&st)).await;
+                        }
+                    }
                 }
             });
         }
@@ -892,4 +977,26 @@ impl GatewayServer {
             .with_state(state)
     }
 
+}
+
+#[cfg(test)]
+mod daemon_shutdown_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cron_loop_exits_cleanly_when_shutdown_watch_fires() {
+        let db = std::sync::Arc::new(hermes_state::StateDb::open_in_memory().unwrap());
+        let agent = std::sync::Arc::new(hermes_agent::AgentLoop::new(std::sync::Arc::clone(&db)));
+        let remote = std::sync::Arc::new(crate::RemoteSessionManager::new());
+        let state = AppState::new(agent, db, remote, 0);
+
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let handle = GatewayServer::spawn_cancellable_cron_loop(state, rx);
+
+        let _ = tx.send_replace(true);
+        tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("cron scheduler task must exit cleanly on shutdown signal")
+            .expect("cron scheduler task must not panic");
+    }
 }

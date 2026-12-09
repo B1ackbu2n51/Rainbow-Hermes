@@ -86,7 +86,9 @@ impl AppState {
                     | "security.allow_auto_remote_exec"
                     | "security.allow_auto_windows_os_shell"
                     | "security.allow_session_live_lease"
+                    | "security.inherit_parent_live_lease_session"
                     | "security.live_lease_require_shell_approval"
+                    | "security.subagent_deny_mutating"
                     | "security.untrusted_stage2"
                     | "security.prompt_guard"
                     | "vault.locked"
@@ -1633,5 +1635,15 @@ mod tests {
         assert_eq!(repair_body["ok"], true, "{repair_body}");
 
         handle.abort();
+    }
+
+    #[test]
+    fn inherit_parent_live_lease_session_config_key_is_http_blocked() {
+        assert!(AppState::is_http_blocked_config_key(
+            "security.inherit_parent_live_lease_session"
+        ));
+        assert!(AppState::is_http_blocked_config_key(
+            "SECURITY.INHERIT_PARENT_LIVE_LEASE_SESSION"
+        ));
     }
 }

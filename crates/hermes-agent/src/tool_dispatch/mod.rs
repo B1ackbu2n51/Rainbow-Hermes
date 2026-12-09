@@ -1,10 +1,14 @@
 use crate::delegation::{
-    DELEGATION_RUNNING, DelegationJob, clear_session_delegation, queue_delegation_job,
-    register_child_root, release_tree_spawn_on_error, resolve_root_session,
+    DELEGATION_RUNNING, DelegationJob, SessionSubagentPolicy, clear_child_session_overrides,
+    clear_session_delegation, get_child_session_overrides, get_session_subagent_policy,
+    queue_delegation_job, register_child_root, register_child_session_overrides,
+    release_tree_spawn_on_error, resolve_root_session, set_session_subagent_policy,
     track_session_delegation, try_reserve_tree_spawn,
 };
 use crate::delegation_matrix::{
-    load_profile_delegation_overrides, parse_delegation_matrix, resolve_delegation_matrix_rule,
+    apply_subagent_policy_overrides, load_profile_delegation_overrides, normalize_approval_policy,
+    normalize_sandbox_policy, normalize_workspace_scope, parse_delegation_matrix,
+    resolve_delegation_matrix_rule,
 };
 use crate::shell_session::{
     IsolatedCommand, TerminalBackendConfig, build_isolated_terminal_command,
@@ -13,8 +17,9 @@ use crate::shell_session::{
 use crate::skills_runtime::resolve_active_skills_with_paths;
 use crate::turn_runtime::{
     AGENT_EVENT_HOOK, CLARIFY_PENDING, CLARIFY_TIMEOUT_SECS, PendingClarify, call_bridged_mcp_tool,
-    clarify_lock, clear_session_bg_job, emit_agent_event, emit_clarify_event, is_turn_cancelled,
-    request_abort, track_session_bg_job,
+    clarify_lock, clear_session_bg_job, emit_agent_event, emit_clarify_event,
+    has_live_clarify_hook, is_turn_active, is_turn_cancelled, request_abort, request_hil_clarify,
+    track_session_bg_job,
 };
 use crate::{AgentLoop, approval};
 use hermes_providers::InferenceProvider;
@@ -277,6 +282,107 @@ fn resolve_relative_against_project(
     trimmed.to_string()
 }
 
+/// Prüft, ob `candidate_ancestor_sid` ein authentischer Eltern-/Root-Vorläufer von `child_sid` ist
+/// (entweder über den In-Memory-Delegationsbaum oder die persistierte `sessions.parent_session_id`-Kette).
+/// Verhindert jedes Spoofing eines fremden Session-Live-PC-Leases über beliebige Config-Keys.
+fn is_authentic_ancestor_session(
+    db: &StateDb,
+    child_sid: &str,
+    candidate_ancestor_sid: &str,
+) -> bool {
+    let child = child_sid.trim();
+    let ancestor = candidate_ancestor_sid.trim();
+    if child.is_empty() || ancestor.is_empty() || child == ancestor {
+        return false;
+    }
+    if resolve_root_session(child) == ancestor {
+        return true;
+    }
+    let mut cur = child.to_string();
+    for _ in 0..4 {
+        match db
+            .get_session_summary(&cur)
+            .ok()
+            .flatten()
+            .and_then(|s| s.parent_session_id)
+        {
+            Some(parent) if parent == ancestor => return true,
+            Some(parent) if !parent.is_empty() && parent != cur => cur = parent,
+            _ => break,
+        }
+    }
+    false
+}
+
+/// Erzeugt einen sauberen, kompakten Subagent-Session-Titel aus optionaler Rolle und Zieltext
+/// (entfernt ein führendes `[Aufgaben-Rolle: ...]`, kollabiert Whitespace und kürzt auf max. 72 Zeichen).
+pub(crate) fn build_subagent_session_title(role: Option<&str>, goal: &str) -> String {
+    let mut rest = goal.trim();
+    while let Some(after_open) = rest.strip_prefix("[Aufgaben-Rolle:") {
+        if let Some(close_idx) = after_open.find(']') {
+            rest = after_open[close_idx + 1..].trim_start();
+        } else {
+            break;
+        }
+    }
+    let clean_goal: String = rest.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean_role = role
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "));
+    let raw = match (clean_role, clean_goal.is_empty()) {
+        (Some(r), false) => format!("🤖 {r}: {clean_goal}"),
+        (Some(r), true) => format!("🤖 {r}"),
+        (None, false) => format!("🤖 {clean_goal}"),
+        (None, true) => "🤖 Subagent".to_string(),
+    };
+    const MAX_TITLE_CHARS: usize = 72;
+    if raw.chars().count() <= MAX_TITLE_CHARS {
+        raw
+    } else {
+        let head: String = raw.chars().take(MAX_TITLE_CHARS - 1).collect();
+        format!("{}…", head.trim_end())
+    }
+}
+
+fn parse_subagent_policy_prompt_choice(
+    picked: &str,
+    opt_inherit: &str,
+    opt_strict: &str,
+    opt_live_lease: &str,
+    opt_ask_always: &str,
+) -> SessionSubagentPolicy {
+    let clean = picked.trim();
+    if clean == opt_inherit {
+        SessionSubagentPolicy {
+            workspace_scope: "inherit".to_string(),
+            sandbox_policy: "inherit".to_string(),
+            approval_policy: "inherit".to_string(),
+        }
+    } else if clean == opt_strict {
+        SessionSubagentPolicy {
+            workspace_scope: "parent_cwd_only".to_string(),
+            sandbox_policy: "strict_sandbox".to_string(),
+            approval_policy: "inherit".to_string(),
+        }
+    } else if clean == opt_live_lease {
+        SessionSubagentPolicy {
+            workspace_scope: "inherit".to_string(),
+            sandbox_policy: "inherit_live_lease".to_string(),
+            approval_policy: "inherit".to_string(),
+        }
+    } else if clean == opt_ask_always {
+        SessionSubagentPolicy {
+            workspace_scope: "parent_cwd_only".to_string(),
+            sandbox_policy: "inherit".to_string(),
+            approval_policy: "ask_always".to_string(),
+        }
+    } else {
+        // Fail-Closed bei unbekannter / leerer / abgelehnter Antwort: niemals eskalieren.
+        SessionSubagentPolicy::strict_fail_closed()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_tool_guarded_inner(
     name: &str,
@@ -357,7 +463,12 @@ async fn execute_tool_guarded_inner(
     // `acp*`, `<platform>:`, sowie deren delegierten Subagenten) darf weder `live_db_mode` noch
     // `security.yolo_mode` den vom Caller gesetzten `approval_mode` herabstufen (`Manual > Smart > Auto`,
     // und `effective_yolo = false` außer bei `caller_mode == Auto`).
-    let all_configs = db.get_all_configs().unwrap_or_default();
+    let mut all_configs = db.get_all_configs().unwrap_or_default();
+    if let Some(child_ov) = get_child_session_overrides(session_id) {
+        for (k, v) in child_ov {
+            all_configs.insert(k, v);
+        }
+    }
     let live_db_mode = all_configs
         .get("security.approval_mode")
         .or_else(|| all_configs.get("permissions.approval_mode"))
@@ -433,7 +544,32 @@ async fn execute_tool_guarded_inner(
     );
     let live_host_state = if is_local_host_tool && !is_external_boundary {
         hermes_state::sync_scope_profile_db(Arc::clone(db), || {
-            approval::live_lease_status(session_id)
+            let own = approval::live_lease_status(session_id);
+            if own.lease_active {
+                own
+            } else if let Some(parent_sid) = all_configs
+                .get("security.inherit_parent_live_lease_session")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !crate::turn_loop::is_external_protocol_or_platform_session(parent_sid)
+                && is_authentic_ancestor_session(db, session_id, parent_sid)
+            {
+                let parent_st = approval::live_lease_status(parent_sid);
+                if parent_st.lease_active {
+                    approval::LiveLeaseStatus {
+                        session_id: session_id.to_string(),
+                        lease_active: true,
+                        remaining_secs: parent_st.remaining_secs,
+                        allow_live_requests: false,
+                        lease_cwd: parent_st.lease_cwd,
+                    }
+                } else {
+                    own
+                }
+            } else {
+                own
+            }
         })
     } else {
         approval::LiveLeaseStatus {
@@ -764,6 +900,20 @@ async fn execute_tool_guarded_inner(
         }
     }
 
+    // v0.5.9 (Review-Fix #1): Subagent-Policy `deny_mutating` blockiert JEDES als mutierend/gefährlich
+    // klassifizierte Tool fail-closed (nicht nur edit/terminal/code, sondern auch fs_write, browser, mcp, etc.).
+    if is_config_truthy(&all_configs, "security.subagent_deny_mutating") {
+        let risk = approval::classify_risk(name, &args, AgentLoop::check_read_only);
+        if risk != approval::RiskLevel::Safe {
+            let msg = format!(
+                "Aktion blockiert (Subagent-Policy 'deny_mutating'): Mutierendes Tool '{}' ist für diesen Subagenten gesperrt.",
+                name
+            );
+            audit_guardrail_block(db, session_id, name, "mutating", &msg);
+            return (name.to_string(), msg);
+        }
+    }
+
     // M-07 / Phase 2.6: Freigabemodus — bei "immer"/"manual" (Strict Approval):
     // Wenn die Desktop-UI verbunden ist (`has_live_ui_hook`), wird der Nutzer interaktiv per
     // Freigabe-Dialog gefragt; ohne UI-Hook (headless/Unit-Test) wird hart blockiert.
@@ -806,14 +956,22 @@ async fn execute_tool_guarded_inner(
             None
         };
         if let Some(preset_kind) = workspace_preset_kind {
-            let _ = db.record_audit_event(
+            if let Err(e) = db.record_audit_event(
                 Some(session_id),
                 "approval",
                 "approved_workspace_preset",
                 Some(name),
                 Some(risk.as_str()),
                 &format!("[{preset_kind}] {input_summary}"),
-            );
+            ) {
+                hermes_state::runtime_log::append_log(
+                    "WARN",
+                    "audit",
+                    &format!(
+                        "Workspace-Preset-Audit-Eintrag fehlgeschlagen (tool='{name}', session='{session_id}'): {e}"
+                    ),
+                );
+            }
         } else if mutating {
             if has_live_ui_hook {
                 if let Err(msg) = request_or_reuse_approval(
@@ -1506,14 +1664,20 @@ async fn execute_tool_guarded_inner(
             if let Some(degen_err) = hermes_tools::detect_code_token_degeneration(path, &content) {
                 return (format!("fs_write: {}", path), degen_err);
             }
-            if live_lease_host_open {
-                let _ = db.record_audit_event(
+            if live_lease_host_open
+                && let Err(e) = db.record_audit_event(
                     Some(session_id),
                     "live_host",
                     "executed_under_lease",
                     Some(name),
                     Some("mutating"),
                     &resolved_path,
+                )
+            {
+                hermes_state::runtime_log::append_log(
+                    "WARN",
+                    "audit",
+                    &format!("Live-Host-Audit-Eintrag fehlgeschlagen (tool='{name}'): {e}"),
                 );
             }
             if let Some(parent) = std::path::Path::new(&resolved_path).parent()
@@ -1639,17 +1803,31 @@ async fn execute_tool_guarded_inner(
                     "Fehler: 'path' und 'old_string' sind erforderlich".to_string(),
                 );
             }
+            if let Err(e) = validate_windows_unsafe_path(&resolved_path) {
+                audit_guardrail_block(db, session_id, name, "dangerous", &e);
+                return (format!("patch: {}", path), e);
+            }
+            if let Err(e) = eff_guardrails.write_allowed(&resolved_path) {
+                audit_guardrail_block(db, session_id, name, "mutating", &e);
+                return (format!("patch: {}", path), e);
+            }
             if let Some(degen_err) = hermes_tools::detect_code_token_degeneration(path, new_s) {
                 return (format!("patch: {}", path), degen_err);
             }
-            if live_lease_host_open {
-                let _ = db.record_audit_event(
+            if live_lease_host_open
+                && let Err(e) = db.record_audit_event(
                     Some(session_id),
                     "live_host",
                     "executed_under_lease",
                     Some(name),
                     Some("mutating"),
                     &resolved_path,
+                )
+            {
+                hermes_state::runtime_log::append_log(
+                    "WARN",
+                    "audit",
+                    &format!("Live-Host-Audit-Eintrag fehlgeschlagen (tool='{name}'): {e}"),
                 );
             }
             let output = match hermes_tools::patch_file(&resolved_path, old_s, new_s, replace_all) {
@@ -2892,6 +3070,201 @@ async fn execute_tool_guarded_inner(
                         .filter(|n| *n >= 1)
                         .unwrap_or(16);
                     let root_session_id = resolve_root_session(session_id);
+                    let parent_is_external =
+                        crate::turn_loop::is_external_protocol_or_platform_session(session_id)
+                            || crate::turn_loop::is_external_protocol_or_platform_session(
+                                &root_session_id,
+                            )
+                            || is_config_truthy(&all_configs, "security.parent_external_protocol");
+
+                    // Subagenten-Matrix & Rollen-/Profil-Auflösung vorab bestimmen, damit Titel,
+                    // CWD und ggf. die 1×-pro-Session-Rückfrage (Desktop-UI) sauber vorbereitet sind.
+                    let explicit_profile = args["profile"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let explicit_role = args["role"]
+                        .as_str()
+                        .or_else(|| args["task_type"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let matrix_rules = parse_delegation_matrix(&configs);
+                    let matched_rule = resolve_delegation_matrix_rule(
+                        &matrix_rules,
+                        explicit_role.as_deref(),
+                        goal,
+                    );
+                    let target_profile = explicit_profile.or_else(|| {
+                        matched_rule
+                            .as_ref()
+                            .map(|r| r.profile.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    });
+                    let assigned_role = matched_rule
+                        .as_ref()
+                        .map(|r| r.task.clone())
+                        .or(explicit_role);
+
+                    let parent_session_cwd = db
+                        .get_session_cwd(session_id)
+                        .ok()
+                        .flatten()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+
+                    // 1×-pro-Session Subagent-Rechteabfrage (Matrix hat Vorrang bei fester Vorgabe;
+                    // beim ersten Subagenten im interaktiven Desktop-Chat einmalig nachfragen und cachen).
+                    let rule_ws_explicit = matched_rule
+                        .as_ref()
+                        .map(|r| r.workspace_scope.trim())
+                        .filter(|s| !s.is_empty());
+                    let rule_sb_explicit = matched_rule
+                        .as_ref()
+                        .map(|r| r.sandbox_policy.trim())
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("ask"));
+                    let rule_ap_explicit = matched_rule
+                        .as_ref()
+                        .map(|r| r.approval_policy.trim())
+                        .filter(|s| !s.is_empty());
+
+                    let is_interactive_chat_session = {
+                        let sid_low = session_id.trim().to_ascii_lowercase();
+                        let non_interactive_prefix = sid_low.starts_with("cron-")
+                            || sid_low.starts_with("cron:")
+                            || sid_low.starts_with("kanban-")
+                            || sid_low.starts_with("kanban:")
+                            || sid_low.starts_with("goal-")
+                            || sid_low.starts_with("goal:")
+                            || sid_low.starts_with("cli-")
+                            || sid_low.starts_with("cli:")
+                            || sid_low.starts_with("headless")
+                            || sid_low.starts_with("webhook");
+                        if non_interactive_prefix {
+                            false
+                        } else {
+                            match db.get_session_summary(session_id) {
+                                Ok(Some(summary)) => matches!(
+                                    summary.source.trim().to_ascii_lowercase().as_str(),
+                                    "chat" | "desktop" | "desktop-tab" | "web" | "ui"
+                                ),
+                                _ => false,
+                            }
+                        }
+                    };
+
+                    let session_policy = if let Some(cached) =
+                        get_session_subagent_policy(&root_session_id)
+                    {
+                        cached
+                    } else if rule_sb_explicit.is_some() {
+                        SessionSubagentPolicy::default()
+                    } else if has_live_ui_hook
+                        && has_live_clarify_hook()
+                        && is_interactive_chat_session
+                        && !parent_is_external
+                        && current_depth == 0
+                    {
+                        let role_label = assigned_role
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Standard");
+                        let eff_cwd = parent_session_cwd
+                            .as_deref()
+                            .or_else(|| {
+                                configs
+                                    .get("terminal.cwd")
+                                    .map(String::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            })
+                            .or(guardrails.project_dir.as_deref())
+                            .unwrap_or("(Standard-Arbeitsverzeichnis)");
+                        let parent_live_active =
+                            hermes_state::sync_scope_profile_db(Arc::clone(db), || {
+                                approval::live_lease_status(&root_session_id).lease_active
+                            });
+                        let opt_inherit =
+                            "Sandbox & Chat-Ordner erben (ohne Live-PC-Lease)";
+                        let opt_strict =
+                            "Strikt: Nur Chat-Ordner & Sandbox-Modus (kein Live-Lease)";
+                        let opt_live_lease = if parent_live_active {
+                            "Mit Hauptchat-Live-PC-Lease & Workspaces (wie Hauptchat)"
+                        } else {
+                            "Mit Hauptchat-Live-PC-Lease & Workspaces (nur solange Hauptchat-Lease aktiv)"
+                        };
+                        let opt_ask_always =
+                            "Immer im Hauptchat fragen (Manual-Freigabe für Subagents)";
+                        let q_val = json!([{
+                            "question": format!(
+                                "Erster Subagent in dieser Session ({role_label} · Ordner: {eff_cwd}): Welche Sandbox- & Verzeichnisrechte sollen für Subagents in dieser Session als Standard gelten?"
+                            ),
+                            "choices": [opt_inherit, opt_strict, opt_live_lease, opt_ask_always],
+                            "multi_select": false
+                        }]);
+                        if let Ok(questions) = hermes_tools::normalize_questions(&q_val)
+                            && let Some((answers, outcome)) =
+                                request_hil_clarify(session_id, questions, approval_timeout_secs)
+                                    .await
+                        {
+                            let resolved = if outcome == "submitted" {
+                                let picked = answers
+                                    .get("q0")
+                                    .and_then(Value::as_str)
+                                    .map(hermes_tools::clarify::strip_recommended)
+                                    .unwrap_or_default();
+                                parse_subagent_policy_prompt_choice(
+                                    &picked,
+                                    opt_inherit,
+                                    opt_strict,
+                                    opt_live_lease,
+                                    opt_ask_always,
+                                )
+                            } else {
+                                SessionSubagentPolicy::strict_fail_closed()
+                            };
+                            set_session_subagent_policy(&root_session_id, resolved.clone());
+                            if let Err(e) = db.record_audit_event(
+                                Some(session_id),
+                                "delegation",
+                                "subagent_policy_selected",
+                                Some("delegate_task"),
+                                Some("mutating"),
+                                &format!(
+                                    "outcome={outcome}, workspace_scope={}, sandbox_policy={}, approval_policy={}",
+                                    resolved.workspace_scope,
+                                    resolved.sandbox_policy,
+                                    resolved.approval_policy
+                                ),
+                            ) {
+                                hermes_state::runtime_log::append_log(
+                                    "WARN",
+                                    "audit",
+                                    &format!(
+                                        "Subagent-Policy-Audit-Eintrag fehlgeschlagen (session='{session_id}'): {e}"
+                                    ),
+                                );
+                            }
+                            resolved
+                        } else {
+                            SessionSubagentPolicy::default()
+                        }
+                    } else {
+                        SessionSubagentPolicy::default()
+                    };
+
+                    let effective_workspace_scope = normalize_workspace_scope(
+                        rule_ws_explicit.unwrap_or(&session_policy.workspace_scope),
+                    );
+                    let effective_sandbox_policy = normalize_sandbox_policy(
+                        rule_sb_explicit.unwrap_or(&session_policy.sandbox_policy),
+                    );
+                    let effective_approval_policy = normalize_approval_policy(
+                        rule_ap_explicit.unwrap_or(&session_policy.approval_policy),
+                    );
+
                     if try_reserve_tree_spawn(&root_session_id, max_total_spawns).is_err() {
                         return (
                             name.to_string(),
@@ -2950,6 +3323,41 @@ async fn execute_tool_guarded_inner(
                             "Fehler: Subagent-Session konnte nicht angelegt werden.".to_string(),
                         );
                     }
+                    if let Err(e) = db.set_session_parent(&child_session_id, Some(session_id)) {
+                        hermes_state::runtime_log::append_log(
+                            "WARN",
+                            "delegation",
+                            &format!(
+                                "set_session_parent('{child_session_id}' -> '{session_id}') fehlgeschlagen: {e}"
+                            ),
+                        );
+                    }
+                    let child_title =
+                        build_subagent_session_title(assigned_role.as_deref(), goal);
+                    if let Err(e) = db.update_session_title(&child_session_id, &child_title) {
+                        hermes_state::runtime_log::append_log(
+                            "WARN",
+                            "delegation",
+                            &format!(
+                                "update_session_title('{child_session_id}') fehlgeschlagen: {e}"
+                            ),
+                        );
+                    }
+                    if let Some(ref pcwd) = parent_session_cwd {
+                        if let Err(e) = db.update_session_cwd(&child_session_id, pcwd) {
+                            hermes_state::runtime_log::append_log(
+                                "WARN",
+                                "delegation",
+                                &format!(
+                                    "update_session_cwd('{child_session_id}', '{pcwd}') fehlgeschlagen: {e}"
+                                ),
+                            );
+                        }
+                        crate::shell_session::set_session_shell_cwd(
+                            &child_session_id,
+                            Some(pcwd.as_str()),
+                        );
+                    }
                     if let Err(err) = db.create_delegation(
                         &id,
                         session_id,
@@ -2968,41 +3376,15 @@ async fn execute_tool_guarded_inner(
                     }
                     register_child_root(&child_session_id, &root_session_id);
 
-                    // Subagenten-Matrix & optionale Profil-/Modell-/Toolset-Overrides für den Subagenten
-                    let explicit_profile = args["profile"]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    let explicit_role = args["role"]
-                        .as_str()
-                        .or_else(|| args["task_type"].as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    let matrix_rules = parse_delegation_matrix(&configs);
-                    let matched_rule = resolve_delegation_matrix_rule(
-                        &matrix_rules,
-                        explicit_role.as_deref(),
-                        goal,
-                    );
-                    let target_profile = explicit_profile.or_else(|| {
-                        matched_rule
-                            .as_ref()
-                            .map(|r| r.profile.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                    });
-                    let assigned_role = matched_rule
-                        .as_ref()
-                        .map(|r| r.task.clone())
-                        .or(explicit_role);
-
                     let mut overrides: std::collections::HashMap<String, String> =
                         if let Some(ref tp) = target_profile {
                             load_profile_delegation_overrides(tp)
                         } else {
                             std::collections::HashMap::new()
                         };
+                    if let Some(ref pcwd) = parent_session_cwd {
+                        overrides.insert("terminal.cwd".to_string(), pcwd.clone());
+                    }
                     if target_profile.is_none() {
                         if let Some(m) = configs
                             .get("delegation.model")
@@ -3018,7 +3400,7 @@ async fn execute_tool_guarded_inner(
                         }
                     }
                     let parent_ts_disabled = |key: &str| -> bool {
-                        configs.get(key).is_some_and(|v| {
+                        all_configs.get(key).is_some_and(|v| {
                             matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "off" | "no")
                         })
                     };
@@ -3043,6 +3425,7 @@ async fn execute_tool_guarded_inner(
                                 overrides.insert("toolset.platform".to_string(), "false".to_string());
                                 overrides.insert("toolset.browser".to_string(), "false".to_string());
                                 overrides.insert("toolset.mcp".to_string(), "false".to_string());
+                                overrides.insert("tool.disabled.fs_write".to_string(), "true".to_string());
                                 enable_if_parent_allows(&mut overrides, "toolset.filesystem");
                                 enable_if_parent_allows(&mut overrides, "toolset.search");
                                 enable_if_parent_allows(&mut overrides, "toolset.skills");
@@ -3054,6 +3437,7 @@ async fn execute_tool_guarded_inner(
                                 overrides.insert("toolset.platform".to_string(), "false".to_string());
                                 overrides.insert("toolset.browser".to_string(), "false".to_string());
                                 overrides.insert("toolset.mcp".to_string(), "false".to_string());
+                                overrides.insert("tool.disabled.fs_write".to_string(), "true".to_string());
                                 enable_if_parent_allows(&mut overrides, "toolset.filesystem");
                                 enable_if_parent_allows(&mut overrides, "toolset.search");
                                 enable_if_parent_allows(&mut overrides, "toolset.skills");
@@ -3068,7 +3452,7 @@ async fn execute_tool_guarded_inner(
                                 enable_if_parent_allows(&mut overrides, "toolset.git");
                             }
                             other => {
-                                let parent_ts = configs
+                                let parent_ts = all_configs
                                     .get("toolset")
                                     .map(|s| s.trim().to_ascii_lowercase())
                                     .unwrap_or_default();
@@ -3078,13 +3462,58 @@ async fn execute_tool_guarded_inner(
                             }
                         }
                     }
-                    // Never allow delegation presets or profile overrides to re-enable any toolset
-                    // explicitly disabled (`false`/`0`) in parent configs.
-                    for (k, v) in configs.iter() {
+                    // Matrix-/Session-Vererbungs-Policy monoton anwenden (Workspace, Sandbox/Live-Lease, Freigabe)
+                    apply_subagent_policy_overrides(
+                        &mut overrides,
+                        effective_workspace_scope,
+                        effective_sandbox_policy,
+                        effective_approval_policy,
+                        parent_is_external,
+                        &root_session_id,
+                    );
+                    // v0.5.9 (Review-Fix #2): Monotone Abschwächung gegen die EFFEKTIVEN Eltern-Configs
+                    // (`all_configs` inkl. Depth-1-Overrides!): niemals deaktivierte Toolsets, gesperrte
+                    // Einzel-Tools (`tool.disabled.*`) oder `security.subagent_deny_mutating` aufheben.
+                    for (k, v) in all_configs.iter() {
                         if k.starts_with("toolset.")
                             && matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "off" | "no")
                         {
                             overrides.insert(k.clone(), "false".to_string());
+                        } else if k.starts_with("tool.disabled.")
+                            && matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "on" | "yes")
+                        {
+                            overrides.insert(k.clone(), "true".to_string());
+                        }
+                    }
+                    if is_config_truthy(&all_configs, "security.subagent_deny_mutating") {
+                        overrides.insert(
+                            "security.subagent_deny_mutating".to_string(),
+                            "true".to_string(),
+                        );
+                    }
+                    // Bei Depth >= 1 (Enkel-Subagent): strikt monoton gegen direkten Eltern-Subagenten klemmen!
+                    if current_depth >= 1 {
+                        if all_configs
+                            .get("terminal.workspace_dirs")
+                            .is_some_and(|v| v.trim() == "[]")
+                        {
+                            overrides.insert("terminal.workspace_dirs".to_string(), "[]".to_string());
+                        }
+                        if all_configs
+                            .get("permissions.sandbox_mode")
+                            .is_some_and(|v| v.trim().eq_ignore_ascii_case("project"))
+                        {
+                            overrides.insert("permissions.sandbox_mode".to_string(), "project".to_string());
+                        }
+                        let parent_authorized_live_lease = live_host_state.lease_active
+                            || all_configs
+                                .get("security.inherit_parent_live_lease_session")
+                                .is_some_and(|v| !v.trim().is_empty());
+                        if !parent_authorized_live_lease {
+                            overrides.insert(
+                                "security.inherit_parent_live_lease_session".to_string(),
+                                String::new(),
+                            );
                         }
                     }
                     // At max depth (`depth + 1 >= max_depth`), block direct AND indirect recursion
@@ -3095,16 +3524,15 @@ async fn execute_tool_guarded_inner(
                         overrides.insert("tool.disabled.kanban_schedule".to_string(), "true".to_string());
                         overrides.insert("tool.disabled.goal_manage".to_string(), "true".to_string());
                     }
-                    // Preserve external-protocol / platform security boundary and approval_mode floor.
-                    let parent_is_external =
-                        crate::turn_loop::is_external_protocol_or_platform_session(session_id)
-                            || crate::turn_loop::is_external_protocol_or_platform_session(&root_session_id)
-                            || is_config_truthy(&configs, "security.parent_external_protocol");
-                    if parent_is_external {
-                        overrides.insert(
-                            "security.parent_external_protocol".to_string(),
-                            "true".to_string(),
-                        );
+                    // Preserve external-protocol / platform security boundary and monotonic approval_mode floor
+                    // (for BOTH external parents AND nested depth >= 1 subagents).
+                    if parent_is_external || current_depth >= 1 {
+                        if parent_is_external {
+                            overrides.insert(
+                                "security.parent_external_protocol".to_string(),
+                                "true".to_string(),
+                            );
+                        }
                         let parent_floor = parsed_mode;
                         let floor_str = match parent_floor {
                             approval::ApprovalMode::Manual => "manual",
@@ -3122,7 +3550,7 @@ async fn execute_tool_guarded_inner(
                             overrides.insert("security.approval_mode".to_string(), floor_str.to_string());
                             overrides.insert("permissions.approval_mode".to_string(), floor_str.to_string());
                         }
-                        if parent_floor != approval::ApprovalMode::Auto {
+                        if parent_floor != approval::ApprovalMode::Auto || !effective_yolo_base {
                             overrides.insert("security.yolo_mode".to_string(), "false".to_string());
                             overrides.insert("security.yolo".to_string(), "false".to_string());
                         }
@@ -3142,9 +3570,13 @@ async fn execute_tool_guarded_inner(
                         "delegation_id": id,
                         "child_session": child_session_id,
                         "child_session_id": child_session_id,
+                        "title": child_title,
                         "assigned_profile": target_profile,
                         "assigned_role": assigned_role,
                         "assigned_model": assigned_model,
+                        "workspace_scope": effective_workspace_scope,
+                        "sandbox_policy": effective_sandbox_policy,
+                        "approval_policy": effective_approval_policy,
                         "goal_preview": goal.chars().take(120).collect::<String>(),
                         "timestamp": chrono::Utc::now().to_rfc3339()
                     }));
@@ -3166,6 +3598,7 @@ async fn execute_tool_guarded_inner(
                     } else {
                         base_prompt
                     };
+                    register_child_session_overrides(&child_session_id, overrides.clone());
                     if !queue_delegation_job(DelegationJob {
                         id: id.clone(),
                         parent_session_id: session_id.to_string(),
@@ -3176,6 +3609,7 @@ async fn execute_tool_guarded_inner(
                         profile_db: hermes_state::current_scoped_profile_db(),
                     }) {
                         // Supervisor nicht gestartet (z. B. in Tests) → als failed markieren statt hängen zu lassen
+                        clear_child_session_overrides(&child_session_id);
                         DELEGATION_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                         release_tree_spawn_on_error(&root_session_id);
                         let _ = db.finish_delegation(
@@ -3308,6 +3742,25 @@ async fn execute_tool_guarded_inner(
                         format!("Direktnachricht live an aktive Session '{}' zugestellt.", target),
                     )
                 } else {
+                    if target.starts_with("subagent_")
+                        && !is_turn_active(target)
+                        && let Ok(all_dels) = db.list_all_delegations(None)
+                        && let Some(finished_del) = all_dels.into_iter().find(|d| {
+                            d.child_session_id == target
+                                && matches!(
+                                    d.status.as_str(),
+                                    "completed" | "failed" | "stopped" | "timed_out" | "interrupted"
+                                )
+                        })
+                    {
+                        return (
+                            name.to_string(),
+                            format!(
+                                "Hinweis: Subagent-Session '{}' ist bereits beendet (Status: '{}', Delegation '{}') und pollt keine Inbox-Nachrichten mehr. Die Nachricht wurde NICHT zugestellt — starte für Folgeaufgaben bitte stattdessen eine neue Delegation über `delegate_task` (action='spawn').",
+                                target, finished_del.status, finished_del.id
+                            ),
+                        );
+                    }
                     match db.enqueue_inbox_message(target, Some(session_id), message, None) {
                         Ok(msg_id) => {
                             emit_agent_event(json!({

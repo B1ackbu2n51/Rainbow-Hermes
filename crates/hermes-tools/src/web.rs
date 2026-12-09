@@ -764,44 +764,135 @@ fn decode_ddg_redirect(href: &str) -> String {
 
 // ─────────────────────────────── web_extract ──────────────────────────────
 
-/// Ruft eine URL ab und konvertiert HTML in lesbaren Text (MVP: html2text).
-pub async fn web_extract(url: &str, char_limit: usize) -> Result<String> {
-    let client = &*WEB_HTTP_CLIENT;
-    web_extract_direct_with_client(client, url, char_limit).await
+const MAX_EXTRACT_REDIRECTS: usize = 5;
+const MAX_EXTRACT_BODY_BYTES: usize = 5 * 1024 * 1024;
+
+fn build_pinned_extract_client(
+    url: &reqwest::Url,
+    addrs: &[std::net::SocketAddr],
+) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(45));
+    if let Some(host_raw) = url.host_str() {
+        let host = crate::guardrails::GuardrailConfig::normalize_url_host(host_raw);
+        if !host.is_empty() && host.parse::<std::net::IpAddr>().is_err() && !addrs.is_empty() {
+            builder = if addrs.len() == 1 {
+                builder.resolve(&host, addrs[0])
+            } else {
+                builder.resolve_to_addrs(&host, addrs)
+            };
+        }
+    }
+    builder
+        .build()
+        .context("HTTP-Client für web_extract konnte nicht erstellt werden")
 }
 
-async fn web_extract_direct_with_client(
-    client: &reqwest::Client,
+async fn read_response_body_bounded(
+    resp: &mut reqwest::Response,
+    max_bytes: usize,
+) -> Result<String> {
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        if chunk.len() <= remaining {
+            buf.extend_from_slice(&chunk);
+        } else {
+            buf.extend_from_slice(&chunk[..remaining]);
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Ruft eine URL SSRF-geschützt ab (inkl. DNS-Pinning auf Initial-URL + jedem Redirect-Hop
+/// sowie 5-MiB-Body-Limit) und konvertiert HTML in lesbaren Text (MVP: html2text).
+pub async fn web_extract(url: &str, char_limit: usize) -> Result<String> {
+    let default_guard = crate::guardrails::GuardrailConfig::default();
+    web_extract_direct_with_guardrails(url, char_limit, &default_guard).await
+}
+
+async fn web_extract_direct_with_guardrails(
     url: &str,
     char_limit: usize,
+    guardrails: &crate::guardrails::GuardrailConfig,
 ) -> Result<String> {
-    let resp = client
-        .get(url)
-        .timeout(std::time::Duration::from_secs(45))
-        .send()
-        .await
-        .with_context(|| format!("Request fehlgeschlagen: {}", url))?;
-    if !resp.status().is_success() {
-        return Err(anyhow!("HTTP {} für {}", resp.status().as_u16(), url));
-    }
-    let content_type = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_lowercase();
-    let body = resp.text().await?;
+    let mut current_url = url.to_string();
 
-    // Nicht-HTML (JSON, Plain Text): unverändert zurückgeben
-    if !content_type.contains("html") && !body.trim_start().starts_with('<') {
-        return Ok(truncate_chars(&body, char_limit));
+    for hop in 0..=MAX_EXTRACT_REDIRECTS {
+        let (parsed_url, addrs) = guardrails
+            .resolve_and_validate_outbound_url(&current_url)
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        let client = build_pinned_extract_client(&parsed_url, &addrs)?;
+        let mut resp = client
+            .get(parsed_url.clone())
+            .send()
+            .await
+            .with_context(|| format!("Request fehlgeschlagen: {}", parsed_url))?;
+
+        if resp.status().is_redirection() {
+            if hop >= MAX_EXTRACT_REDIRECTS {
+                return Err(anyhow!(
+                    "Zu viele HTTP-Redirects (max. {MAX_EXTRACT_REDIRECTS}) für {}",
+                    url
+                ));
+            }
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "HTTP {} Redirect ohne Location-Header für {}",
+                        resp.status().as_u16(),
+                        parsed_url
+                    )
+                })?;
+            let next_url = parsed_url
+                .join(loc.trim())
+                .with_context(|| format!("Ungültige Redirect-Location '{loc}' von {parsed_url}"))?;
+            if !guardrails.allow_private_urls {
+                crate::guardrails::GuardrailConfig::check_redirect_url(&next_url)
+                    .map_err(|e| anyhow!("{e}"))?;
+            }
+            current_url = next_url.to_string();
+            continue;
+        }
+
+        if !resp.status().is_success() {
+            return Err(anyhow!("HTTP {} für {}", resp.status().as_u16(), parsed_url));
+        }
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_lowercase();
+        let body = read_response_body_bounded(&mut resp, MAX_EXTRACT_BODY_BYTES).await?;
+
+        // Nicht-HTML (JSON, Plain Text): unverändert zurückgeben
+        if !content_type.contains("html") && !body.trim_start().starts_with('<') {
+            return Ok(truncate_chars(&body, char_limit));
+        }
+
+        // Nicht-renderte Blöcke vor der Konvertierung entfernen (scraper 0.20 hat keine DOM-Mutation)
+        let cleaned = strip_blocks(&body, &["script", "style"]);
+        let text = html2text::from_read(std::io::Cursor::new(cleaned.as_bytes()), 100)
+            .map_err(|e| anyhow!("HTML-Konvertierung fehlgeschlagen: {}", e))?;
+        return Ok(truncate_chars(&collapse_blank_lines(&text), char_limit));
     }
 
-    // Nicht-renderte Blöcke vor der Konvertierung entfernen (scraper 0.20 hat keine DOM-Mutation)
-    let cleaned = strip_blocks(&body, &["script", "style"]);
-    let text = html2text::from_read(std::io::Cursor::new(cleaned.as_bytes()), 100)
-        .map_err(|e| anyhow!("HTML-Konvertierung fehlgeschlagen: {}", e))?;
-    Ok(truncate_chars(&collapse_blank_lines(&text), char_limit))
+    Err(anyhow!(
+        "Zu viele HTTP-Redirects (max. {MAX_EXTRACT_REDIRECTS}) für {}",
+        url
+    ))
 }
 
 /// Multi-URL SSRF-geschützte Extraktion via API-Backend (Tavily/Exa/Firecrawl/Parallel)
@@ -838,15 +929,10 @@ pub async fn web_extract_with_config(
         }
     }
 
-    let direct_client = if guardrails.allow_private_urls || guardrails.allow_localhost {
-        &*API_HTTP_CLIENT
-    } else {
-        &*WEB_HTTP_CLIENT
-    };
     let mut sections = Vec::new();
     let per_url_limit = (char_limit / urls.len().max(1)).max(500);
     for u in urls {
-        match web_extract_direct_with_client(direct_client, u, per_url_limit).await {
+        match web_extract_direct_with_guardrails(u, per_url_limit, guardrails).await {
             Ok(txt) => {
                 if urls.len() == 1 {
                     return Ok(truncate_chars(&txt, char_limit));
@@ -1389,5 +1475,128 @@ mod tests {
         .await
         .unwrap();
         assert!(pout.contains("Parallel full"), "{pout}");
+    }
+
+    #[tokio::test]
+    async fn v059_web_extract_enforces_initial_ssrf_redirects_and_body_cap() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1) Direct web_extract blocks loopback and cloud metadata on the initial URL
+        assert!(web_extract("http://127.0.0.1:80/", 1000).await.is_err());
+        assert!(
+            web_extract("http://169.254.169.254/latest/meta-data/", 1000)
+                .await
+                .is_err()
+        );
+
+        // 2) Mock local HTTP server testing redirects, metadata redirect block, max hops & 5 MiB cap
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    match path {
+                        "/hop1" => {
+                            let resp = "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                        "/final" => {
+                            let body = "Redirected OK body";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                        "/redir-meta" => {
+                            let resp = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                        "/loop" => {
+                            let resp = "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                        "/huge" => {
+                            let mut payload = vec![b'A'; MAX_EXTRACT_BODY_BYTES + 4096];
+                            let tail = b"PAST_CAP_MARKER";
+                            let start = payload.len() - tail.len();
+                            payload[start..].copy_from_slice(tail);
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                payload.len()
+                            );
+                            let _ = sock.write_all(head.as_bytes()).await;
+                            let _ = sock.write_all(&payload).await;
+                        }
+                        _ => {
+                            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let local_guard = crate::guardrails::GuardrailConfig {
+            allow_private_urls: true,
+            allow_localhost: true,
+            ..crate::guardrails::GuardrailConfig::default()
+        };
+
+        // Valid localhost redirect succeeds when local guard permits localhost
+        let ok = web_extract_direct_with_guardrails(
+            &format!("http://127.0.0.1:{port}/hop1"),
+            1000,
+            &local_guard,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok, "Redirected OK body");
+
+        // Redirect to cloud metadata is ALWAYS blocked even when allow_private_urls=true
+        let meta_err = web_extract_direct_with_guardrails(
+            &format!("http://127.0.0.1:{port}/redir-meta"),
+            1000,
+            &local_guard,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            meta_err.to_string().to_ascii_lowercase().contains("metadata"),
+            "expected metadata block, got: {meta_err}"
+        );
+
+        // Redirect loop exceeds max hops cleanly
+        let loop_err = web_extract_direct_with_guardrails(
+            &format!("http://127.0.0.1:{port}/loop"),
+            1000,
+            &local_guard,
+        )
+        .await
+        .unwrap_err();
+        assert!(loop_err.to_string().contains("Redirects"), "{loop_err}");
+
+        // > 5 MiB body stops cleanly at cap without reading trailing sentinel
+        let huge = web_extract_direct_with_guardrails(
+            &format!("http://127.0.0.1:{port}/huge"),
+            MAX_EXTRACT_BODY_BYTES + 10_000,
+            &local_guard,
+        )
+        .await
+        .unwrap();
+        assert_eq!(huge.len(), MAX_EXTRACT_BODY_BYTES);
+        assert!(!huge.contains("PAST_CAP_MARKER"));
     }
 }

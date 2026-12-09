@@ -1,20 +1,24 @@
 {
   "all_gates_passed": true,
+  "cargo_version": "cargo 1.99.1 (5f94df478 2026-08-27)",
   "desktop_csp_gates": {
     "csp_ast_validator_present": true,
     "csp_eval_or_function_found": false,
-    "delegated_data_on_handlers": 809,
+    "delegated_data_on_handlers": 815,
     "dompurify_missing_allow_data_attr_false": 0,
     "inline_event_attrs_found": 0,
     "with_global_tauri_false": true
   },
-  "git_sha": "04238d253a",
+  "git_commit": "bac6cc5797e57901c82706a4044d14c3814fa2a6",
+  "git_dirty": true,
+  "git_sha": "bac6cc5797",
+  "git_tree_sha": "8e9865192c118b9a04134f6126753f915d88fb16",
   "hygiene": {
     "agents_md_ceiling": 12000,
     "agents_md_chars": 11771,
     "agents_md_under_ceiling": true,
     "checked_files": 285,
-    "hardcoded_paths_prod_src": 65,
+    "hardcoded_paths_prod_src": 66,
     "mixed_line_endings": 0
   },
   "prompt_guard_2": {
@@ -30,39 +34,40 @@
     "turn_loop_fail_closed_handled": true,
     "turn_loop_present": true
   },
-  "schema_version": "1.1",
+  "rustc_version": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "schema_version": "1.2",
   "unified_tests": {
     "per_crate": {
-      "hermes-agent": 1039,
+      "hermes-agent": 1046,
       "hermes-auth": 147,
-      "hermes-cli": 266,
+      "hermes-cli": 267,
       "hermes-desktop": 82,
-      "hermes-dev-tools": 91,
-      "hermes-gateway": 1057,
+      "hermes-dev-tools": 92,
+      "hermes-gateway": 1065,
       "hermes-installer": 106,
-      "hermes-platforms": 571,
+      "hermes-platforms": 574,
       "hermes-plugins": 180,
       "hermes-pm": 185,
-      "hermes-providers": 341,
+      "hermes-providers": 342,
       "hermes-skills": 131,
-      "hermes-state": 248,
+      "hermes-state": 252,
       "hermes-testkit": 51,
-      "hermes-tools": 1065,
+      "hermes-tools": 1070,
       "hermes-tui": 158,
       "hermes-types": 60
     },
     "security_suites": {
       "adversarial_redteam_suite": 77,
       "alignment_gate": 3,
-      "critical_boundaries_audit": 83,
-      "memory_and_multiagent_reliability_suite": 13,
+      "critical_boundaries_audit": 84,
+      "memory_and_multiagent_reliability_suite": 14,
       "prompt_guard_unit": 28,
       "security_fuzz_differential_redteam_suite": 20,
       "soak_endurance_suite": 15,
       "untrusted_shield_unit": 6
     },
     "test_macro_definitions": 0,
-    "total_literal_rust_tests": 5778
+    "total_literal_rust_tests": 5808
   },
   "unsafe_inventory": {
     "per_crate": {
@@ -74,16 +79,16 @@
       "hermes-gateway": 143,
       "hermes-installer": 149,
       "hermes-pm": 6,
-      "hermes-state": 22,
+      "hermes-state": 39,
       "hermes-testkit": 9,
       "hermes-tools": 142
     },
     "prod_unsafe_blocks": 365,
-    "test_unsafe_blocks": 118,
-    "total": 532,
+    "test_unsafe_blocks": 135,
+    "total": 549,
     "unsafe_extern": 25,
     "unsafe_fn": 16,
     "unsafe_impl": 8
   },
-  "workspace_version": "0.5.8"
+  "workspace_version": "0.5.9"
 }

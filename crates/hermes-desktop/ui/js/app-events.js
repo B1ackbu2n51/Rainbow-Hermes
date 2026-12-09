@@ -350,6 +350,7 @@
                 showButterbarNotice(`🤖 Subagent gestartet (${shortId}): ${data.goal_preview || ""}`);
                 if (typeof pushNotification === 'function') pushNotification('🤖', 'Subagent gestartet (' + shortId + ')', data.goal_preview || '', data.child_session_id || data.child_session || data.session_id);
                 if (window.HermesSubagents) window.HermesSubagents.onEvent(data);
+                if (typeof loadSessions === 'function') loadSessions();
                 const agentsView = document.getElementById('view-agents');
                 if (agentsView && agentsView.style.display !== 'none' && typeof renderAgentsPanel === 'function') renderAgentsPanel();
             } else if (data.type === 'bg_jobs_waiting') {
@@ -362,6 +363,7 @@
                 showButterbarNotice(`${icon} Subagent ${shortId}: ${data.status}`);
                 if (typeof pushNotification === 'function') pushNotification(icon, 'Subagent ' + shortId + ': ' + data.status, data.result_summary ? String(data.result_summary).slice(0, 120) : '', data.child_session_id || data.child_session || data.session_id);
                 if (window.HermesSubagents) window.HermesSubagents.onEvent(data);
+                if (typeof loadSessions === 'function') loadSessions();
                 const agentsView = document.getElementById('view-agents');
                 if (agentsView && agentsView.style.display !== 'none' && typeof renderAgentsPanel === 'function') renderAgentsPanel();
             } else if (data.type === 'steer_applied') {
@@ -602,6 +604,107 @@
             return "";
         }
 
+        function stripSubagentRolePrefix(text) {
+            return String(text || "")
+                .replace(/^\s*(?:\[Aufgaben-Rolle:[^\]]*\]\s*)+/i, "")
+                .replace(/\s+/g, " ")
+                .trim();
+        }
+
+        function cleanSubagentTitle(s) {
+            if (!s) return "Subagent";
+            const goalClean = stripSubagentRolePrefix(s.delegation_goal);
+            if (goalClean) return goalClean;
+            if (window.HermesSubagents && typeof window.HermesSubagents.getAllDelegations === "function" && s.id) {
+                const allDels = window.HermesSubagents.getAllDelegations() || [];
+                const hit = allDels.find(d => d && String(d.child_session_id || "") === String(s.id));
+                const liveGoal = hit ? stripSubagentRolePrefix(hit.goal) : "";
+                if (liveGoal) return liveGoal;
+            }
+            const titleClean = stripSubagentRolePrefix(s.title);
+            if (titleClean) return titleClean;
+            const rawTitle = String(s.title || "").replace(/\s+/g, " ").trim();
+            if (rawTitle) return rawTitle;
+            if (typeof getSessionDisplayTitle === "function") {
+                return getSessionDisplayTitle(s.id, s.title);
+            }
+            return String(s.id || "Subagent");
+        }
+        window.cleanSubagentTitle = cleanSubagentTitle;
+
+        function isChildSessionOf(childSid, parentSid) {
+            const cSid = String(childSid || "").trim();
+            const pSid = String(parentSid || "").trim();
+            if (!cSid || !pSid || cSid === pSid) return false;
+
+            if (window.HermesSubagents) {
+                if (typeof window.HermesSubagents.getItemsForSession === "function") {
+                    const directItems = window.HermesSubagents.getItemsForSession(pSid) || [];
+                    if (directItems.some(it => it && String(it.child_session_id || "").trim() === cSid)) {
+                        return true;
+                    }
+                }
+                if (typeof window.HermesSubagents.getAllDelegations === "function") {
+                    const allDels = window.HermesSubagents.getAllDelegations() || [];
+                    let cur = cSid;
+                    const seen = new Set([cur]);
+                    for (let depth = 0; depth < 4 && cur; depth++) {
+                        const hit = allDels.find(d => d && String(d.child_session_id || "").trim() === cur);
+                        if (!hit || !hit.parent_session_id) break;
+                        const nextParent = String(hit.parent_session_id).trim();
+                        if (!nextParent || seen.has(nextParent)) break;
+                        if (nextParent === pSid) return true;
+                        seen.add(nextParent);
+                        cur = nextParent;
+                    }
+                }
+            }
+
+            if (typeof allDbSessions !== "undefined" && Array.isArray(allDbSessions) && allDbSessions.length > 0) {
+                const byId = new Map();
+                for (const s of allDbSessions) {
+                    if (s && s.id) byId.set(String(s.id), s);
+                }
+                let cur = cSid;
+                const visited = new Set([cur]);
+                for (let depth = 0; depth < 4; depth++) {
+                    const entry = byId.get(cur);
+                    if (!entry || !entry.parent_session_id) break;
+                    const nextParent = String(entry.parent_session_id).trim();
+                    if (!nextParent || visited.has(nextParent)) break;
+                    if (nextParent === pSid) return true;
+                    visited.add(nextParent);
+                    cur = nextParent;
+                }
+            }
+            return false;
+        }
+        window.isChildSessionOf = isChildSessionOf;
+
+        function resolveSubagentBadgeLabel(sid) {
+            const cleanSid = String(sid || "").trim();
+            if (!cleanSid) return "Subagent";
+            let label = "";
+            if (window.HermesSubagents && typeof window.HermesSubagents.getAllDelegations === "function") {
+                const hit = (window.HermesSubagents.getAllDelegations() || [])
+                    .find(d => d && String(d.child_session_id || "").trim() === cleanSid);
+                if (hit && hit.goal) label = stripSubagentRolePrefix(hit.goal);
+            }
+            if (!label && typeof allDbSessions !== "undefined" && Array.isArray(allDbSessions)) {
+                const entry = allDbSessions.find(s => s && String(s.id) === cleanSid);
+                if (entry) label = cleanSubagentTitle(entry);
+            }
+            const raw = label || cleanSid;
+            return raw.length > 36 ? (raw.slice(0, 35) + "…") : raw;
+        }
+
+        function renderSubagentOriginBadge(sid) {
+            const cleanSid = String(sid || "").trim();
+            if (!cleanSid) return "";
+            const label = resolveSubagentBadgeLabel(cleanSid);
+            return `<span class="inline-subagent-origin-badge" title="Anfrage aus Subagent-Session: ${escapeHtml(cleanSid)}">🤖 Subagent (${escapeHtml(label)})</span>`;
+        }
+
         const clarifyDrafts = Object.create(null);
         const clarifyMetaById = Object.create(null);
         const clarifySubmitting = new Set();
@@ -617,7 +720,7 @@
                 .filter(el => el.dataset.clarifyCard === cid);
         }
 
-        function renderClarifyCardHtml(c, isInline) {
+        function renderClarifyCardHtml(c, isInline, currentSessionId) {
             const cid = String(c && c.id || "");
             const cidEsc = escapeHtml(cid);
             const qs = Array.isArray(c && c.questions) ? c.questions : [];
@@ -625,8 +728,11 @@
             const headerClass = isInline ? "inline-clarify-header" : "pending-card-title";
             const qWrapClass = isInline ? "inline-clarify-questions" : "pending-clarify-questions";
             const qItemClass = isInline ? "inline-clarify-q" : "pending-clarify-q";
-            const sessBadge = (!isInline && c && c.session_id)
-                ? ` <span style="font-size:0.74rem;color:var(--text-secondary);font-weight:500;">(Session: ${escapeHtml(String(c.session_id))})</span>`
+            const rawClarifySid = c && c.session_id ? String(c.session_id) : "";
+            const isFromSubagent = Boolean(isInline && rawClarifySid && currentSessionId && rawClarifySid !== String(currentSessionId));
+            const subagentBadge = isFromSubagent ? (" " + renderSubagentOriginBadge(rawClarifySid)) : "";
+            const sessBadge = (!isInline && rawClarifySid)
+                ? ` <span style="font-size:0.74rem;color:var(--text-secondary);font-weight:500;">(Session: ${escapeHtml(rawClarifySid)})</span>`
                 : "";
             const payload = window.HermesChatStream.buildClarifyAnswersPayload(qs, clarifyDrafts[cid] || {});
             const isBusy = clarifySubmitting.has(cid);
@@ -672,7 +778,7 @@
 
             return `<div class="${cardClass}" data-clarify-card="${cidEsc}">
                 <div class="${headerClass}">
-                    <span>❓ <strong>Rückfrage (${qs.length} ${qLabel})</strong>${sessBadge}</span>
+                    <span>❓ <strong>Rückfrage (${qs.length} ${qLabel})</strong>${subagentBadge}${sessBadge}</span>
                     <span class="clarify-header-meta">Auswählen &amp; mit Bestätigen absenden</span>
                 </div>
                 <div class="${qWrapClass}">${questionsHtml}</div>
@@ -774,13 +880,16 @@
             } catch (e) { return; }
 
             const activeClarifyIds = new Set();
+            const pendingClarifySessionIds = new Set();
             for (const c of clarifies) {
                 if (c && c.id) {
                     const cid = String(c.id);
                     activeClarifyIds.add(cid);
                     clarifyMetaById[cid] = c;
+                    if (c.session_id) pendingClarifySessionIds.add(String(c.session_id));
                 }
             }
+            window.__pendingClarifySessionIds = pendingClarifySessionIds;
             for (const cid of Object.keys(clarifyDrafts)) {
                 if (!activeClarifyIds.has(cid)) delete clarifyDrafts[cid];
             }
@@ -794,7 +903,7 @@
             const otherClarifies = [];
             for (const c of clarifies) {
                 const sid = c && c.session_id ? String(c.session_id) : "";
-                if (!curSid || !sid || sid === curSid) {
+                if (!curSid || !sid || sid === curSid || isChildSessionOf(sid, curSid)) {
                     activeSessionClarifies.push(c);
                 } else {
                     otherClarifies.push(c);
@@ -802,23 +911,35 @@
             }
 
             const activeApprovalIds = new Set();
+            const pendingApprovalSessionIds = new Set();
             const approvalSessionById = (window.__approvalSessionById = window.__approvalSessionById || {});
             for (const a of approvals) {
                 if (a && a.id) {
                     const aidKey = String(a.id);
                     activeApprovalIds.add(aidKey);
-                    if (a.session_id) approvalSessionById[aidKey] = String(a.session_id);
+                    if (a.session_id) {
+                        const asidStr = String(a.session_id);
+                        approvalSessionById[aidKey] = asidStr;
+                        pendingApprovalSessionIds.add(asidStr);
+                    }
                 }
             }
             for (const aidKey of Object.keys(approvalSessionById)) {
                 if (!activeApprovalIds.has(aidKey)) delete approvalSessionById[aidKey];
+            }
+            const nextPendingApprovalSig = `${Array.from(pendingApprovalSessionIds).sort().join(",")}::${Array.from(pendingClarifySessionIds).sort().join(",")}`;
+            const prevPendingApprovalSig = window.__pendingApprovalSessionSig || "";
+            window.__pendingApprovalSessionIds = pendingApprovalSessionIds;
+            window.__pendingApprovalSessionSig = nextPendingApprovalSig;
+            if (nextPendingApprovalSig !== prevPendingApprovalSig && window.HermesSubagents && typeof window.HermesSubagents.render === "function") {
+                window.HermesSubagents.render();
             }
 
             const activeSessionApprovals = [];
             const otherApprovals = [];
             for (const a of approvals) {
                 const sid = a && a.session_id ? String(a.session_id) : "";
-                if (!curSid || !sid || sid === curSid) {
+                if (!curSid || !sid || sid === curSid || isChildSessionOf(sid, curSid)) {
                     activeSessionApprovals.push(a);
                 } else {
                     otherApprovals.push(a);
@@ -834,9 +955,9 @@
                         if (typeof window.syncComposerLayout === "function") window.syncComposerLayout();
                     }
                 } else {
-                    const clarifyIdsSig = `${curSid}::${activeSessionClarifies.map(c => String(c.id || "")).join(",")}`;
+                    const clarifyIdsSig = `${curSid}::${activeSessionClarifies.map(c => `${String(c.id || "")}@${String(c.session_id || "")}`).join(",")}`;
                     if (clarifyBar.dataset.lastIds !== clarifyIdsSig) {
-                        clarifyBar.innerHTML = activeSessionClarifies.map(c => renderClarifyCardHtml(c, true)).join("");
+                        clarifyBar.innerHTML = activeSessionClarifies.map(c => renderClarifyCardHtml(c, true, curSid)).join("");
                         clarifyBar.dataset.lastIds = clarifyIdsSig;
                         clarifyBar.style.display = "flex";
                         if (typeof window.syncComposerLayout === "function") window.syncComposerLayout();
@@ -869,7 +990,10 @@
                                 ? `<div class="approval-live-banner is-lease">${escapeHtml(leaseBannerText)}</div>`
                                 : "");
                         const aid = escapeHtml(String(a.id || ""));
-                        const asid = escapeHtml(String(a.session_id || curSid || ""));
+                        const rawApprovalSid = a && a.session_id ? String(a.session_id) : "";
+                        const isFromSubagent = Boolean(rawApprovalSid && curSid && rawApprovalSid !== curSid);
+                        const subagentOriginBadge = isFromSubagent ? (" " + renderSubagentOriginBadge(rawApprovalSid)) : "";
+                        const asid = escapeHtml(rawApprovalSid || curSid || "");
                         const summaryHtml = isDuplicateApprovalCommandPreview(a)
                             ? ""
                             : `<div class="inline-approval-cmd">${escapeHtml(String(a.input_summary || ""))}</div>`;
@@ -885,7 +1009,7 @@
                         return `<div class="inline-approval-card${dangerCls}"${liveStyle} data-approval-id="${aid}" data-approval-session="${asid}">
                             ${liveBanner}
                             <div class="inline-approval-header">
-                                <span>${isLiveHost ? '⚡' : '🔐'} <strong>${isLiveHost ? 'Live-PC-Freigabe erforderlich' : 'Freigabe erforderlich'}</strong> · Tool: <code>${escapeHtml(String(a.tool_name || ""))}</code></span>
+                                <span>${isLiveHost ? '⚡' : '🔐'} <strong>${isLiveHost ? 'Live-PC-Freigabe erforderlich' : 'Freigabe erforderlich'}</strong> · Tool: <code>${escapeHtml(String(a.tool_name || ""))}</code>${subagentOriginBadge}</span>
                                 ${riskBadge}
                             </div>
                             ${renderApprovalExplanationHtml(a)}
@@ -2290,18 +2414,175 @@
             `;
         }
 
+        const EXPANDED_SUBAGENT_PARENTS_KEY = 'hermes.expandedSubagentParents';
+        const ORPHAN_SUBAGENTS_BUCKET_ID = '__orphan_subagents__';
+
+        function isSubagentSessionEntry(s) {
+            return Boolean(s && (s.source === 'delegation' || String(s.id || '').startsWith('subagent_')));
+        }
+        window.isSubagentSessionEntry = isSubagentSessionEntry;
+
+        function loadExpandedSubagentParents() {
+            const out = new Set();
+            try {
+                const raw = localStorage.getItem(EXPANDED_SUBAGENT_PARENTS_KEY);
+                if (!raw) return out;
+                const parsed = JSON.parse(raw);
+                if (Array.isArray(parsed)) {
+                    parsed.forEach(id => {
+                        if (typeof id === 'string' && id.trim()) out.add(id);
+                    });
+                } else if (parsed && typeof parsed === 'object') {
+                    Object.keys(parsed).forEach(k => {
+                        if (parsed[k]) out.add(k);
+                    });
+                }
+            } catch (_) { /* localStorage optional */ }
+            return out;
+        }
+
+        function saveExpandedSubagentParents(set) {
+            try {
+                localStorage.setItem(EXPANDED_SUBAGENT_PARENTS_KEY, JSON.stringify(Array.from(set)));
+            } catch (_) { /* localStorage optional */ }
+        }
+
+        function toggleSubagentParentExpanded(parentId, evt) {
+            if (evt && typeof evt.stopPropagation === 'function') evt.stopPropagation();
+            const key = String(parentId || '').trim();
+            if (!key) return;
+            const expanded = loadExpandedSubagentParents();
+            if (expanded.has(key)) {
+                expanded.delete(key);
+            } else {
+                expanded.add(key);
+            }
+            saveExpandedSubagentParents(expanded);
+            renderSessionTree(true);
+        }
+        window.toggleSubagentParentExpanded = toggleSubagentParentExpanded;
+
+        function resolveSubagentTopLevelParent(s, byId) {
+            let curPid = s && s.parent_session_id ? String(s.parent_session_id).trim() : '';
+            const visited = new Set([s && s.id ? String(s.id) : '']);
+            let depth = 1;
+            while (curPid && depth <= 8) {
+                if (visited.has(curPid)) break;
+                visited.add(curPid);
+                const parent = byId.get(curPid);
+                if (!parent) return { parentId: null, depth };
+                if (!isSubagentSessionEntry(parent)) {
+                    return { parentId: String(parent.id), depth };
+                }
+                curPid = parent.parent_session_id ? String(parent.parent_session_id).trim() : '';
+                depth++;
+            }
+            return { parentId: null, depth };
+        }
+
         function renderSessionTree(force) {
             if (!force && document.querySelector('.session-rename-input')) return;
             const container = document.getElementById("sessions-container");
             if (!container) return;
 
-            let filtered = allDbSessions;
-            if (sessionFilterText) {
-                filtered = allDbSessions.filter(s =>
-                    (s.title || s.id).toLowerCase().includes(sessionFilterText) ||
-                    (s.model || "").toLowerCase().includes(sessionFilterText)
-                );
+            const curTabSid = (typeof chatTabs !== 'undefined' && Array.isArray(chatTabs) && typeof activeChatTabIndex === 'number' && activeChatTabIndex >= 0 && chatTabs[activeChatTabIndex]?.sessionId)
+                || (typeof activeSessionId !== 'undefined' ? activeSessionId : '')
+                || (typeof window !== 'undefined' && window.__activeSessionId ? window.__activeSessionId : '');
+
+            const byId = new Map();
+            const topLevelSessions = [];
+            const subagentSessions = [];
+            (Array.isArray(allDbSessions) ? allDbSessions : []).forEach(s => {
+                if (!s || !s.id) return;
+                byId.set(String(s.id), s);
+                if (isSubagentSessionEntry(s)) {
+                    subagentSessions.push(s);
+                } else {
+                    topLevelSessions.push(s);
+                }
+            });
+
+            const liveDelegationsByChild = new Map();
+            if (window.HermesSubagents && typeof window.HermesSubagents.getAllDelegations === 'function') {
+                (window.HermesSubagents.getAllDelegations() || []).forEach(d => {
+                    if (d && d.child_session_id) {
+                        liveDelegationsByChild.set(String(d.child_session_id), d);
+                    }
+                });
             }
+
+            function getEffectiveSubagentStatus(s) {
+                const live = liveDelegationsByChild.get(String(s && s.id || ''));
+                const raw = String((s && s.delegation_status) || (live && live.status) || '').trim().toLowerCase();
+                if (raw === 'running' || raw === 'queued' || raw === 'started') return 'running';
+                if (raw === 'failed' || raw === 'error' || raw === 'timed_out' || raw === 'stopped') return 'error';
+                return 'completed';
+            }
+
+            const childrenByParent = new Map();
+            const orphanSubagents = [];
+            subagentSessions.forEach(s => {
+                const { parentId, depth } = resolveSubagentTopLevelParent(s, byId);
+                const enriched = Object.assign({}, s, { _subagentDepth: depth, _effectiveStatus: getEffectiveSubagentStatus(s) });
+                if (parentId && byId.has(parentId)) {
+                    if (!childrenByParent.has(parentId)) childrenByParent.set(parentId, []);
+                    childrenByParent.get(parentId).push(enriched);
+                } else {
+                    orphanSubagents.push(enriched);
+                }
+            });
+
+            const sortChildren = (arr) => {
+                arr.sort((a, b) => {
+                    const aRun = a._effectiveStatus === 'running' ? 1 : 0;
+                    const bRun = b._effectiveStatus === 'running' ? 1 : 0;
+                    if (aRun !== bRun) return bRun - aRun;
+                    return Number(b.last_activity || 0) - Number(a.last_activity || 0);
+                });
+            };
+            childrenByParent.forEach(sortChildren);
+            sortChildren(orphanSubagents);
+
+            const filterQ = String(sessionFilterText || '').trim().toLowerCase();
+            function sessionMatchesFilter(s) {
+                if (!filterQ) return true;
+                const hayTitle = String(s.title || s.id || '').toLowerCase();
+                const hayGoal = String(s.delegation_goal || '').toLowerCase();
+                const hayClean = isSubagentSessionEntry(s) ? cleanSubagentTitle(s).toLowerCase() : '';
+                const hayModel = String(s.model || '').toLowerCase();
+                const hayId = String(s.id || '').toLowerCase();
+                return hayTitle.includes(filterQ)
+                    || hayGoal.includes(filterQ)
+                    || hayClean.includes(filterQ)
+                    || hayModel.includes(filterQ)
+                    || hayId.includes(filterQ);
+            }
+
+            const visibleTopLevel = [];
+            const visibleChildrenByParent = new Map();
+            const filterAutoExpandParents = new Set();
+
+            topLevelSessions.forEach(p => {
+                const allChildren = childrenByParent.get(String(p.id)) || [];
+                if (!filterQ) {
+                    visibleTopLevel.push(p);
+                    if (allChildren.length > 0) visibleChildrenByParent.set(String(p.id), allChildren);
+                    return;
+                }
+                const parentHit = sessionMatchesFilter(p);
+                const matchedChildren = allChildren.filter(sessionMatchesFilter);
+                if (parentHit || matchedChildren.length > 0) {
+                    visibleTopLevel.push(p);
+                    if (matchedChildren.length > 0) {
+                        visibleChildrenByParent.set(String(p.id), matchedChildren);
+                        filterAutoExpandParents.add(String(p.id));
+                    } else if (allChildren.length > 0) {
+                        visibleChildrenByParent.set(String(p.id), allChildren);
+                    }
+                }
+            });
+
+            const visibleOrphans = filterQ ? orphanSubagents.filter(sessionMatchesFilter) : orphanSubagents;
 
             const pinnedList = [];
             const todayList = [];
@@ -2312,7 +2593,7 @@
             const now = Date.now() / 1000;
             const oneDay = 86400;
 
-            filtered.forEach(s => {
+            visibleTopLevel.forEach(s => {
                 if (s.pinned) {
                     pinnedList.push(s);
                     return;
@@ -2336,15 +2617,44 @@
                 }
             });
 
+            const expandedParents = loadExpandedSubagentParents();
+
+            function renderSubagentChildItem(c) {
+                const isActive = c.id === curTabSid;
+                const cleanTitle = cleanSubagentTitle(c);
+                const badge = c.message_count ? `<span class="session-count-badge">${c.message_count}</span>` : '';
+                const safeSid = escapeHtml(c.id);
+                const st = c._effectiveStatus || 'completed';
+                const statusIcon = st === 'running'
+                    ? '<span class="subagent-child-status is-running" title="Subagent läuft">⏳</span>'
+                    : (st === 'error'
+                        ? '<span class="subagent-child-status is-warn" title="Fehlgeschlagen / Gestoppt">⚠️</span>'
+                        : '<span class="subagent-child-status is-done" title="Abgeschlossen">✅</span>');
+                const nestedCls = (c._subagentDepth && c._subagentDepth > 1) ? ' is-subagent-nested' : '';
+                const nestedPrefix = (c._subagentDepth && c._subagentDepth > 1) ? '<span class="subagent-nested-glyph" title="Verschachtelter Subagent">↳</span>' : '';
+                return `
+                    <div class="session-item is-subagent-child${nestedCls} ${isActive ? 'active' : ''}" data-sid="${safeSid}" data-on-click="selectSession(this.dataset.sid, this)" title="${escapeHtml(cleanTitle)} (${safeSid}) — Doppelklick: Umbenennen • Rechtsklick: Aktionen">
+                        <div class="session-child-row-inner">
+                            ${nestedPrefix}${statusIcon}
+                            <div class="session-item-title" data-sid="${safeSid}" data-on-dblclick="event.stopPropagation(); startInlineRenameSession(this.dataset.sid)">${escapeHtml(cleanTitle)}</div>
+                            <div class="session-item-actions" style="display:flex; align-items:center; gap:2px; flex-shrink:0;">
+                                ${badge}
+                                <button type="button" class="session-item-btn" data-sid="${safeSid}" data-on-click="event.stopPropagation(); startInlineRenameSession(this.dataset.sid)" title="Umbenennen">✎</button>
+                                <button type="button" class="session-item-btn" data-sid="${safeSid}" data-on-click="event.stopPropagation(); openSessionContextMenuFromBtn(event, this.dataset.sid)" title="Weitere Aktionen">⋯</button>
+                            </div>
+                        </div>
+                    </div>
+                `;
+            }
+
             function renderItem(s) {
-                const curTabSid = chatTabs[activeChatTabIndex]?.sessionId || activeSessionId;
                 const isActive = s.id === curTabSid;
                 const title = getSessionDisplayTitle(s.id, s.title);
                 const badge = s.message_count ? `<span class="session-count-badge">${s.message_count}</span>` : '';
                 const pinTitle = s.pinned ? 'Lösen' : 'Anpinnen';
                 const pinIcon = s.pinned ? '📌' : '📍';
                 const safeSid = escapeHtml(s.id);
-                return `
+                const baseItemHtml = `
                     <div class="session-item ${isActive ? 'active' : ''}" data-sid="${safeSid}" data-on-click="selectSession(this.dataset.sid, this)" title="${escapeHtml(title)} (Doppelklick: Umbenennen • Rechtsklick: Aktionen)">
                         <div style="display:flex; align-items:center; width:100%; justify-content:space-between; gap:4px;">
                             <div class="session-item-title" style="flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" data-sid="${safeSid}" data-on-dblclick="event.stopPropagation(); startInlineRenameSession(this.dataset.sid)">${escapeHtml(title)}</div>
@@ -2355,6 +2665,28 @@
                                 <button type="button" class="session-item-btn" data-sid="${safeSid}" data-on-click="event.stopPropagation(); openSessionContextMenuFromBtn(event, this.dataset.sid)" title="Weitere Aktionen">⋯</button>
                             </div>
                         </div>
+                    </div>
+                `;
+                const children = visibleChildrenByParent.get(String(s.id)) || [];
+                if (children.length === 0) return baseItemHtml;
+
+                const runningCount = children.filter(c => c._effectiveStatus === 'running').length;
+                const hasActiveChild = Boolean(curTabSid && children.some(c => c.id === curTabSid));
+                const isExpanded = expandedParents.has(String(s.id)) || filterAutoExpandParents.has(String(s.id)) || hasActiveChild;
+                const countLabel = children.length === 1 ? '1 Subagent' : `${children.length} Subagents`;
+                const runningPill = runningCount > 0
+                    ? `<span class="session-subagent-running-pill" title="${runningCount} Subagent(s) aktiv"><span class="h-subagent-dot is-running"></span>${runningCount} aktiv</span>`
+                    : '';
+
+                return `
+                    <div class="session-parent-group" data-parent-sid="${safeSid}">
+                        ${baseItemHtml}
+                        <button type="button" class="session-subagent-toggle ${isExpanded ? 'is-expanded' : ''} ${runningCount > 0 ? 'has-running' : ''}" data-parent-sid="${safeSid}" data-on-click="toggleSubagentParentExpanded(this.dataset.parentSid, event)" aria-expanded="${isExpanded ? 'true' : 'false'}" title="${isExpanded ? 'Subagents einklappen' : 'Subagents ausklappen'}">
+                            <span class="session-subagent-caret">${isExpanded ? '▾' : '▸'}</span>
+                            <span class="session-subagent-label">🤖 ${countLabel}</span>
+                            ${runningPill}
+                        </button>
+                        ${isExpanded ? `<div class="session-subagent-children">${children.map(renderSubagentChildItem).join('')}</div>` : ''}
                     </div>
                 `;
             }
@@ -2407,6 +2739,26 @@
                 </div>
             `;
 
+            // Group 4: Verwaiste Subagents (Parent gelöscht oder parent_session_id fehlt) — standardmäßig eingeklappt
+            if (visibleOrphans.length > 0) {
+                const orphanRunningCount = visibleOrphans.filter(c => c._effectiveStatus === 'running').length;
+                const orphanHasActive = Boolean(curTabSid && visibleOrphans.some(c => c.id === curTabSid));
+                const orphanExpanded = expandedParents.has(ORPHAN_SUBAGENTS_BUCKET_ID) || Boolean(filterQ) || orphanHasActive;
+                const orphanRunningPill = orphanRunningCount > 0
+                    ? `<span class="session-subagent-running-pill" title="${orphanRunningCount} aktiv"><span class="h-subagent-dot is-running"></span>${orphanRunningCount} aktiv</span>`
+                    : '';
+                html += `
+                    <div class="session-orphan-subagents">
+                        <button type="button" class="session-subagent-toggle session-orphan-toggle ${orphanExpanded ? 'is-expanded' : ''} ${orphanRunningCount > 0 ? 'has-running' : ''}" data-parent-sid="${ORPHAN_SUBAGENTS_BUCKET_ID}" data-on-click="toggleSubagentParentExpanded(this.dataset.parentSid, event)" aria-expanded="${orphanExpanded ? 'true' : 'false'}" title="${orphanExpanded ? 'Verwaiste Subagents einklappen' : 'Verwaiste Subagents ausklappen'}">
+                            <span class="session-subagent-caret">${orphanExpanded ? '▾' : '▸'}</span>
+                            <span class="session-subagent-label">🤖 Verwaiste Subagents (${visibleOrphans.length})</span>
+                            ${orphanRunningPill}
+                        </button>
+                        ${orphanExpanded ? `<div class="session-subagent-children">${visibleOrphans.map(renderSubagentChildItem).join('')}</div>` : ''}
+                    </div>
+                `;
+            }
+
             container.innerHTML = html;
         }
 
@@ -2445,6 +2797,7 @@
             }
 
             syncActiveSessionHighlight();
+            renderSessionTree();
             renderChatTabs();
             if (typeof updateForkProvenanceBanner === 'function') {
                 updateForkProvenanceBanner();
@@ -2717,6 +3070,7 @@
                 activeChatTabIndex = chatTabs.length - 1;
             }
             syncActiveSessionHighlight();
+            renderSessionTree();
             renderChatTabs();
             if (typeof updateForkProvenanceBanner === 'function') {
                 updateForkProvenanceBanner();
@@ -2759,7 +3113,9 @@
                 const savedIdx = Number.isInteger(saved?.activeIndex) ? saved.activeIndex : 0;
                 activeChatTabIndex = Math.max(0, Math.min(savedIdx, chatTabs.length - 1));
             } else if (Array.isArray(allDbSessions) && allDbSessions.length > 0) {
-                const best = allDbSessions.find(s => (s.message_count || 0) > 0 && s.source !== 'cron') || allDbSessions[0];
+                const best = allDbSessions.find(s => (s.message_count || 0) > 0 && s.source !== 'cron' && !isSubagentSessionEntry(s))
+                    || allDbSessions.find(s => !isSubagentSessionEntry(s))
+                    || allDbSessions[0];
                 chatTabs = [{
                     id: 'tab-' + best.id,
                     title: getSessionDisplayTitle(best.id, best.title),
@@ -2775,6 +3131,7 @@
             }
 
             syncActiveSessionHighlight();
+            renderSessionTree();
             renderChatTabs();
             if (typeof updateForkProvenanceBanner === 'function') {
                 updateForkProvenanceBanner();

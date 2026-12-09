@@ -4899,6 +4899,7 @@ body.theme-light .h-subagent-header-toggle {
     min-width: 120px;
 }
 .h-subagent-btn-primary,
+.h-subagent-btn-warn,
 .h-subagent-btn-danger,
 .h-delegate-btn {
     border-radius: 6px;
@@ -4909,6 +4910,16 @@ body.theme-light .h-subagent-header-toggle {
     background: rgba(30, 41, 59, 0.85);
     color: var(--text-primary, #f8fafc);
 }
+.h-subagent-btn-warn {
+    background: #d97706;
+    border-color: rgba(245, 158, 11, 0.65);
+    color: #ffffff;
+}
+.h-subagent-btn-warn:hover {
+    background: #b45309;
+    border-color: #fbbf24;
+    color: #ffffff;
+}
 .h-subagent-btn-primary:hover,
 .h-delegate-btn:hover {
     border-color: var(--accent, #38bdf8);
@@ -4917,6 +4928,41 @@ body.theme-light .h-subagent-header-toggle {
 .h-subagent-btn-danger:hover {
     border-color: #f87171;
     color: #f87171;
+}
+.h-subagent-row-wrap.has-pending-approval {
+    border-color: rgba(245, 158, 11, 0.55);
+}
+.h-subagent-approval-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.22rem;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 0.66rem;
+    font-weight: 700;
+    background: rgba(245, 158, 11, 0.18);
+    border: 1px solid rgba(245, 158, 11, 0.45);
+    color: #fbbf24;
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+.inline-subagent-origin-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    padding: 1px 8px;
+    margin-left: 0.35rem;
+    border-radius: 999px;
+    font-size: 0.7rem;
+    font-weight: 600;
+    background: rgba(168, 85, 247, 0.18);
+    border: 1px solid rgba(192, 132, 252, 0.45);
+    color: #e9d5ff;
+    vertical-align: middle;
+    max-width: 280px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 .h-subagent-feedback {
     font-size: 0.7rem;
@@ -5200,6 +5246,291 @@ body.theme-light .msg-interim-steps {
 body.theme-light .delegate-tool-context {
     background: rgba(15, 23, 42, 0.04);
     color: #475569;
+}
+body.theme-light .h-subagent-bar {
+    background: rgba(124, 58, 237, 0.06);
+    border-color: rgba(124, 58, 237, 0.28);
+}
+body.theme-light .h-subagent-row-wrap.is-selected {
+    border-color: #8b5cf6;
+}
+body.theme-light .h-subagent-row-wrap.has-pending-approval {
+    border-color: #f59e0b;
+    background: #fffbeb;
+}
+body.theme-light .h-subagent-approval-pill {
+    background: #fef3c7;
+    border-color: #f59e0b;
+    color: #b45309;
+}
+body.theme-light .inline-subagent-origin-badge {
+    background: #ede9fe;
+    border-color: #c4b5fd;
+    color: #5b21b6;
+}
+body.theme-light .delegate-tool-card {
+    background: rgba(124, 58, 237, 0.05);
+    border-color: #c4b5fd;
+    color: #0f172a;
+}
+body.theme-light .delegate-tool-card.is-done {
+    background: rgba(16, 185, 129, 0.06);
+    border-color: #86efac;
+}
+body.theme-light .delegate-tool-card.is-error {
+    background: rgba(239, 68, 68, 0.06);
+    border-color: #fca5a5;
+}
+body.theme-light .delegate-tool-title {
+    color: #0f172a;
+}
+body.theme-light .delegate-tool-meta {
+    color: #475569;
+}
+body.theme-light .delegate-tool-badge {
+    background: #ede9fe;
+    border: 1px solid #c4b5fd;
+    color: #5b21b6;
+}
+body.theme-light .delegate-tool-badge.is-done {
+    background: #dcfce7;
+    border-color: #86efac;
+    color: #15803d;
+}
+body.theme-light .delegate-tool-badge.is-error {
+    background: #fee2e2;
+    border-color: #fca5a5;
+    color: #b91c1c;
+}
+body.theme-light .delegate-tool-badge.is-running {
+    background: #e0f2fe;
+    border-color: #7dd3fc;
+    color: #0369a1;
+}
+body.theme-light .h-delegate-btn,
+body.theme-light .h-subagent-btn-primary,
+body.theme-light .h-subagent-btn-danger {
+    background: #ffffff;
+    border-color: #cbd5e1;
+    color: #0f172a;
+}
+body.theme-light .h-delegate-btn:hover,
+body.theme-light .h-subagent-btn-primary:hover {
+    background: #f0f9ff;
+    border-color: #0284c7;
+    color: #0284c7;
+}
+body.theme-light .h-subagent-btn-danger:hover {
+    background: #fef2f2;
+    border-color: #dc2626;
+    color: #dc2626;
+}
+body.theme-light .h-subagent-btn-warn {
+    background: #fffbeb;
+    border-color: #f59e0b;
+    color: #b45309;
+}
+body.theme-light .h-subagent-btn-warn:hover {
+    background: #fef3c7;
+    border-color: #d97706;
+    color: #92400e;
+}
+body.theme-light .h-subagent-transcript {
+    background: #f8fafc;
+    border-color: #cbd5e1;
+}
+body.theme-light .h-subagent-transcript-hdr {
+    color: #475569;
+}
+body.theme-light .h-subagent-transcript-hdr .h-queue-btn {
+    color: #0369a1;
+}
+body.theme-light .h-subagent-transcript-hdr .h-queue-btn:hover {
+    background: rgba(2, 132, 199, 0.1);
+    color: #0284c7;
+}
+body.theme-light .h-subagent-transcript-pre {
+    color: #1e293b;
+}
+body.theme-light .h-subagent-timer {
+    color: #6d28d9;
+}
+body.theme-light .h-subagent-dot.is-done {
+    color: #15803d;
+}
+body.theme-light .h-subagent-dot.is-stopped {
+    color: #b45309;
+}
+body.theme-light .h-subagent-dot.is-failed {
+    color: #b91c1c;
+}
+body.theme-light .h-subagent-feedback {
+    color: #15803d;
+}
+body.theme-light .h-subagent-feedback.is-error {
+    color: #b91c1c;
+}
+body.theme-light .delegate-tool-summary {
+    color: #334155;
+}
+
+/* ── Nested Collapsible Subagent Sessions in Sidebar ─────────────────────── */
+.session-parent-group {
+    display: flex;
+    flex-direction: column;
+    gap: 0.12rem;
+}
+.session-subagent-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.32rem;
+    align-self: flex-start;
+    margin: -0.08rem 0 0.15rem 0.65rem;
+    padding: 0.14rem 0.5rem;
+    border-radius: 999px;
+    border: 1px solid rgba(168, 85, 247, 0.28);
+    background: rgba(168, 85, 247, 0.1);
+    color: #d8b4fe;
+    font-size: 0.69rem;
+    font-weight: 600;
+    cursor: pointer;
+    line-height: 1.3;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.session-subagent-toggle:hover {
+    background: rgba(168, 85, 247, 0.18);
+    border-color: rgba(192, 132, 252, 0.55);
+    color: #f3e8ff;
+}
+.session-subagent-toggle.has-running {
+    border-color: rgba(192, 132, 252, 0.55);
+}
+.session-subagent-caret {
+    font-size: 0.66rem;
+    opacity: 0.9;
+}
+.session-subagent-running-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.26rem;
+    margin-left: 0.2rem;
+    padding: 0 0.35rem;
+    border-radius: 999px;
+    background: rgba(168, 85, 247, 0.22);
+    color: #e9d5ff;
+    font-size: 0.64rem;
+    font-weight: 700;
+}
+.session-subagent-children {
+    margin: 0.05rem 0 0.25rem 0.85rem;
+    padding-left: 0.5rem;
+    border-left: 2px solid rgba(168, 85, 247, 0.3);
+    display: flex;
+    flex-direction: column;
+    gap: 0.14rem;
+}
+.session-item.is-subagent-child {
+    padding: 0.3rem 0.45rem;
+    border-radius: 5px;
+    background: rgba(15, 23, 42, 0.28);
+    border: 1px solid transparent;
+}
+.session-item.is-subagent-child.is-subagent-nested {
+    margin-left: 0.55rem;
+    border-left: 1px dashed rgba(148, 163, 184, 0.28);
+}
+.session-item.is-subagent-child:hover {
+    background: rgba(168, 85, 247, 0.12);
+    border-color: rgba(168, 85, 247, 0.26);
+}
+.session-item.is-subagent-child.active {
+    background: rgba(56, 189, 248, 0.16);
+    border-color: rgba(56, 189, 248, 0.38);
+}
+.session-child-row-inner {
+    display: flex;
+    align-items: center;
+    width: 100%;
+    gap: 0.32rem;
+    min-width: 0;
+}
+.session-item.is-subagent-child .session-item-title {
+    flex: 1;
+    min-width: 0;
+    font-size: 0.74rem;
+    font-weight: 500;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.subagent-child-status {
+    flex-shrink: 0;
+    font-size: 0.7rem;
+    line-height: 1;
+}
+.subagent-nested-glyph {
+    flex-shrink: 0;
+    font-size: 0.68rem;
+    color: var(--text-secondary, #94a3b8);
+}
+.session-orphan-subagents {
+    margin-top: 0.55rem;
+    padding-top: 0.4rem;
+    border-top: 1px dashed rgba(148, 163, 184, 0.2);
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+}
+.session-orphan-toggle {
+    margin-left: 0.25rem;
+    border-color: rgba(148, 163, 184, 0.28);
+    background: rgba(148, 163, 184, 0.08);
+    color: var(--text-secondary, #94a3b8);
+}
+.session-orphan-toggle:hover {
+    background: rgba(148, 163, 184, 0.16);
+    border-color: rgba(148, 163, 184, 0.45);
+    color: var(--text-primary, #f8fafc);
+}
+
+body.theme-light .session-subagent-toggle {
+    background: #f3e8ff;
+    border-color: #d8b4fe;
+    color: #6b21a8;
+}
+body.theme-light .session-subagent-toggle:hover {
+    background: #ede9fe;
+    border-color: #a855f7;
+    color: #581c87;
+}
+body.theme-light .session-subagent-running-pill {
+    background: #e9d5ff;
+    color: #5b21b6;
+}
+body.theme-light .session-subagent-children {
+    border-left-color: #c4b5fd;
+}
+body.theme-light .session-item.is-subagent-child {
+    background: rgba(255, 255, 255, 0.7);
+    color: #0f172a;
+}
+body.theme-light .session-item.is-subagent-child:hover {
+    background: #f3e8ff;
+    border-color: #d8b4fe;
+}
+body.theme-light .session-item.is-subagent-child.active {
+    background: rgba(2, 132, 199, 0.12);
+    border-color: rgba(2, 132, 199, 0.4);
+}
+body.theme-light .session-orphan-toggle {
+    background: #e2e8f0;
+    border-color: #cbd5e1;
+    color: #334155;
+}
+body.theme-light .session-orphan-toggle:hover {
+    background: #cbd5e1;
+    border-color: #94a3b8;
+    color: #0f172a;
 }
 body.theme-light .todo-item-content {
     color: #0f172a;
@@ -6023,8 +6354,25 @@ body.theme-light .persona-doc-editor {
     border: 1px solid var(--border);
     background: rgba(15, 23, 42, 0.5);
 }
+.subagent-matrix-policy-row {
+    grid-column: 1 / -1;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0.45rem;
+}
+.subagent-matrix-policy-select {
+    width: 100%;
+    min-width: 0;
+    font-size: 0.76rem;
+    padding: 0.34rem 0.5rem;
+}
 .subagent-matrix-row-inst {
     grid-column: 1 / -1;
+}
+@media (max-width: 900px) {
+    .subagent-matrix-policy-row {
+        grid-template-columns: 1fr;
+    }
 }
 body.theme-light .skill-loaded-badge {
     background: rgba(147, 51, 234, 0.12);

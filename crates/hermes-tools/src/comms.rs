@@ -412,27 +412,38 @@ pub async fn email_read(
     Ok(json!({ "ok": true, "folder": mbox, "count": emails.len(), "messages": emails }))
 }
 
-async fn validate_sms_endpoint(raw: &str, allow_private: bool) -> Result<reqwest::Url, String> {
-    let url = reqwest::Url::parse(raw.trim()).map_err(|e| format!("Ungültige SMS-API-URL: {e}"))?;
-    if !matches!(url.scheme(), "https" | "http") {
-        return Err("Nur http/https für SMS-Endpunkte erlaubt".to_string());
-    }
-    let host = url.host_str().ok_or_else(|| "Host fehlt".to_string())?;
-    let clean = host.trim_start_matches('[').trim_end_matches(']');
-    if clean.eq_ignore_ascii_case("metadata.google.internal") {
-        return Err("Cloud-Metadata-Ziel blockiert".to_string());
-    }
-    if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
-        if GuardrailConfig::is_cloud_metadata_ip(ip) {
-            return Err("Cloud-Metadata-IP blockiert".to_string());
+async fn validate_sms_endpoint(
+    raw: &str,
+    allow_private: bool,
+) -> Result<(reqwest::Url, Vec<std::net::SocketAddr>), String> {
+    let guard = GuardrailConfig {
+        allow_private_urls: allow_private,
+        allow_localhost: allow_private,
+        allow_lan: allow_private,
+        url_domain_whitelist: Vec::new(),
+        ..GuardrailConfig::default()
+    };
+    guard.resolve_and_validate_outbound_url(raw).await
+}
+
+fn build_pinned_sms_client(
+    url: &reqwest::Url,
+    addrs: &[std::net::SocketAddr],
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(host_raw) = url.host_str() {
+        let host = GuardrailConfig::normalize_url_host(host_raw);
+        if !host.is_empty() && host.parse::<std::net::IpAddr>().is_err() && !addrs.is_empty() {
+            builder = if addrs.len() == 1 {
+                builder.resolve(&host, addrs[0])
+            } else {
+                builder.resolve_to_addrs(&host, addrs)
+            };
         }
-        if !allow_private && GuardrailConfig::is_ssrf_blocked_ip(ip) {
-            return Err(format!("Private/Loopback-IP '{ip}' für SMS-Endpunkt blockiert"));
-        }
-    } else if !allow_private && (clean.eq_ignore_ascii_case("localhost") || clean.ends_with(".local")) {
-        return Err("Lokaler Host für SMS-Endpunkt blockiert".to_string());
     }
-    Ok(url)
+    builder.build().map_err(|e| e.to_string())
 }
 
 pub async fn sms_send(
@@ -466,11 +477,6 @@ pub async fn sms_send(
     let allow_private = configs
         .get("sms.allow_private_endpoints")
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| e.to_string())?;
 
     // 1. Twilio
     if let (Some(sid), Some(token), Some(from)) = (
@@ -480,7 +486,8 @@ pub async fn sms_send(
     ) {
         let base = get("sms.api_base", "TWILIO_API_BASE")
             .unwrap_or_else(|| "https://api.twilio.com".to_string());
-        let base_url = validate_sms_endpoint(&base, allow_private).await?;
+        let (base_url, addrs) = validate_sms_endpoint(&base, allow_private).await?;
+        let client = build_pinned_sms_client(&base_url, &addrs)?;
         let target = format!(
             "{}/2010-04-01/Accounts/{}/Messages.json",
             base_url.as_str().trim_end_matches('/'),
@@ -510,7 +517,8 @@ pub async fn sms_send(
         let from = get("sms.vonage_from", "VONAGE_FROM_NUMBER").unwrap_or_else(|| "Hermes".to_string());
         let base = get("sms.api_base", "VONAGE_API_BASE")
             .unwrap_or_else(|| "https://rest.nexmo.com".to_string());
-        let base_url = validate_sms_endpoint(&base, allow_private).await?;
+        let (base_url, addrs) = validate_sms_endpoint(&base, allow_private).await?;
+        let client = build_pinned_sms_client(&base_url, &addrs)?;
         let target = format!("{}/sms/json", base_url.as_str().trim_end_matches('/'));
         let resp = client
             .post(target)
@@ -534,7 +542,8 @@ pub async fn sms_send(
 
     // 3. Generic HTTP Webhook
     if let Some(webhook) = get("sms.webhook_url", "HERMES_SMS_WEBHOOK_URL") {
-        let url = validate_sms_endpoint(&webhook, allow_private).await?;
+        let (url, addrs) = validate_sms_endpoint(&webhook, allow_private).await?;
+        let client = build_pinned_sms_client(&url, &addrs)?;
         let mut req = client.post(url).json(&json!({ "to": to_clean, "body": body }));
         if let Some(tok) = get("sms.webhook_token", "HERMES_SMS_WEBHOOK_TOKEN") {
             req = req.bearer_auth(tok);
@@ -629,5 +638,45 @@ mod tests {
         let read_res = email_read(&ecfgs, Some("INBOX"), 5, true).await.unwrap();
         assert_eq!(read_res["count"], 1);
         assert_eq!(read_res["messages"][0]["subject"], "Ping");
+    }
+
+    #[tokio::test]
+    async fn v059_validate_sms_endpoint_blocks_shorthand_ips_userinfo_and_metadata() {
+        for bad in [
+            "http://2130706433/hook",
+            "http://127.1/hook",
+            "http://0177.0.0.1/hook",
+            "http://[::ffff:127.0.0.1]/hook",
+            "http://localhost:8080/hook",
+            "http://user:pass@api.twilio.com/hook",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://metadata.google.internal/",
+            "http://[fd00:ec2::254]/",
+        ] {
+            assert!(
+                validate_sms_endpoint(bad, false).await.is_err(),
+                "validate_sms_endpoint(allow_private=false) must block {bad}"
+            );
+        }
+        // Cloud metadata stays blocked even when allow_private=true
+        for meta in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://metadata.google.internal/",
+            "http://[fd00:ec2::254]/",
+        ] {
+            assert!(
+                validate_sms_endpoint(meta, true).await.is_err(),
+                "metadata must stay blocked with allow_private=true: {meta}"
+            );
+        }
+        // Local loopback succeeds with allow_private=true and returns pinned SocketAddr
+        let (url, addrs) = validate_sms_endpoint("http://127.0.0.1:9000/sms", true)
+            .await
+            .unwrap();
+        assert_eq!(url.host_str(), Some("127.0.0.1"));
+        assert_eq!(
+            addrs,
+            vec![std::net::SocketAddr::from(([127, 0, 0, 1], 9000))]
+        );
     }
 }

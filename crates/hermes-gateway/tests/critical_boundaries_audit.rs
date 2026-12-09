@@ -2182,6 +2182,8 @@ fn attack_chain_c_http_config_blocks_all_audit_remediation_security_keys() {
         "plugins.sandbox.allow_network",
         "plugins.sandbox.max_memory_mb",
         "security.allow_session_live_lease",
+        "security.inherit_parent_live_lease_session",
+        "security.subagent_deny_mutating",
         "sessions.export_dir",
     ] {
         assert!(
@@ -2273,6 +2275,342 @@ async fn audit_v044_to_v047_new_endpoints_enforce_auth_export_confinement_and_li
         .await
         .unwrap();
     assert_eq!(cred_dump.status(), StatusCode::FORBIDDEN);
+
+    handle.abort();
+}
+
+/// HTML Audit RT-09: Profile hot-swap (`SwappedDb` / `POST /api/profiles/switch`) and concurrent
+/// `X-Hermes-Profile` authenticated requests between Profile A and Profile B MUST maintain strict
+/// per-profile auth, session, config, message, and memory isolation with zero cross-profile leakage.
+#[tokio::test]
+async fn rt09_profile_switch_during_authenticated_requests_prevents_cross_profile_leak() {
+    let _g = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let _home = ScopedEnv::set("RUSTY_HERMES_HOME", Some(tmp.path().to_str().unwrap()));
+    let _root = ScopedEnv::set("RUSTY_HERMES_STATE_ROOT", Some(tmp.path().to_str().unwrap()));
+    let _prof = ScopedEnv::set("RUSTY_HERMES_PROFILE", None);
+    let _env_tok = ScopedEnv::set("HERMES_GATEWAY_TOKEN", None);
+
+    // 1. Initialize Profile Alpha as the active starting profile
+    let alpha_db_path = StateDb::profile_db_path("alpha");
+    let db_alpha = Arc::new(StateDb::open_for_profile("alpha", &alpha_db_path).unwrap());
+    let tok_alpha = "tok-alpha-rt09-secret-001";
+    let tok_beta = "tok-beta-rt09-secret-002";
+
+    db_alpha.set_config("gateway.token", tok_alpha).unwrap();
+    db_alpha
+        .set_config("gateway.require_loopback_token", "true")
+        .unwrap();
+    db_alpha
+        .set_config("multiplex_profiles", "true")
+        .unwrap();
+    db_alpha
+        .set_config("tenant.marker", "ALPHA_ONLY_MARKER")
+        .unwrap();
+    db_alpha
+        .create_session("sess-alpha-only", "desktop", Some("model-alpha"))
+        .unwrap();
+    db_alpha
+        .append_message(
+            "sess-alpha-only",
+            &hermes_types::Message {
+                id: "msg-alpha-1".to_string(),
+                role: hermes_types::Role::User,
+                content: Some("ALPHA_PRIVATE_PAYLOAD_111".to_string()),
+                reasoning: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                attachments: None,
+                timestamp: chrono::Utc::now(),
+            },
+        )
+        .unwrap();
+
+    let agent = Arc::new(AgentLoop::new(Arc::clone(&db_alpha)));
+    let remote = Arc::new(RemoteSessionManager::new());
+    let mut state = AppState::new(agent, Arc::clone(&db_alpha), remote, 0);
+    state.api_token = None;
+    let swapped_db = state.db.clone();
+    let (base, handle) = spawn_loopback_gateway(state).await;
+    let client = no_redirect_client();
+
+    // Register both profiles via HTTP API so profiles.json knows them before hot-swap
+    for prof_name in ["alpha", "beta"] {
+        let create_resp = client
+            .post(format!("{base}/api/profiles"))
+            .bearer_auth(tok_alpha)
+            .json(&json!({ "name": prof_name }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::OK);
+    }
+
+    // 2. Seed Profile Beta with completely distinct auth secret, config, session, message & MEMORY.md
+    let beta_db_path = StateDb::profile_db_path("beta");
+    let db_beta = Arc::new(StateDb::open_for_profile("beta", &beta_db_path).unwrap());
+    db_beta.set_config("gateway.token", tok_beta).unwrap();
+    db_beta
+        .set_config("gateway.require_loopback_token", "true")
+        .unwrap();
+    db_beta
+        .set_config("multiplex_profiles", "true")
+        .unwrap();
+    db_beta
+        .set_config("tenant.marker", "BETA_ONLY_MARKER")
+        .unwrap();
+    db_beta
+        .create_session("sess-beta-only", "desktop", Some("model-beta"))
+        .unwrap();
+    db_beta
+        .append_message(
+            "sess-beta-only",
+            &hermes_types::Message {
+                id: "msg-beta-1".to_string(),
+                role: hermes_types::Role::User,
+                content: Some("BETA_PRIVATE_PAYLOAD_222".to_string()),
+                reasoning: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                attachments: None,
+                timestamp: chrono::Utc::now(),
+            },
+        )
+        .unwrap();
+
+    let alpha_mem_path = db_alpha.profile_file("MEMORY.md").unwrap();
+    let beta_mem_path = db_beta.profile_file("MEMORY.md").unwrap();
+    std::fs::write(&alpha_mem_path, "# Alpha\nALPHA_MEMORY_SECRET_991\n").unwrap();
+    std::fs::write(&beta_mem_path, "# Beta\nBETA_MEMORY_SECRET_772\n").unwrap();
+
+    // 3. Pre-switch checks on active Profile Alpha: Alpha token sees ONLY Alpha; Beta token is rejected (401)
+    let wrong_tok = client
+        .get(format!("{base}/api/sessions"))
+        .bearer_auth(tok_beta)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        wrong_tok.status(),
+        StatusCode::UNAUTHORIZED,
+        "RT-09: Beta token must not authenticate against active Profile Alpha"
+    );
+
+    let alpha_sessions: Value = client
+        .get(format!("{base}/api/sessions"))
+        .bearer_auth(tok_alpha)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let alpha_ids: Vec<&str> = alpha_sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["id"].as_str())
+        .collect();
+    assert!(alpha_ids.contains(&"sess-alpha-only"), "{alpha_ids:?}");
+    assert!(!alpha_ids.contains(&"sess-beta-only"), "{alpha_ids:?}");
+
+    let alpha_mem: Value = client
+        .get(format!("{base}/api/memory?file=MEMORY.md"))
+        .bearer_auth(tok_alpha)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        alpha_mem["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("ALPHA_MEMORY_SECRET_991")
+    );
+    assert!(
+        !alpha_mem["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("BETA_MEMORY_SECRET_772")
+    );
+
+    // 4. Scoped cross-profile header: Alpha token targeting Beta MUST return 401
+    let cross_header = client
+        .get(format!("{base}/api/config"))
+        .header("X-Hermes-Profile", "beta")
+        .bearer_auth(tok_alpha)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        cross_header.status(),
+        StatusCode::UNAUTHORIZED,
+        "RT-09: Alpha token must be rejected when scoping X-Hermes-Profile: beta"
+    );
+
+    // 5. Perform live hot-swap from Profile Alpha -> Profile Beta via POST /api/profiles/switch
+    let switch_resp: Value = client
+        .post(format!("{base}/api/profiles/switch"))
+        .bearer_auth(tok_alpha)
+        .json(&json!({ "name": "beta" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(switch_resp["ok"], true, "profile switch failed: {switch_resp}");
+    assert_eq!(switch_resp["mode"], "hot");
+    assert_eq!(switch_resp["switching_to"], "beta");
+
+    // 6. Immediately post-swap: Alpha's old token MUST fail with 401 on unscoped routes!
+    for path in ["/api/sessions", "/api/config", "/api/memory?file=MEMORY.md"] {
+        let stale_auth = client
+            .get(format!("{base}{path}"))
+            .bearer_auth(tok_alpha)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            stale_auth.status(),
+            StatusCode::UNAUTHORIZED,
+            "RT-09: Alpha token must not remain valid on {path} after hot-swap to Beta"
+        );
+    }
+
+    // Beta token now sees ONLY Beta's sessions, config, memory, and zero Alpha messages
+    let beta_sessions: Value = client
+        .get(format!("{base}/api/sessions"))
+        .bearer_auth(tok_beta)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let beta_ids: Vec<&str> = beta_sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["id"].as_str())
+        .collect();
+    assert!(beta_ids.contains(&"sess-beta-only"), "{beta_ids:?}");
+    assert!(
+        !beta_ids.contains(&"sess-alpha-only"),
+        "RT-09: Alpha session leaked into Beta after hot-swap: {beta_ids:?}"
+    );
+
+    let beta_cfg: Value = client
+        .get(format!("{base}/api/config"))
+        .bearer_auth(tok_beta)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(beta_cfg["tenant.marker"], "BETA_ONLY_MARKER");
+
+    let beta_mem: Value = client
+        .get(format!("{base}/api/memory?file=MEMORY.md"))
+        .bearer_auth(tok_beta)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let beta_mem_txt = beta_mem["content"].as_str().unwrap_or("");
+    assert!(beta_mem_txt.contains("BETA_MEMORY_SECRET_772"), "{beta_mem}");
+    assert!(
+        !beta_mem_txt.contains("ALPHA_MEMORY_SECRET_991"),
+        "RT-09: Alpha MEMORY.md leaked into Beta: {beta_mem}"
+    );
+
+    let alpha_msgs_from_beta: Value = client
+        .get(format!("{base}/api/sessions/sess-alpha-only/messages"))
+        .bearer_auth(tok_beta)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        alpha_msgs_from_beta["messages"]
+            .as_array()
+            .is_none_or(|arr| arr.is_empty()),
+        "RT-09: Alpha session messages must not be readable from Beta: {alpha_msgs_from_beta}"
+    );
+
+    // 7. Concurrent authenticated requests across live SwappedDb hot-swaps -> zero cross-profile leak
+    let mut tasks = Vec::new();
+    for idx in 0..12usize {
+        let c = client.clone();
+        let url = base.clone();
+        let sw = swapped_db.clone();
+        let a_db = Arc::clone(&db_alpha);
+        let b_db = Arc::clone(&db_beta);
+        tasks.push(tokio::spawn(async move {
+            // Interleave global SwappedDb hot-swaps while scoped requests are in flight
+            let is_alpha = idx.is_multiple_of(2);
+            if is_alpha {
+                sw.swap(a_db);
+            } else {
+                sw.swap(b_db);
+            }
+            let (profile, tok, want_marker, forbid_marker, want_mem, forbid_mem) = if is_alpha {
+                (
+                    "alpha",
+                    tok_alpha,
+                    "ALPHA_ONLY_MARKER",
+                    "BETA_ONLY_MARKER",
+                    "ALPHA_MEMORY_SECRET_991",
+                    "BETA_MEMORY_SECRET_772",
+                )
+            } else {
+                (
+                    "beta",
+                    tok_beta,
+                    "BETA_ONLY_MARKER",
+                    "ALPHA_ONLY_MARKER",
+                    "BETA_MEMORY_SECRET_772",
+                    "ALPHA_MEMORY_SECRET_991",
+                )
+            };
+            let cfg_resp = c
+                .get(format!("{url}/api/config"))
+                .header("X-Hermes-Profile", profile)
+                .bearer_auth(tok)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(cfg_resp.status(), StatusCode::OK);
+            let cfg_json: Value = cfg_resp.json().await.unwrap();
+            assert_eq!(cfg_json["tenant.marker"], want_marker);
+            assert_ne!(cfg_json["tenant.marker"], forbid_marker);
+
+            let mem_resp = c
+                .get(format!("{url}/api/memory?file=MEMORY.md"))
+                .header("X-Hermes-Profile", profile)
+                .bearer_auth(tok)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(mem_resp.status(), StatusCode::OK);
+            let mem_json: Value = mem_resp.json().await.unwrap();
+            let content = mem_json["content"].as_str().unwrap_or("");
+            assert!(content.contains(want_mem), "missing {want_mem} in {mem_json}");
+            assert!(!content.contains(forbid_mem), "leaked {forbid_mem} in {mem_json}");
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
 
     handle.abort();
 }
