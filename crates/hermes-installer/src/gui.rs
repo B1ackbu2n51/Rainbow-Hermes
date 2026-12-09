@@ -136,6 +136,7 @@ const ID_CHK_SEC_WSL_BWRAP: i32 = 121;
 const ID_COMBO_SEC_PROFILE: i32 = 122;
 const ID_COMBO_SEC_BACKEND: i32 = 123;
 const ID_LBL_SEC_EXPLAIN: i32 = 124;
+const ID_CHK_SEC_DOCKER_IMAGE: i32 = 125;
 
 #[repr(C)]
 struct WndClassExW {
@@ -424,6 +425,7 @@ impl GuiState {
             ID_COMBO_SEC_BACKEND,
             ID_CHK_SEC_FAIL_CLOSED,
             ID_CHK_SEC_WSL_BWRAP,
+            ID_CHK_SEC_DOCKER_IMAGE,
             ID_CHK_PURGE_DATA,
             ID_BTN_INSTALL,
             ID_BTN_UNINSTALL,
@@ -618,10 +620,40 @@ unsafe fn sync_security_controls_from_selection(hwnd: Hwnd, auto_adjust_checks: 
             unsafe { SendMessageW(chk_wsl, BM_SETCHECK, BST_CHECKED, 0) };
         }
     }
+    let chk_docker_img = unsafe { GetDlgItem(hwnd, ID_CHK_SEC_DOCKER_IMAGE) };
+    if !chk_docker_img.is_null() {
+        let resolved_backend = if backend == "auto" {
+            readiness.recommended_sandbox_backend()
+        } else {
+            backend
+        };
+        let container_engine_ready = (resolved_backend == "docker" && readiness.docker_available)
+            || (resolved_backend == "podman" && readiness.podman_available);
+        unsafe {
+            EnableWindow(
+                chk_docker_img,
+                if !keep && container_engine_ready { 1 } else { 0 },
+            );
+        }
+        if auto_adjust_checks && !keep {
+            unsafe {
+                SendMessageW(
+                    chk_docker_img,
+                    BM_SETCHECK,
+                    if container_engine_ready {
+                        BST_CHECKED
+                    } else {
+                        BST_UNCHECKED
+                    },
+                    0,
+                );
+            }
+        }
+    }
 }
 
 unsafe fn start_install_worker(hwnd: Hwnd) {
-    let (already_installing, default_dir, is_upgrade, can_setup_wsl_bwrap) = {
+    let (already_installing, default_dir, is_upgrade, can_setup_wsl_bwrap, docker_avail, podman_avail, rec_backend) = {
         let ptr = unsafe { get_state_ptr(hwnd) };
         if ptr.is_null() {
             return;
@@ -633,6 +665,9 @@ unsafe fn start_install_worker(hwnd: Hwnd) {
             state.default_dir.clone(),
             state.is_upgrade,
             state.security_readiness.wsl2_available && !state.security_readiness.wsl_bwrap_available,
+            state.security_readiness.docker_available,
+            state.security_readiness.podman_available,
+            state.security_readiness.recommended_sandbox_backend().to_string(),
         )
     };
     if already_installing {
@@ -663,6 +698,16 @@ unsafe fn start_install_worker(hwnd: Hwnd) {
     let sec_wsl_bwrap = !skip_security_setup
         && can_setup_wsl_bwrap
         && (is_checked(ID_CHK_SEC_WSL_BWRAP) || backend_choice == "wsl_bwrap");
+    let resolved_backend = if backend_choice == "auto" {
+        rec_backend.as_str()
+    } else {
+        backend_choice
+    };
+    let container_engine_ready = (resolved_backend == "docker" && docker_avail)
+        || (resolved_backend == "podman" && podman_avail);
+    let sec_build_sandbox_img = !skip_security_setup
+        && container_engine_ready
+        && is_checked(ID_CHK_SEC_DOCKER_IMAGE);
 
     let cfg = InstallConfig {
         install_dir,
@@ -688,6 +733,7 @@ unsafe fn start_install_worker(hwnd: Hwnd) {
         prompt_guard_fail_closed: sec_fail_closed,
         allow_session_live_lease,
         setup_wsl_bwrap: sec_wsl_bwrap,
+        build_sandbox_image: sec_build_sandbox_img,
         skip_security_setup,
         with_wireshark: is_checked(ID_CHK_WIRESHARK),
         with_ghidra: is_checked(ID_CHK_GHIDRA),
@@ -896,6 +942,9 @@ unsafe extern "system" fn wnd_proc(
                 sec_wsl_label: String,
                 sec_wsl_enabled: bool,
                 sec_wsl_checked: bool,
+                sec_docker_img_label: String,
+                sec_docker_img_enabled: bool,
+                sec_docker_img_checked: bool,
                 initial_purge_data: bool,
                 initial_log: String,
                 uninstall_mode: bool,
@@ -1005,6 +1054,25 @@ unsafe extern "system" fn wnd_proc(
                     )
                 };
 
+                let (sec_docker_img_label, sec_docker_img_enabled, sec_docker_img_checked) =
+                    if sr.docker_available || sr.podman_available {
+                        let auto_container_ready = (rec == "docker" && sr.docker_available)
+                            || (rec == "podman" && sr.podman_available);
+                        (
+                            "Dev-Sandbox-Image 'hermes-sandbox:dev' (bash/git/python/node/gcc) mitbauen"
+                                .to_string(),
+                            auto_container_ready,
+                            auto_container_ready,
+                        )
+                    } else {
+                        (
+                            "Dev-Sandbox-Image 'hermes-sandbox:dev' mitbauen (benötigt Docker/Podman)"
+                                .to_string(),
+                            false,
+                            false,
+                        )
+                    };
+
                 let initial_log = if state.uninstall_mode {
                     format!(
                         "ℹ Deinstallationsmodus aktiv für: {}\r\nDeine Chats, Profile & Modelle ({}) bleiben standardmäßig erhalten.\r\nAuf \"Deinstallieren\" klicken, um Rusty Hermes zu entfernen.",
@@ -1047,6 +1115,9 @@ unsafe extern "system" fn wnd_proc(
                     sec_wsl_label,
                     sec_wsl_enabled,
                     sec_wsl_checked,
+                    sec_docker_img_label,
+                    sec_docker_img_enabled,
+                    sec_docker_img_checked,
                     initial_purge_data: state.initial_purge_data,
                     initial_log,
                     uninstall_mode: state.uninstall_mode,
@@ -1425,6 +1496,26 @@ unsafe extern "system" fn wnd_proc(
                     SendMessageW(chk_sec_wsl, BM_SETCHECK, BST_CHECKED, 0);
                 }
 
+                let chk_sec_docker_img = create_control(
+                    hwnd,
+                    h_inst,
+                    "BUTTON",
+                    &ui.sec_docker_img_label,
+                    BS_AUTOCHECKBOX
+                        | WS_TABSTOP
+                        | if ui.sec_docker_img_enabled { 0 } else { WS_DISABLED },
+                    0,
+                    22,
+                    547,
+                    558,
+                    20,
+                    ID_CHK_SEC_DOCKER_IMAGE,
+                    ui.font_ui,
+                );
+                if ui.sec_docker_img_checked {
+                    SendMessageW(chk_sec_docker_img, BM_SETCHECK, BST_CHECKED, 0);
+                }
+
                 sync_security_controls_from_selection(hwnd, false);
 
                 let chk_purge = create_control(
@@ -1435,7 +1526,7 @@ unsafe extern "system" fn wnd_proc(
                     BS_AUTOCHECKBOX | WS_TABSTOP,
                     0,
                     22,
-                    551,
+                    573,
                     558,
                     20,
                     ID_CHK_PURGE_DATA,
@@ -1454,7 +1545,7 @@ unsafe extern "system" fn wnd_proc(
                     PBS_SMOOTH,
                     0,
                     20,
-                    576,
+                    598,
                     560,
                     18,
                     ID_PROGRESS,
@@ -1470,7 +1561,7 @@ unsafe extern "system" fn wnd_proc(
                     ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
                     WS_EX_CLIENTEDGE,
                     20,
-                    600,
+                    622,
                     560,
                     92,
                     ID_EDIT_LOG,
@@ -1486,7 +1577,7 @@ unsafe extern "system" fn wnd_proc(
                     BS_PUSHBUTTON | WS_TABSTOP,
                     0,
                     20,
-                    700,
+                    722,
                     164,
                     32,
                     ID_BTN_LAUNCH,
@@ -1506,7 +1597,7 @@ unsafe extern "system" fn wnd_proc(
                     },
                     0,
                     196,
-                    700,
+                    722,
                     126,
                     32,
                     ID_BTN_UNINSTALL,
@@ -1533,7 +1624,7 @@ unsafe extern "system" fn wnd_proc(
                     },
                     0,
                     330,
-                    700,
+                    722,
                     132,
                     32,
                     ID_BTN_INSTALL,
@@ -1550,7 +1641,7 @@ unsafe extern "system" fn wnd_proc(
                     BS_PUSHBUTTON | WS_TABSTOP,
                     0,
                     470,
-                    700,
+                    722,
                     110,
                     32,
                     ID_BTN_CLOSE,
@@ -1963,7 +2054,7 @@ pub(crate) fn run_gui_installer(
     };
 
     let win_w = 616;
-    let win_h = 782;
+    let win_h = 804;
     let scr_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     let scr_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
     let pos_x = ((scr_w - win_w) / 2).max(40);

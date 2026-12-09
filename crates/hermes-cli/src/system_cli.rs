@@ -2669,6 +2669,295 @@ pub async fn cmd_serve(db: std::sync::Arc<StateDb>, port_override: Option<u16>, 
     Ok(())
 }
 
+#[derive(Subcommand, Debug, Clone)]
+pub enum SandboxAction {
+    /// Zeigt aktives Sandbox-Backend, Container-Image-Status und verfügbare Presets
+    Status {
+        /// Ausgabe als maschinell lesbares JSON
+        #[arg(long = "json")]
+        json_flag: bool,
+    },
+    /// Baut das eingebettete Dockerfile.sandbox (ohne Git-Checkout) inkl. Offline-Smoke-Test
+    #[command(name = "build-image")]
+    BuildImage {
+        /// Variante aus Dockerfile.sandbox: dev (Standard: bash, git, python3, node, npm, gcc, make, jq, rg) oder minimal (~120 MB ohne Node/GCC)
+        #[arg(long, default_value = "dev")]
+        variant: String,
+        /// Container-Engine: auto | docker | podman
+        #[arg(long, default_value = "auto")]
+        engine: String,
+        /// Optionaler eigener Image-Tag (Default: hermes-sandbox:dev bzw. hermes-sandbox:minimal)
+        #[arg(long)]
+        tag: Option<String>,
+        /// Nach erfolgreichem Build & Smoke-Test sofort als permissions.sandbox_image (und Container-Backend, falls noch os/auto) in hermes.db aktivieren
+        #[arg(long)]
+        activate: bool,
+        /// In Kombination mit --activate: nur permissions.sandbox_image setzen, permissions.sandbox_backend unverändert lassen
+        #[arg(long)]
+        image_only: bool,
+    },
+    /// Führt einen gehärteten Offline-Read-Only-Smoke-Test gegen das konfigurierte (oder angegebene) Container-Image aus
+    Test {
+        /// Optionales zu testendes Image (Default: konfiguriertes permissions.sandbox_image)
+        #[arg(long)]
+        image: Option<String>,
+        /// Container-Engine: auto | docker | podman
+        #[arg(long, default_value = "auto")]
+        engine: String,
+    },
+}
+
+fn resolve_preferred_container_engine(db: &StateDb, requested: &str) -> String {
+    let trimmed = requested.trim().to_ascii_lowercase();
+    if !trimmed.is_empty() && trimmed != "auto" {
+        return trimmed;
+    }
+    if let Ok(Some(cur)) = db.get_config("permissions.sandbox_backend") {
+        let norm = cur.trim().to_ascii_lowercase();
+        if matches!(norm.as_str(), "docker" | "podman") {
+            return norm;
+        }
+    }
+    "auto".to_string()
+}
+
+fn cli_profile_flag_suffix(db: &StateDb) -> String {
+    let prof = db.profile_name();
+    let trimmed = prof.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        String::new()
+    } else {
+        format!(" --profile {trimmed}")
+    }
+}
+
+fn apply_sandbox_image_activation(
+    db: &StateDb,
+    engine: &str,
+    tag: &str,
+    image_only: bool,
+) -> Result<(String, bool)> {
+    let valid_tag = hermes_tools::sandbox::validate_container_image(tag)
+        .map_err(|e| anyhow!("{e}"))?;
+    db.set_config("permissions.sandbox_image", &valid_tag)?;
+    let cur_backend = db
+        .get_config("permissions.sandbox_backend")
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "os".to_string());
+    let safe_engine = match engine.trim().to_ascii_lowercase().as_str() {
+        "podman" => "podman",
+        _ => "docker",
+    };
+    let mut switched_backend = false;
+    if !image_only && cur_backend != safe_engine {
+        db.set_config("permissions.sandbox_backend", safe_engine)?;
+        switched_backend = true;
+    }
+    let effective_backend = db
+        .get_config("permissions.sandbox_backend")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "os".to_string());
+    let _ = db.record_audit_event(
+        None,
+        "sandbox",
+        "cli.sandbox.build_image",
+        None,
+        Some("info"),
+        &format!(
+            "Sandbox-Image '{valid_tag}' aktiviert (backend={effective_backend}, switched_backend={switched_backend})"
+        ),
+    );
+    Ok((effective_backend, switched_backend))
+}
+
+pub fn cmd_sandbox(db: &StateDb, action: SandboxAction) -> Result<i32> {
+    match action {
+        SandboxAction::Status { json_flag } => {
+            let configs = db.get_all_configs().unwrap_or_default();
+            let backend = configs
+                .get("permissions.sandbox_backend")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "os".to_string());
+            let configured_image = configs
+                .get("permissions.sandbox_image")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let summary = hermes_tools::sandbox::sandbox_isolation_summary_with_image(
+                &backend,
+                configured_image.as_deref(),
+                true,
+            );
+            if json_flag {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+                return Ok(0);
+            }
+            let image = summary["sandbox_image"]
+                .as_str()
+                .unwrap_or(hermes_tools::sandbox::DEFAULT_BASE_SANDBOX_IMAGE);
+            let present = summary["sandbox_image_present"].as_bool();
+            let minimal = summary["sandbox_image_is_minimal_default"]
+                .as_bool()
+                .unwrap_or(false);
+            println!("{}", "Rainbow Hermes — Sandbox-Status".bold().cyan());
+            println!("  Backend:         {}", backend.bold());
+            println!(
+                "  Container-Image: {} {}",
+                image.bold(),
+                match present {
+                    Some(true) => "(lokal vorhanden ✔)".green().to_string(),
+                    Some(false) => "(lokal NICHT gefunden ⚠)".yellow().to_string(),
+                    None => "(Docker/Podman-Daemon nicht erreichbar)".dimmed().to_string(),
+                }
+            );
+            if minimal {
+                let prof_flag = cli_profile_flag_suffix(db);
+                println!(
+                    "  {}",
+                    format!(
+                        "Hinweis: Basis-Alpine enthält kein bash/git/python3/node/gcc. Empfohlen: rusty_hermes sandbox{prof_flag} build-image --activate"
+                    )
+                    .yellow()
+                );
+            }
+            println!("\nVerfügbare Sandbox-Image-Presets:");
+            for p in hermes_tools::sandbox::sandbox_image_presets() {
+                let tag_note = if p.builtin_variant.is_some() {
+                    "[eingebettetes Dockerfile.sandbox]"
+                } else {
+                    "[externes Registry-Image]"
+                };
+                println!("  • {:22} — {} {}", p.image.bold(), p.summary, tag_note.dimmed());
+            }
+            Ok(0)
+        }
+        SandboxAction::BuildImage {
+            variant,
+            engine,
+            tag,
+            activate,
+            image_only,
+        } => {
+            let norm_variant = match hermes_tools::sandbox::normalize_sandbox_image_variant(&variant) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("{} {e}", "Fehler:".red().bold());
+                    return Ok(2);
+                }
+            };
+            let preferred_engine = resolve_preferred_container_engine(db, &engine);
+            let target_tag = tag
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| hermes_tools::sandbox::default_tag_for_sandbox_variant(norm_variant));
+            println!(
+                "{} Baue gehärtetes Sandbox-Image '{}' (Variante: {}, Engine: {}) ...",
+                "⏳".cyan(),
+                target_tag.bold(),
+                norm_variant,
+                preferred_engine
+            );
+            match hermes_tools::sandbox::build_embedded_sandbox_image(
+                &preferred_engine,
+                norm_variant,
+                Some(target_tag),
+            ) {
+                Ok(report) => {
+                    println!(
+                        "{} Image '{}' erfolgreich gebaut & offline/read-only verifiziert ({}).",
+                        "✔".green().bold(),
+                        report.tag.bold(),
+                        report.engine
+                    );
+                    println!("  Erkannte Tools: {}", report.verified_tools.join(", "));
+                    if activate {
+                        let (eff_backend, switched) = apply_sandbox_image_activation(
+                            db,
+                            &report.engine,
+                            &report.tag,
+                            image_only,
+                        )?;
+                        println!(
+                            "{} Aktiviert in hermes.db: permissions.sandbox_image = '{}' (permissions.sandbox_backend = '{}'{}).",
+                            "✔".green().bold(),
+                            report.tag,
+                            eff_backend,
+                            if switched { ", neu gesetzt" } else { "" }
+                        );
+                    } else {
+                        let prof_flag = cli_profile_flag_suffix(db);
+                        println!("  Aktivieren mit:");
+                        println!(
+                            "    {}",
+                            format!(
+                                "rusty_hermes config{prof_flag} set permissions.sandbox_image {}",
+                                report.tag
+                            )
+                            .cyan()
+                        );
+                        println!(
+                            "    {}",
+                            format!(
+                                "rusty_hermes config{prof_flag} set permissions.sandbox_backend {}",
+                                report.engine
+                            )
+                            .cyan()
+                        );
+                    }
+                    Ok(0)
+                }
+                Err(e) => {
+                    eprintln!("{} {e}", "Fehler:".red().bold());
+                    Ok(1)
+                }
+            }
+        }
+        SandboxAction::Test { image, engine } => {
+            let cfg_image = db
+                .get_config("permissions.sandbox_image")
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| hermes_tools::sandbox::DEFAULT_BASE_SANDBOX_IMAGE.to_string());
+            let preferred_engine = resolve_preferred_container_engine(db, &engine);
+            let target_image = image
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&cfg_image);
+            println!(
+                "{} Teste Sandbox-Image '{}' im gehärteten Offline-Read-Only-Modus ({}) ...",
+                "⏳".cyan(),
+                target_image.bold(),
+                preferred_engine
+            );
+            match hermes_tools::sandbox::smoke_test_container_image(
+                &preferred_engine,
+                target_image,
+                &["sh"],
+            ) {
+                Ok(tools) => {
+                    println!(
+                        "{} Offline-Read-Only-Smoke-Test bestanden (--network=none --read-only --cap-drop=ALL --user=65534:65534).",
+                        "✔".green().bold()
+                    );
+                    println!("  Verfügbare Tools: {}", tools.join(", "));
+                    Ok(0)
+                }
+                Err(e) => {
+                    eprintln!("{} {e}", "Fehler:".red().bold());
+                    Ok(1)
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2831,5 +3120,49 @@ dependencies = [
         assert!(!cleaned.contains("topsecretpass"), "{cleaned}");
         assert!(!cleaned.contains("MIIBVQIBADANBgkqhkiG9w0BAQEFAASC"), "{cleaned}");
         assert!(cleaned.contains("REDACTED"), "{cleaned}");
+    }
+
+    #[test]
+    fn v0510_sandbox_image_activation_updates_image_and_optional_backend() {
+        let db = StateDb::open_in_memory().unwrap();
+        db.set_config("permissions.sandbox_backend", "os").unwrap();
+
+        let (backend, switched) =
+            apply_sandbox_image_activation(&db, "docker", "hermes-sandbox:dev", false).unwrap();
+        assert_eq!(backend, "docker");
+        assert!(switched);
+        assert_eq!(
+            db.get_config("permissions.sandbox_image").unwrap().as_deref(),
+            Some("hermes-sandbox:dev")
+        );
+        assert_eq!(
+            db.get_config("permissions.sandbox_backend").unwrap().as_deref(),
+            Some("docker")
+        );
+
+        // image_only=true keeps non-container backend untouched
+        let db2 = StateDb::open_in_memory().unwrap();
+        db2.set_config("permissions.sandbox_backend", "wsl_bwrap").unwrap();
+        let (backend2, switched2) =
+            apply_sandbox_image_activation(&db2, "docker", "hermes-sandbox:minimal", true).unwrap();
+        assert_eq!(backend2, "wsl_bwrap");
+        assert!(!switched2);
+        assert_eq!(
+            db2.get_config("permissions.sandbox_image").unwrap().as_deref(),
+            Some("hermes-sandbox:minimal")
+        );
+
+        // Engine mismatch (e.g. podman configured, user builds in docker --activate) switches backend to match built image
+        let db3 = StateDb::open_in_memory().unwrap();
+        db3.set_config("permissions.sandbox_backend", "podman").unwrap();
+        assert_eq!(resolve_preferred_container_engine(&db3, "auto"), "podman");
+        assert_eq!(resolve_preferred_container_engine(&db3, "docker"), "docker");
+        let (backend3, switched3) =
+            apply_sandbox_image_activation(&db3, "docker", "hermes-sandbox:dev", false).unwrap();
+        assert_eq!(backend3, "docker");
+        assert!(switched3);
+
+        // Invalid image names fail closed
+        assert!(apply_sandbox_image_activation(&db2, "docker", "--evil=1", false).is_err());
     }
 }

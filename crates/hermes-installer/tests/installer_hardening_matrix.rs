@@ -1304,6 +1304,7 @@ fn ux2_security_setup_plan_prevents_offline_or_os_bricking_and_uses_rusty_hermes
         prompt_guard_fail_closed: true,
         allow_session_live_lease: false,
         setup_wsl_bwrap: false,
+        build_sandbox_image: false,
         windows_restricted_token: true,
     };
 
@@ -1380,4 +1381,32 @@ fn ux2_security_setup_plan_prevents_offline_or_os_bricking_and_uses_rusty_hermes
 
     let expl = describe_security_profile_choice("strict_lease", "wsl_bwrap", &win_ready);
     assert!(expl.contains("Strict + Live-Lease") && expl.contains("WSL2 bubblewrap"));
+
+    // v0.5.10: --build-sandbox-image flag and Docker dev-image explanation/report
+    let parsed_img = parse_args(&[
+        "hermes-installer".into(),
+        "--sandbox-backend".into(),
+        "docker".into(),
+        "--build-sandbox-image".into(),
+    ]);
+    assert_eq!(parsed_img.sandbox_backend.as_deref(), Some("docker"));
+    assert!(parsed_img.build_sandbox_image);
+
+    let win_docker = HostSecurityReadiness {
+        wsl2_available: false,
+        wsl_bwrap_available: false,
+        docker_available: true,
+        ..win_ready.clone()
+    };
+    let docker_expl = describe_security_profile_choice("standard", "docker", &win_docker);
+    assert!(docker_expl.contains("hermes-sandbox:dev"));
+    let docker_report = strict_lease_plan
+        .format_security_setup_report_with_image(
+            &win_docker,
+            2,
+            None,
+            Some("hermes-sandbox:dev gebaut ✔"),
+        )
+        .join("\n");
+    assert!(docker_report.contains("Sandbox-Image: hermes-sandbox:dev gebaut ✔"));
 }

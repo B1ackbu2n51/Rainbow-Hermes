@@ -963,14 +963,49 @@ impl GatewayServer {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "os".to_string());
+        let configured_image = configs
+            .get("permissions.sandbox_image")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let stage2_enabled = configs
             .get("security.untrusted_stage2")
             .map(|v| v != "false" && v != "0")
             .unwrap_or(true);
         let pg_cfg = hermes_agent::PromptGuardRuntimeConfig::from_configs(&configs);
-        let mut summary = hermes_tools::sandbox::sandbox_isolation_summary(&backend);
+        let probe_img = matches!(backend.as_str(), "docker" | "podman");
+        let backend_for_probe = backend.clone();
+        let img_for_probe = configured_image.clone();
+        let active_profile = state.db.current().profile_name();
+        let mut summary = if probe_img {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                tokio::task::spawn_blocking(move || {
+                    hermes_tools::sandbox::sandbox_isolation_summary_with_image(
+                        &backend_for_probe,
+                        img_for_probe.as_deref(),
+                        true,
+                    )
+                }),
+            )
+            .await
+            {
+                Ok(Ok(val)) => val,
+                _ => hermes_tools::sandbox::sandbox_isolation_summary_with_image(
+                    &backend,
+                    configured_image.as_deref(),
+                    false,
+                ),
+            }
+        } else {
+            hermes_tools::sandbox::sandbox_isolation_summary_with_image(
+                &backend,
+                configured_image.as_deref(),
+                false,
+            )
+        };
         if let Some(obj) = summary.as_object_mut() {
             obj.insert("ok".to_string(), json!(true));
+            obj.insert("active_profile".to_string(), json!(active_profile));
             obj.entry("sandbox_backend".to_string())
                 .or_insert_with(|| json!(backend));
             obj.insert(
@@ -1029,8 +1064,45 @@ impl GatewayServer {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "os".to_string());
+        let configured_image = configs
+            .get("permissions.sandbox_image")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
-        let sandbox_isolation = hermes_tools::sandbox::sandbox_isolation_summary(&backend);
+        let probe_img = matches!(backend.as_str(), "docker" | "podman");
+        let backend_for_probe = backend.clone();
+        let img_for_probe = configured_image.clone();
+        let sandbox_isolation = if probe_img {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                tokio::task::spawn_blocking(move || {
+                    hermes_tools::sandbox::sandbox_isolation_summary_with_image(
+                        &backend_for_probe,
+                        img_for_probe.as_deref(),
+                        true,
+                    )
+                }),
+            )
+            .await
+            {
+                Ok(Ok(val)) => val,
+                _ => hermes_tools::sandbox::sandbox_isolation_summary_with_image(
+                    &backend,
+                    configured_image.as_deref(),
+                    false,
+                ),
+            }
+        } else {
+            hermes_tools::sandbox::sandbox_isolation_summary_with_image(
+                &backend,
+                configured_image.as_deref(),
+                false,
+            )
+        };
+        let sandbox_image = sandbox_isolation["sandbox_image"]
+            .as_str()
+            .unwrap_or(hermes_tools::sandbox::DEFAULT_BASE_SANDBOX_IMAGE)
+            .to_string();
         let fs_iso = sandbox_isolation["filesystem_namespace_isolated"]
             .as_bool()
             .unwrap_or(false);
@@ -1157,6 +1229,7 @@ impl GatewayServer {
             "yolo_mode": yolo_mode,
             "windows_os_manual_floor": windows_os_floor_active,
             "sandbox_backend": backend,
+            "sandbox_image": sandbox_image,
             "sandbox_mode": guardrails.sandbox_mode,
             "sandbox_isolation": sandbox_isolation,
             "stage2_enabled": stage2_enabled,

@@ -38,6 +38,8 @@
         }
     }
 
+    let activeSecurityProfile = 'default';
+
     function copyText(txt) {
         if (typeof global.copyToClipboard === 'function') {
             global.copyToClipboard(txt);
@@ -47,6 +49,19 @@
             global.navigator.clipboard.writeText(txt).catch(() => {});
         }
         notify('📋 In Zwischenablage kopiert');
+    }
+
+    function copyProfileScopedCli(rawCmd) {
+        let cmd = String(rawCmd || '');
+        const prof = String(activeSecurityProfile || '').trim();
+        if (prof && prof.toLowerCase() !== 'default' && !cmd.includes('--profile ')) {
+            if (cmd.startsWith('rusty_hermes config set ')) {
+                cmd = cmd.replace('rusty_hermes config set ', `rusty_hermes config --profile ${prof} set `);
+            } else if (cmd.startsWith('rusty_hermes sandbox ')) {
+                cmd = cmd.replace('rusty_hermes sandbox ', `rusty_hermes sandbox --profile ${prof} `);
+            }
+        }
+        copyText(cmd);
     }
 
     async function fetchJson(path, opts) {
@@ -219,6 +234,15 @@
 
             const sbOs = String(sb.os || 'unbekannt');
             const sbBackend = String(sb.sandbox_backend || sb.backend || 'os');
+            const sbImage = String(sb.sandbox_image || 'alpine:3.20');
+            const sbImageMinimal = Boolean(sb.sandbox_image_is_minimal_default);
+            const sbImagePresent = sb.sandbox_image_present;
+            const sbIsContainer = sbBackend === 'docker' || sbBackend === 'podman';
+            const sbProfile = String(sb.active_profile || 'default').trim();
+            activeSecurityProfile = sbProfile || 'default';
+            const sbCliBuildCmd = (sbProfile && sbProfile.toLowerCase() !== 'default')
+                ? `rusty_hermes sandbox --profile ${sbProfile} build-image --activate`
+                : 'rusty_hermes sandbox build-image --activate';
             const sbFsIso = Boolean(sb.filesystem_namespace_isolated);
             const sbNetIso = Boolean(sb.network_namespace_isolated);
             const sbWinWarn = (typeof sb.windows_standard_mode_warning === 'string' && sb.windows_standard_mode_warning.trim())
@@ -271,6 +295,21 @@
             const sbNetBadge = sbNetIso
                 ? `<span class="badge-status" style="background:rgba(34,197,94,0.16); color:#4ade80;">✔ Netzwerk isoliert</span>`
                 : `<span class="badge-status" style="background:rgba(245,158,11,0.18); color:#fbbf24;">⚠ Keine Netzwerk-Isolation</span>`;
+            const sbImageBadge = sbIsContainer
+                ? (sbImagePresent === true
+                    ? `<span class="wizard-badge green">🐳 Image lokal bereit</span>`
+                    : (sbImagePresent === false
+                        ? `<span class="wizard-badge amber">⚠ Image fehlt lokal</span>`
+                        : `<span class="wizard-badge neutral">🐳 Daemon nicht geprüft</span>`))
+                : '';
+            const sbContainerHint = sbIsContainer && (sbImageMinimal || sbImagePresent === false)
+                ? `<div style="margin-top:0.45rem; padding:0.55rem 0.7rem; border-radius:8px; border:1px solid rgba(56,189,248,0.4); background:rgba(56,189,248,0.1); font-size:0.75rem; line-height:1.45;">
+                        ${sbImagePresent === false
+                            ? `<b>⚠ Container-Image <code>${escHtml(sbImage)}</code> fehlt lokal.</b> `
+                            : `<b>ℹ Minimal-Alpine aktiv (<code>${escHtml(sbImage)}</code>):</b> enthält kein <code>bash</code>/<code>git</code>/<code>python3</code>/<code>node</code>/<code>gcc</code>. `}
+                        Empfohlenes Dev-Sandbox-Image bauen &amp; aktivieren: <code>${escHtml(sbCliBuildCmd)}</code>
+                   </div>`
+                : '';
             const sbWarnBanner = sbWinWarn
                 ? `<div style="margin-top:0.55rem; padding:0.65rem 0.75rem; border-radius:8px; border:1px solid rgba(245,158,11,0.45); background:rgba(245,158,11,0.12); color:#fcd34d; font-size:0.77rem; line-height:1.45;">
                         <b>⚠ Windows-Standardmodus-Warnung:</b> ${escHtml(sbWinWarn)}<br>
@@ -282,14 +321,19 @@
                 <div class="card" style="border-left:4px solid ${sbWinWarn ? '#f59e0b' : (sbFsIso && sbNetIso ? '#22c55e' : '#38bdf8')};">
                     <div class="card-row" style="flex-wrap:wrap; gap:0.6rem; align-items:flex-start;">
                         <div class="card-info" style="flex:1; min-width:260px;">
-                            <div class="card-label">📦 Sandbox-Isolation (Shell-Ausführung) ${sbFsBadge} ${sbNetBadge}</div>
+                            <div class="card-label">📦 Sandbox-Isolation (Shell-Ausführung) ${sbFsBadge} ${sbNetBadge} ${sbImageBadge}</div>
                             <div class="card-hint">
-                                OS: <b>${escHtml(sbOs)}</b> · Aktives Backend: <code>${escHtml(sbBackend)}</code> · Dateisystem-Namespace: <b>${sbFsIso ? 'Ja' : 'Nein'}</b> · Netzwerk-Namespace: <b>${sbNetIso ? 'Ja' : 'Nein'}</b>
+                                OS: <b>${escHtml(sbOs)}</b> · Aktives Backend: <code>${escHtml(sbBackend)}</code>${sbIsContainer ? ` · Image: <code>${escHtml(sbImage)}</code>` : ''} · Dateisystem-Namespace: <b>${sbFsIso ? 'Ja' : 'Nein'}</b> · Netzwerk-Namespace: <b>${sbNetIso ? 'Ja' : 'Nein'}</b>
                             </div>
+                            <div class="card-hint" style="font-size:0.71rem; margin-top:0.2rem;">
+                                Container-Presets (CLI): <code>hermes-sandbox:dev</code> (bash/git/python3/node/gcc/make/jq/rg) · <code>hermes-sandbox:minimal</code> (~120 MB) · <code>python:3.12-slim</code> · <code>node:22-alpine</code> · <code>rust:1-bookworm</code>
+                            </div>
+                            ${sbContainerHint}
                             ${sbWarnBanner}
                         </div>
                         <div style="display:flex; gap:0.4rem; flex-wrap:wrap;">
                             <button type="button" class="btn-outline" data-cli-cmd="rusty_hermes config set permissions.sandbox_backend wsl_bwrap" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">📋 wsl_bwrap CLI</button>
+                            <button type="button" class="btn-outline" data-cli-cmd="${escAttr(sbCliBuildCmd)}" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">🐳 Dev-Image bauen CLI</button>
                             <button type="button" class="btn-outline" data-cli-cmd="rusty_hermes config set permissions.sandbox_backend docker" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">🐳 docker CLI</button>
                             <button type="button" class="btn-outline" data-cli-cmd="rusty_hermes config set security.profile strict" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">🛡 Strict-Profil CLI</button>
                             <button type="button" class="btn-outline" data-cli-cmd="rusty_hermes security audit" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">🩺 Audit CLI</button>
@@ -1449,7 +1493,7 @@
     }
 
     const api = {
-        copyCli: copyText,
+        copyCli: copyProfileScopedCli,
         renderEffectiveSecurityPanel,
         refreshEffectiveSecurityPanel,
         renderPromptGuardPanel,

@@ -487,6 +487,14 @@ enum Commands {
         #[command(subcommand)]
         action: system_cli::SecurityAction,
     },
+    /// Docker-/Podman-Sandbox-Image bauen, prüfen und aktivieren (status/build-image/test)
+    Sandbox {
+        /// Ziel-Profil (Default: aktives Profil)
+        #[arg(long, global = true)]
+        profile: Option<String>,
+        #[command(subcommand)]
+        action: system_cli::SandboxAction,
+    },
     /// Approval-History auswerten & command_allowlist vorschlagen (suggest/test)
     Approvals {
         #[command(subcommand)]
@@ -2778,6 +2786,28 @@ async fn async_main() -> Result<()> {
         }
         // ── WP-6.4: System-/Lifecycle-Kommandos ────────────────────────────────
         Some(Commands::Security { action }) => std::process::exit(system_cli::cmd_security(&db, action).await?),
+        Some(Commands::Sandbox { profile, action }) => {
+            let code = if let Some(p) = profile.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if p.eq_ignore_ascii_case("default") {
+                    let def_db = StateDb::open(StateDb::default_db_path())?;
+                    system_cli::cmd_sandbox(&def_db, action)?
+                } else {
+                    let p_path = StateDb::profile_db_path(p);
+                    if !p_path.exists() {
+                        anyhow::bail!(
+                            "Profil '{}' nicht gefunden ({}). Verfügbare Profile anzeigen mit: rusty_hermes profile list",
+                            p,
+                            p_path.display()
+                        );
+                    }
+                    let prof_db = StateDb::open_for_profile(p, &p_path)?;
+                    system_cli::cmd_sandbox(&prof_db, action)?
+                }
+            } else {
+                system_cli::cmd_sandbox(&db, action)?
+            };
+            std::process::exit(code);
+        }
         Some(Commands::Approvals { action }) => std::process::exit(system_cli::cmd_approvals(&db, action)?),
         Some(Commands::Dump { show_keys }) => std::process::exit(system_cli::cmd_dump(&db, show_keys).await?),
         Some(Commands::Debug { action }) => std::process::exit(system_cli::cmd_debug(&db, action).await?),

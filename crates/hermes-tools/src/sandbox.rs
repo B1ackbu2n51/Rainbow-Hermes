@@ -300,6 +300,485 @@ impl SandboxLimits {
     }
 }
 
+pub const SANDBOX_DOCKERFILE: &str = include_str!("../../../Dockerfile.sandbox");
+pub const DEFAULT_BASE_SANDBOX_IMAGE: &str = "alpine:3.20";
+pub const DEFAULT_BUILT_SANDBOX_IMAGE: &str = "hermes-sandbox:dev";
+pub const MINIMAL_BUILT_SANDBOX_IMAGE: &str = "hermes-sandbox:minimal";
+pub const CONTAINER_SHELL_WRAPPER: &str =
+    r#"if command -v bash >/dev/null 2>&1; then exec bash -c -- "$1"; else exec sh -c -- "$1"; fi"#;
+
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct SandboxImagePreset {
+    pub image: &'static str,
+    pub label: &'static str,
+    pub summary: &'static str,
+    pub builtin_variant: Option<&'static str>,
+}
+
+const SANDBOX_IMAGE_PRESETS: &[SandboxImagePreset] = &[
+    SandboxImagePreset {
+        image: DEFAULT_BUILT_SANDBOX_IMAGE,
+        label: "Hermes Dev-Sandbox (Empfohlen)",
+        summary: "Alpine 3.20 + bash, git, python3, nodejs, npm, gcc/make, jq, ripgrep, fd, patch, sqlite (~350–500 MB)",
+        builtin_variant: Some("dev"),
+    },
+    SandboxImagePreset {
+        image: MINIMAL_BUILT_SANDBOX_IMAGE,
+        label: "Hermes Minimal-Sandbox",
+        summary: "Alpine 3.20 + bash, git, python3, jq, ripgrep, fd, patch, sqlite ohne Node/GCC (~120 MB)",
+        builtin_variant: Some("minimal"),
+    },
+    SandboxImagePreset {
+        image: DEFAULT_BASE_SANDBOX_IMAGE,
+        label: "Basis Alpine 3.20",
+        summary: "Nacktes BusyBox/sh-Minimalimage (kein git/python/node/bash)",
+        builtin_variant: None,
+    },
+    SandboxImagePreset {
+        image: "python:3.12-slim",
+        label: "Python 3.12 Slim",
+        summary: "Debian Slim mit Python 3.12 (für Python-Workloads)",
+        builtin_variant: None,
+    },
+    SandboxImagePreset {
+        image: "node:22-alpine",
+        label: "Node.js 22 Alpine",
+        summary: "Alpine mit Node.js 22 & npm (für JS/TS-Workloads)",
+        builtin_variant: None,
+    },
+    SandboxImagePreset {
+        image: "rust:1-bookworm",
+        label: "Rust Bookworm",
+        summary: "Vollständige Rust-Toolchain (cargo/rustc/gcc, großes Image)",
+        builtin_variant: None,
+    },
+];
+
+pub fn sandbox_image_presets() -> &'static [SandboxImagePreset] {
+    SANDBOX_IMAGE_PRESETS
+}
+
+#[derive(Debug, Clone)]
+pub struct SandboxImageBuildReport {
+    pub engine: String,
+    pub variant: String,
+    pub tag: String,
+    pub verified_tools: Vec<String>,
+}
+
+/// Normalisiert den Variantennamen für `Dockerfile.sandbox` (`dev` | `minimal`).
+pub fn normalize_sandbox_image_variant(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "dev" | "full" | "default" => Ok("dev"),
+        "minimal" | "min" | "alpine" | "slim" => Ok("minimal"),
+        other => Err(format!(
+            "Unbekannte Sandbox-Image-Variante '{other}' — erlaubt sind: dev, minimal"
+        )),
+    }
+}
+
+/// Standard-Tag für eine eingebettete `Dockerfile.sandbox`-Variante.
+pub fn default_tag_for_sandbox_variant(variant: &str) -> &'static str {
+    if variant.eq_ignore_ascii_case("minimal") {
+        MINIMAL_BUILT_SANDBOX_IMAGE
+    } else {
+        DEFAULT_BUILT_SANDBOX_IMAGE
+    }
+}
+
+fn spawn_hidden_std_command(bin: &str) -> std::process::Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut cmd = std::process::Command::new(bin);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// Führt einen `std::process::Command` mit hartem Timeout aus, liest stdout/stderr parallel
+/// (verhindert Pipe-Deadlocks) und beendet den Kindprozess bei Überschreitung sauber.
+fn run_std_command_with_timeout(
+    mut cmd: std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    use std::io::Read;
+    use std::time::Instant;
+
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Prozess konnte nicht gestartet werden: {e}"))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
+                    return Err(format!("Timeout nach {}s überschritten", timeout.as_secs()));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Fehler beim Warten auf Prozess: {e}"));
+            }
+        }
+    };
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn container_engine_on_path(bin: &str) -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    let exe_name = if cfg!(windows) {
+        format!("{bin}.exe")
+    } else {
+        bin.to_string()
+    };
+    std::env::split_paths(&paths).any(|dir| dir.join(&exe_name).is_file())
+}
+
+/// Löst eine Container-Engine strikt auf (`docker` oder `podman` — niemals beliebige Binaries).
+pub fn resolve_container_engine(requested: &str) -> Result<&'static str, String> {
+    match requested.trim().to_ascii_lowercase().as_str() {
+        "docker" => {
+            if container_engine_on_path("docker") {
+                Ok("docker")
+            } else {
+                Err("Container-Engine 'docker' wurde nicht auf dem PATH gefunden.".to_string())
+            }
+        }
+        "podman" => {
+            if container_engine_on_path("podman") {
+                Ok("podman")
+            } else {
+                Err("Container-Engine 'podman' wurde nicht auf dem PATH gefunden.".to_string())
+            }
+        }
+        "" | "auto" => {
+            if container_engine_on_path("docker") {
+                Ok("docker")
+            } else if container_engine_on_path("podman") {
+                Ok("podman")
+            } else {
+                Err(
+                    "Weder 'docker' noch 'podman' wurde auf dem PATH gefunden. Bitte Docker Desktop oder Podman installieren."
+                        .to_string(),
+                )
+            }
+        }
+        other => Err(format!(
+            "Ungültige Container-Engine '{other}' — erlaubt sind: auto, docker, podman"
+        )),
+    }
+}
+
+/// Prüft lesend via `<engine> image inspect <image>`, ob ein Container-Image lokal vorhanden ist.
+/// Liefert `Some(true)` wenn vorhanden, `Some(false)` wenn der Daemon läuft aber das Image fehlt,
+/// oder `None` wenn Engine/Daemon nicht erreichbar ist.
+pub fn probe_container_image_present(engine: &str, image: &str) -> Option<bool> {
+    let safe_engine = match engine.trim().to_ascii_lowercase().as_str() {
+        "docker" => "docker",
+        "podman" => "podman",
+        _ => return None,
+    };
+    let safe_image = validate_container_image(image).ok()?;
+    if !container_engine_on_path(safe_engine) {
+        return None;
+    }
+    let mut cmd = spawn_hidden_std_command(safe_engine);
+    cmd.args(["image", "inspect", "--format", "{{.Id}}", &safe_image]);
+    let out = run_std_command_with_timeout(cmd, std::time::Duration::from_secs(3)).ok()?;
+    if out.status.success() {
+        return Some(true);
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+    if stderr.contains("cannot connect")
+        || stderr.contains("unable to connect")
+        || stderr.contains("daemon")
+        || stderr.contains("pipe")
+        || stderr.contains("connection refused")
+        || stderr.contains("error during connect")
+        || stderr.contains("permission denied")
+        || stderr.contains("podman machine")
+        || stderr.contains("no such file or directory")
+    {
+        return None;
+    }
+    Some(false)
+}
+
+type ImageProbeCache = HashMap<(String, String), (std::time::Instant, Option<bool>)>;
+static IMAGE_PROBE_CACHE: std::sync::LazyLock<std::sync::Mutex<ImageProbeCache>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn invalidate_image_probe_cache(engine: &str, image: &str) {
+    if let Ok(mut map) = IMAGE_PROBE_CACHE.lock() {
+        map.remove(&(engine.trim().to_ascii_lowercase(), image.trim().to_string()));
+    }
+}
+
+/// Gecachte Variante (15s TTL) für Gateway-Statusendpunkte, um häufige `image inspect`-Spawns zu vermeiden.
+pub fn probe_container_image_present_cached(engine: &str, image: &str) -> Option<bool> {
+    use std::time::{Duration, Instant};
+
+    let key = (
+        engine.trim().to_ascii_lowercase(),
+        image.trim().to_string(),
+    );
+    let now = Instant::now();
+    if let Ok(map) = IMAGE_PROBE_CACHE.lock()
+        && let Some((ts, cached)) = map.get(&key)
+        && now.duration_since(*ts) < Duration::from_secs(15)
+    {
+        return *cached;
+    }
+    let fresh = probe_container_image_present(&key.0, &key.1);
+    if let Ok(mut map) = IMAGE_PROBE_CACHE.lock() {
+        if map.len() > 32 {
+            map.clear();
+        }
+        map.insert(key, (now, fresh));
+    }
+    fresh
+}
+
+/// Prüft ein Container-Image im echten gehärteten Offline-Read-Only-Modus (`--network=none`,
+/// `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--user=65534:65534`)
+/// und liefert die erkannten Werkzeuge zurück.
+pub fn smoke_test_container_image(
+    engine: &str,
+    image: &str,
+    required_tools: &[&str],
+) -> Result<Vec<String>, String> {
+    let safe_engine = resolve_container_engine(engine)?;
+    let safe_image = validate_container_image(image)?;
+    let probe_script = r#"
+for t in bash sh git python3 jq rg fd patch diff sed awk grep file tree sqlite3 node npm gcc g++ make; do
+  if command -v "$t" >/dev/null 2>&1; then
+    printf "%s\n" "$t"
+  fi
+done
+"#;
+    let mut smoke_cmd = spawn_hidden_std_command(safe_engine);
+    smoke_cmd.args([
+        "run",
+        "--rm",
+        "--network=none",
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--user=65534:65534",
+        "--tmpfs",
+        "/tmp:rw,noexec,nosuid,size=64m",
+        "--pids-limit=64",
+        "--memory=512m",
+        "-e",
+        "HOME=/tmp",
+        "-e",
+        "PYTHONDONTWRITEBYTECODE=1",
+        &safe_image,
+        "sh",
+        "-c",
+        probe_script,
+    ]);
+    let out = run_std_command_with_timeout(smoke_cmd, std::time::Duration::from_secs(30))
+        .map_err(|e| format!("Smoke-Test mit '{safe_engine}' fehlgeschlagen: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!(
+            "Container-Smoke-Test für '{safe_image}' fehlgeschlagen (Exit {:?}): {}",
+            out.status.code(),
+            stderr
+        ));
+    }
+    let found: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let missing: Vec<&str> = required_tools
+        .iter()
+        .copied()
+        .filter(|req| !found.iter().any(|f| f == req))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "Smoke-Test für '{safe_image}' bestanden, aber erwartete Tools fehlen: {}",
+            missing.join(", ")
+        ));
+    }
+    Ok(found)
+}
+
+/// Baut das fest eingebettete `Dockerfile.sandbox` reproduzierbar (ohne Repo-Clone nötig)
+/// und führt direkt einen gehärteten Offline-Read-Only-Smoke-Test gegen das gebaute Image aus.
+pub fn build_embedded_sandbox_image(
+    requested_engine: &str,
+    requested_variant: &str,
+    custom_tag: Option<&str>,
+) -> Result<SandboxImageBuildReport, String> {
+    let engine = resolve_container_engine(requested_engine)?;
+    let variant = normalize_sandbox_image_variant(requested_variant)?;
+    let tag = match custom_tag.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) => validate_container_image(t)?,
+        None => default_tag_for_sandbox_variant(variant).to_string(),
+    };
+
+    let ctx_dir = std::env::temp_dir().join(format!(
+        "hermes-sandbox-ctx-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    {
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut dir_builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            dir_builder.mode(0o700);
+        }
+        dir_builder
+            .create(&ctx_dir)
+            .map_err(|e| format!("Temporärer Build-Kontext konnte nicht exklusiv erstellt werden: {e}"))?;
+    }
+
+    struct CleanDir(PathBuf);
+    impl Drop for CleanDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = CleanDir(ctx_dir.clone());
+
+    let dockerfile_path = ctx_dir.join("Dockerfile.sandbox");
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&dockerfile_path).map_err(|e| {
+            format!("Eingebettetes Dockerfile.sandbox konnte nicht exklusiv erstellt werden: {e}")
+        })?;
+        f.write_all(SANDBOX_DOCKERFILE.as_bytes()).map_err(|e| {
+            format!("Eingebettetes Dockerfile.sandbox konnte nicht geschrieben werden: {e}")
+        })?;
+    }
+
+    let mut cmd = spawn_hidden_std_command(engine);
+    cmd.arg("build")
+        .arg("--target")
+        .arg(variant)
+        .arg("-t")
+        .arg(&tag)
+        .arg("-f")
+        .arg(&dockerfile_path)
+        .arg(&ctx_dir);
+    let out = run_std_command_with_timeout(cmd, std::time::Duration::from_secs(300))
+        .map_err(|e| format!("Aufruf von '{engine} build' fehlgeschlagen: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let tail = stderr
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .or_else(|| stdout.lines().rev().find(|l| !l.trim().is_empty()))
+            .unwrap_or("unbekannter Build-Fehler");
+        return Err(format!(
+            "Build von '{tag}' ({engine}, Variante '{variant}') fehlgeschlagen (Exit {:?}): {}",
+            out.status.code(),
+            tail.trim()
+        ));
+    }
+
+    let required: &[&str] = if variant == "dev" {
+        &["bash", "git", "python3", "jq", "rg", "node", "npm", "gcc", "make"]
+    } else {
+        &["bash", "git", "python3", "jq", "rg"]
+    };
+    let verified_tools = smoke_test_container_image(engine, &tag, required)?;
+    invalidate_image_probe_cache(engine, &tag);
+    Ok(SandboxImageBuildReport {
+        engine: engine.to_string(),
+        variant: variant.to_string(),
+        tag,
+        verified_tools,
+    })
+}
+
+/// Ergänzt bei Docker/Podman-Fehlern wegen lokal fehlendem Sandbox-Image einen klaren CLI-Hinweis.
+pub fn append_missing_container_image_hint(
+    backend: &SandboxBackend,
+    exit_code: i32,
+    output: String,
+) -> String {
+    if exit_code == 0 {
+        return output;
+    }
+    let image = match backend {
+        SandboxBackend::Docker(img) | SandboxBackend::Podman(img) => img.as_str(),
+        _ => return output,
+    };
+    let lower = output.to_ascii_lowercase();
+    let missing = lower.contains("unable to find image")
+        || lower.contains("no such image")
+        || lower.contains("pull access denied")
+        || lower.contains("image not known")
+        || lower.contains("manifest unknown")
+        || lower.contains("short-name resolution enforced");
+    if !missing {
+        return output;
+    }
+    let hint = format!(
+        "\n[Hinweis] Das konfigurierte Sandbox-Image '{image}' ist lokal nicht vorhanden. \
+         Baue das vorkonfigurierte Dev-Sandbox-Image mit: rusty_hermes sandbox build-image --activate"
+    );
+    if output.is_empty() {
+        hint.trim_start().to_string()
+    } else {
+        format!("{output}{hint}")
+    }
+}
+
 /// Konfigurierbares Ausführungs-Backend für `terminal_exec`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SandboxBackend {
@@ -682,6 +1161,35 @@ pub fn wrap_command_for_backend_with_extras(
     project_dir: Option<&str>,
     extra_dirs: &[PathBuf],
 ) -> Option<(String, Vec<String>)> {
+    wrap_command_for_backend_inner(backend, cmd, project_dir, extra_dirs, None, None)
+}
+
+/// Wie [`wrap_command_for_backend_with_extras`], reicht aber zusätzlich konfigurierte
+/// Speicher- und Prozess-Limits (`max_memory_mb`, `max_processes`) an Docker/Podman durch.
+pub fn wrap_command_for_backend_with_limits(
+    backend: &SandboxBackend,
+    cmd: &str,
+    project_dir: Option<&str>,
+    limits: &SandboxLimits,
+) -> Option<(String, Vec<String>)> {
+    wrap_command_for_backend_inner(
+        backend,
+        cmd,
+        project_dir,
+        &limits.extra_workspace_dirs,
+        limits.max_memory_mb,
+        limits.max_processes,
+    )
+}
+
+fn wrap_command_for_backend_inner(
+    backend: &SandboxBackend,
+    cmd: &str,
+    project_dir: Option<&str>,
+    extra_dirs: &[PathBuf],
+    max_memory_mb: Option<u64>,
+    max_processes: Option<u32>,
+) -> Option<(String, Vec<String>)> {
     if matches!(backend, SandboxBackend::Os) {
         return None;
     }
@@ -802,6 +1310,14 @@ pub fn wrap_command_for_backend_with_extras(
                 "podman"
             };
             let safe_image = sanitize_container_image(image);
+            let pids_limit = max_processes
+                .filter(|&p| p > 0)
+                .map(|p| p.clamp(4, 4096))
+                .unwrap_or(64);
+            let mem_limit = match max_memory_mb.filter(|&m| m > 0) {
+                Some(mb) => format!("{}m", mb.clamp(64, 65536)),
+                None => "1g".to_string(),
+            };
             let mut args = vec![
                 "run".to_string(),
                 "--rm".to_string(),
@@ -812,8 +1328,12 @@ pub fn wrap_command_for_backend_with_extras(
                 "--user=65534:65534".to_string(),
                 "--tmpfs".to_string(),
                 "/tmp:rw,noexec,nosuid,size=64m".to_string(),
-                "--pids-limit=64".to_string(),
-                "--memory=1g".to_string(),
+                format!("--pids-limit={pids_limit}"),
+                format!("--memory={mem_limit}"),
+                "-e".to_string(),
+                "HOME=/tmp".to_string(),
+                "-e".to_string(),
+                "PYTHONDONTWRITEBYTECODE=1".to_string(),
                 "-v".to_string(),
                 format!("{mount_root}:/workspace"),
             ];
@@ -831,6 +1351,8 @@ pub fn wrap_command_for_backend_with_extras(
                 safe_image,
                 "sh".to_string(),
                 "-c".to_string(),
+                CONTAINER_SHELL_WRAPPER.to_string(),
+                "_".to_string(),
                 cmd.to_string(),
             ]);
             Some((bin.to_string(), args))
@@ -3024,12 +3546,41 @@ pub fn configure_unix_process_group(_cmd: &mut tokio::process::Command, _limits:
 /// Liefert eine ehrliche, plattformgenaue Übersicht der aktiven OS-Sandbox-Fähigkeiten
 /// für Diagnose-Endpunkte, UI-Hinweise und Policy-Entscheidungen.
 pub fn sandbox_isolation_summary(backend: &str) -> serde_json::Value {
+    sandbox_isolation_summary_with_image(backend, None, false)
+}
+
+/// Erweiterte Sandbox-Übersicht inkl. konfiguriertem Container-Image, lokalem Präsenz-Status
+/// (gecachtes `image inspect`) und verfügbaren Presets.
+pub fn sandbox_isolation_summary_with_image(
+    backend: &str,
+    configured_image: Option<&str>,
+    probe_image: bool,
+) -> serde_json::Value {
     let normalized = match backend.trim().to_ascii_lowercase().as_str() {
         "bwrap" | "bubblewrap" => "bwrap",
         "wsl-bwrap" | "wsl_bwrap" => "wsl_bwrap",
         "docker" => "docker",
         "podman" => "podman",
         _ => "os",
+    };
+    let effective_image = configured_image
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(sanitize_container_image)
+        .unwrap_or_else(|| DEFAULT_BASE_SANDBOX_IMAGE.to_string());
+    let img_lower = effective_image.to_ascii_lowercase();
+    let is_minimal_base_alpine = img_lower == DEFAULT_BASE_SANDBOX_IMAGE
+        || img_lower.starts_with("alpine:")
+        || img_lower.starts_with("docker.io/library/alpine:");
+    let image_present = if probe_image {
+        let engine_to_probe = match normalized {
+            "docker" => Some("docker"),
+            "podman" => Some("podman"),
+            _ => resolve_container_engine("auto").ok(),
+        };
+        engine_to_probe.and_then(|eng| probe_container_image_present_cached(eng, &effective_image))
+    } else {
+        None
     };
     let is_container_or_ns = matches!(normalized, "bwrap" | "wsl_bwrap" | "docker" | "podman");
     let is_linux = cfg!(target_os = "linux");
@@ -3054,6 +3605,11 @@ pub fn sandbox_isolation_summary(backend: &str) -> serde_json::Value {
     serde_json::json!({
         "os": std::env::consts::OS,
         "backend": normalized,
+        "sandbox_image": effective_image,
+        "sandbox_image_is_minimal_default": is_minimal_base_alpine,
+        "sandbox_image_present": image_present,
+        "sandbox_image_recommended": DEFAULT_BUILT_SANDBOX_IMAGE,
+        "sandbox_image_presets": sandbox_image_presets(),
         "filesystem_namespace_isolated": filesystem_namespace_isolated,
         "network_namespace_isolated": network_namespace_isolated,
         "landlock_abi_version": landlock_abi,
@@ -4290,5 +4846,184 @@ print(json.dumps(res))
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v0510_docker_wrapper_uses_bash_fallback_env_and_limits() {
+        let limits = SandboxLimits {
+            max_memory_mb: Some(2048),
+            max_processes: Some(96),
+            ..Default::default()
+        };
+        let (bin, args) = wrap_command_for_backend_with_limits(
+            &SandboxBackend::Docker(DEFAULT_BUILT_SANDBOX_IMAGE.to_string()),
+            "echo \"$HOME\"",
+            None,
+            &limits,
+        )
+        .expect("docker wrapper");
+        assert_eq!(bin, "docker");
+        assert!(args.contains(&"--network=none".to_string()));
+        assert!(args.contains(&"--read-only".to_string()));
+        assert!(args.contains(&"--cap-drop=ALL".to_string()));
+        assert!(args.contains(&"--security-opt=no-new-privileges".to_string()));
+        assert!(args.contains(&"--user=65534:65534".to_string()));
+        assert!(args.contains(&"--memory=2048m".to_string()));
+        assert!(args.contains(&"--pids-limit=96".to_string()));
+        assert!(args.windows(2).any(|w| w == ["-e", "HOME=/tmp"]));
+        assert!(args.windows(2).any(|w| w == ["-e", "PYTHONDONTWRITEBYTECODE=1"]));
+        assert!(args.contains(&DEFAULT_BUILT_SANDBOX_IMAGE.to_string()));
+        // Safe shell auto-upgrade passes user command strictly after `--` as positional $1
+        let tail = &args[args.len() - 5..];
+        assert_eq!(tail[0], "sh");
+        assert_eq!(tail[1], "-c");
+        assert_eq!(tail[2], CONTAINER_SHELL_WRAPPER);
+        assert!(CONTAINER_SHELL_WRAPPER.contains("bash -c -- \"$1\""));
+        assert!(CONTAINER_SHELL_WRAPPER.contains("sh -c -- \"$1\""));
+        assert_eq!(tail[3], "_");
+        assert_eq!(tail[4], "echo \"$HOME\"");
+
+        // Defensive clamping of extreme HTTP-writable memory/PID limits
+        let tiny_limits = SandboxLimits {
+            max_memory_mb: Some(1),
+            max_processes: Some(1),
+            ..Default::default()
+        };
+        let (_, tiny_args) = wrap_command_for_backend_with_limits(
+            &SandboxBackend::Docker(DEFAULT_BUILT_SANDBOX_IMAGE.to_string()),
+            "-v",
+            None,
+            &tiny_limits,
+        )
+        .expect("clamped tiny docker wrapper");
+        assert!(tiny_args.contains(&"--memory=64m".to_string()));
+        assert!(tiny_args.contains(&"--pids-limit=4".to_string()));
+
+        let huge_limits = SandboxLimits {
+            max_memory_mb: Some(u64::MAX),
+            max_processes: Some(u32::MAX),
+            ..Default::default()
+        };
+        let (_, huge_args) = wrap_command_for_backend_with_limits(
+            &SandboxBackend::Docker(DEFAULT_BUILT_SANDBOX_IMAGE.to_string()),
+            "true",
+            None,
+            &huge_limits,
+        )
+        .expect("clamped huge docker wrapper");
+        assert!(huge_args.contains(&"--memory=65536m".to_string()));
+        assert!(huge_args.contains(&"--pids-limit=4096".to_string()));
+    }
+
+    #[test]
+    fn v0510_missing_container_image_hint_triggers_only_on_missing_image() {
+        let docker = SandboxBackend::Docker(DEFAULT_BUILT_SANDBOX_IMAGE.to_string());
+        let with_hint = append_missing_container_image_hint(
+            &docker,
+            125,
+            "Unable to find image 'hermes-sandbox:dev' locally".to_string(),
+        );
+        assert!(with_hint.contains("rusty_hermes sandbox build-image --activate"));
+        assert!(with_hint.contains("hermes-sandbox:dev"));
+
+        let ok_out = append_missing_container_image_hint(&docker, 0, "Unable to find image".to_string());
+        assert!(!ok_out.contains("build-image"));
+
+        let other_err = append_missing_container_image_hint(&docker, 1, "syntax error".to_string());
+        assert!(!other_err.contains("build-image"));
+
+        let os_err = append_missing_container_image_hint(
+            &SandboxBackend::Os,
+            125,
+            "Unable to find image".to_string(),
+        );
+        assert!(!os_err.contains("build-image"));
+    }
+
+    #[test]
+    fn v0510_embedded_dockerfile_and_presets_validate_strictly() {
+        assert!(SANDBOX_DOCKERFILE.contains("FROM docker.io/library/alpine:3.20 AS minimal"));
+        assert!(SANDBOX_DOCKERFILE.contains("FROM minimal AS dev"));
+        assert!(SANDBOX_DOCKERFILE.contains("safe.directory"));
+        assert!(SANDBOX_DOCKERFILE.contains("build-base"));
+        assert!(SANDBOX_DOCKERFILE.contains("nodejs"));
+        assert!(SANDBOX_DOCKERFILE.contains("USER 65534:65534"));
+
+        assert_eq!(normalize_sandbox_image_variant("dev").unwrap(), "dev");
+        assert_eq!(normalize_sandbox_image_variant("").unwrap(), "dev");
+        assert_eq!(normalize_sandbox_image_variant("minimal").unwrap(), "minimal");
+        assert!(normalize_sandbox_image_variant("../evil").is_err());
+
+        for preset in sandbox_image_presets() {
+            assert!(
+                validate_container_image(preset.image).is_ok(),
+                "preset image must pass strict validator: {}",
+                preset.image
+            );
+        }
+        assert!(resolve_container_engine("evil-bin").is_err());
+    }
+
+    #[tokio::test]
+    async fn v0510_live_docker_dev_sandbox_runs_all_tools_and_enforces_readonly_root() {
+        if probe_container_image_present("docker", DEFAULT_BUILT_SANDBOX_IMAGE) != Some(true) {
+            return;
+        }
+        let proj = std::env::temp_dir().join(format!(
+            "hermes-v0510-docker-live-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.to_string_lossy().to_string();
+        let limits = SandboxLimits {
+            max_memory_mb: Some(1024),
+            max_processes: Some(64),
+            sandbox_mode: Some("project".to_string()),
+            project_dir: Some(proj.clone()),
+            allow_network: false,
+            require_network_isolation: true,
+            strict_profile: true,
+            ..Default::default()
+        };
+        let backend = SandboxBackend::Docker(DEFAULT_BUILT_SANDBOX_IMAGE.to_string());
+        let script = r#"set -euo pipefail
+[[ -n "${BASH_VERSION:-}" ]] && echo "BASH_OK"
+git init -q /workspace && git -C /workspace status -s >/dev/null && echo "GIT_OK"
+python3 -c 'print("PY_OK")'
+node -e 'console.log("NODE_OK")'
+npm --version >/dev/null && echo "NPM_OK"
+jq --version >/dev/null && rg --version >/dev/null && fd --version >/dev/null && sqlite3 --version >/dev/null && echo "CLI_TOOLS_OK"
+printf '#include <stdio.h>\nint main(void){puts("GCC_EXEC_OK");return 0;}\n' > /workspace/hi.c
+gcc /workspace/hi.c -o /workspace/hi && /workspace/hi
+make --version >/dev/null && echo "MAKE_OK"
+if touch /ro_root_should_fail 2>/dev/null; then echo "ROOT_WRITABLE_ERR"; exit 1; else echo "RO_ROOT_OK"; fi"#;
+        let res = crate::ToolExecutor::execute_sandboxed_command(
+            script,
+            Some(&proj_str),
+            &backend,
+            &limits,
+            60,
+        )
+        .await
+        .expect("live docker dev sandbox execution");
+        let _ = std::fs::remove_dir_all(&proj);
+        assert_eq!(res.exit_code, 0, "docker dev sandbox failed: {}", res.output);
+        for marker in [
+            "BASH_OK",
+            "GIT_OK",
+            "PY_OK",
+            "NODE_OK",
+            "NPM_OK",
+            "CLI_TOOLS_OK",
+            "GCC_EXEC_OK",
+            "MAKE_OK",
+            "RO_ROOT_OK",
+        ] {
+            assert!(
+                res.output.contains(marker),
+                "missing marker {marker} in output:\n{}",
+                res.output
+            );
+        }
     }
 }

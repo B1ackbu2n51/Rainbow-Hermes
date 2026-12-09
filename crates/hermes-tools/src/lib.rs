@@ -478,11 +478,11 @@ impl ToolExecutor {
             let use_restricted =
                 matches!(backend, sandbox::SandboxBackend::Os) && effective_limits.windows_restricted_token;
             let (prog, args, cwd_buf, run_limits) = if !matches!(backend, sandbox::SandboxBackend::Os) {
-                let Some((prog, args)) = sandbox::wrap_command_for_backend_with_extras(
+                let Some((prog, args)) = sandbox::wrap_command_for_backend_with_limits(
                     backend,
                     cmd,
                     working_dir,
-                    &effective_limits.extra_workspace_dirs,
+                    &effective_limits,
                 )
                 else {
                     anyhow::bail!(
@@ -590,6 +590,11 @@ impl ToolExecutor {
             } else {
                 format!("{}\n{}", stdout, stderr)
             };
+            let combined = sandbox::append_missing_container_image_hint(
+                backend,
+                run.exit_code,
+                combined,
+            );
             Ok(ExecOutput {
                 output: Self::clip_tool_output(&combined, DEFAULT_MAX_BYTES),
                 exit_code: run.exit_code,
@@ -610,11 +615,11 @@ impl ToolExecutor {
             );
 
             let mut process = if !matches!(backend, sandbox::SandboxBackend::Os) {
-                let Some((prog, args)) = sandbox::wrap_command_for_backend_with_extras(
+                let Some((prog, args)) = sandbox::wrap_command_for_backend_with_limits(
                     backend,
                     cmd,
                     working_dir,
-                    &effective_limits.extra_workspace_dirs,
+                    &effective_limits,
                 )
                 else {
                     anyhow::bail!(
@@ -710,9 +715,16 @@ impl ToolExecutor {
                 format!("{}\n{}", stdout, stderr)
             };
 
+            let exit_code = status.code().unwrap_or(-1);
+            let combined = sandbox::append_missing_container_image_hint(
+                backend,
+                exit_code,
+                combined,
+            );
+
             Ok(ExecOutput {
                 output: Self::clip_tool_output(&combined, DEFAULT_MAX_BYTES),
-                exit_code: status.code().unwrap_or(-1),
+                exit_code,
             })
         }
     }

@@ -1,12 +1,12 @@
 # Rainbow Hermes — Automated Security Regression Report
 
-- **Workspace Version:** `0.5.9` | **Git SHA:** `bac6cc5797` | **Overall Status:** ✅ ALL GATES PASSED
-- **Git Commit (40-char):** `bac6cc5797e57901c82706a4044d14c3814fa2a6` | **Git Tree SHA:** `8e9865192c118b9a04134f6126753f915d88fb16` | **Working Tree Dirty:** `true`
+- **Workspace Version:** `0.5.10` | **Git SHA:** `34a758d82c` | **Overall Status:** ✅ ALL GATES PASSED
+- **Git Commit (40-char):** `34a758d82c4ce91c9baab7cf27697ae894c65c8a` | **Git Tree SHA:** `dd349e36303505da3d5b718ad90245666b82e304` | **Working Tree Dirty:** `true`
 - **Toolchain:** `rustc 1.99.1 (58cf8f9c3 2026-10-13)` | `cargo 1.99.1 (5f94df478 2026-08-27)`
 
 ## 1. Unified Single-Source-of-Truth Test Counts
 
-- **Total Literal Rust Tests (`#[test]` + `#[tokio::test]`):** `5808`
+- **Total Literal Rust Tests (`#[test]` + `#[tokio::test]`):** `5813`
 - **Test-Generating Macros:** `0` (Policy: `0`)
 
 | Security Suite / Module | Literal Tests |
@@ -25,7 +25,7 @@
 | Gate | Observed | Requirement |
 |---|---|---|
 | Inline `on*=` attributes (`index.html` + `ui/js/*.js`) | `0` | `0` |
-| Delegated `data-on-*` handlers | `815` | Parsed & AST-validated |
+| Delegated `data-on-*` handlers | `816` | Parsed & AST-validated |
 | `csp-events.js` `eval()` / `new Function` | `false` | `false` |
 | `csp-events.js` AST Validator + DoS & Gadget Guardrails | `true` | `true` |
 | `DOMPurify.sanitize` calls missing `ALLOW_DATA_ATTR: false` | `0` | `0` |
@@ -42,12 +42,12 @@
 
 | Category | Count |
 |---|---:|
-| Production `unsafe {` blocks | 365 |
+| Production `unsafe {` blocks | 368 |
 | Test `unsafe {` blocks | 135 |
 | `unsafe extern` declarations | 25 |
 | `unsafe fn` definitions | 16 |
 | `unsafe impl` blocks | 8 |
-| **Total `unsafe` items** | **549** |
+| **Total `unsafe` items** | **552** |
 
 | Crate | Total `unsafe` |
 |---|---:|
@@ -57,7 +57,7 @@
 | `hermes-desktop` | 34 |
 | `hermes-dev-tools` | 5 |
 | `hermes-gateway` | 143 |
-| `hermes-installer` | 149 |
+| `hermes-installer` | 152 |
 | `hermes-pm` | 6 |
 | `hermes-state` | 39 |
 | `hermes-testkit` | 9 |
@@ -69,7 +69,7 @@
 |---|---:|
 | `hermes-agent` | 1046 |
 | `hermes-auth` | 147 |
-| `hermes-cli` | 267 |
+| `hermes-cli` | 268 |
 | `hermes-desktop` | 82 |
 | `hermes-dev-tools` | 92 |
 | `hermes-gateway` | 1065 |
@@ -81,7 +81,7 @@
 | `hermes-skills` | 131 |
 | `hermes-state` | 252 |
 | `hermes-testkit` | 51 |
-| `hermes-tools` | 1070 |
+| `hermes-tools` | 1074 |
 | `hermes-tui` | 158 |
 | `hermes-types` | 60 |
 

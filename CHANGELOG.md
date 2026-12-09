@@ -3,6 +3,25 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.5.10] - 2026-12-09
+
+### Added & Improved (Vorkonfiguriertes Dev-Sandbox-Container-Image, `rusty_hermes sandbox` CLI & Installer-/UI-Integration)
+- **Offizielles, gehärtetes `Dockerfile.sandbox` (im Repo & per `include_str!` in `hermes-tools` eingebettet):**
+  - Funktioniert auch auf **installierten Systemen ohne Git-Checkout** direkt über `rusty_hermes sandbox build-image`.
+  - **Standard-Variante `hermes-sandbox:dev` (~350–500 MB):** `alpine:3.20` + `bash`, `git`, `python3`, `nodejs`, `npm`, `build-base` (`gcc`/`g++`/`make`), `jq`, `ripgrep`, `fd`, `coreutils`, `diffutils`, `patch`, `findutils`, `gawk`, `sed`, `grep`, `file`, `tree`, `sqlite`, `tar`, `gzip`, `unzip`, `ca-certificates`.
+  - **Optionale Minimal-Variante `hermes-sandbox:minimal` (~120 MB):** identische Basis-Werkzeuge ohne Node.js/GCC (`--variant minimal`).
+  - Praxis-Härtungen im Image: Non-Root `USER 65534:65534`, `git config --system safe.directory '*'` (kein `dubious ownership`-Fehler unter UID `65534` im gemounteten `/workspace`), `HOME=/tmp`, `PYTHONDONTWRITEBYTECODE=1`, `NPM_CONFIG_CACHE=/tmp/.npm`.
+- **Container-Sandbox-Laufzeit-Verbesserungen (`crates/hermes-tools/src/{sandbox.rs, lib.rs, process_registry.rs}`):**
+  - Sicheres Shell-Auto-Upgrade (`bash` falls im Image vorhanden, sonst `sh`, Befehl strikt als positionsgebundenes `$1` ohne Shell-Injection).
+  - Durchreichen konfigurierter Limits (`permissions.sandbox_max_memory_mb`, `permissions.sandbox_max_processes`) an Docker/Podman (`--memory`, `--pids-limit`) sowie `-e HOME=/tmp` & `-e PYTHONDONTWRITEBYTECODE=1` auch für beliebige Fremd-Images (`python:3.12-slim`, `node:22-alpine`, `rust:1-bookworm`).
+  - Klare Hilfemeldung (`rusty_hermes sandbox build-image --activate`), falls ein konfiguriertes Sandbox-Image lokal noch fehlt.
+- **Neue CLI-Befehle (`rusty_hermes sandbox ...`, `crates/hermes-cli/src/{main.rs, system_cli.rs}`):**
+  - `rusty_hermes sandbox build-image [--variant dev|minimal] [--engine auto|docker|podman] [--tag ...] [--activate] [--image-only]` baut das eingebettete `Dockerfile.sandbox`, führt sofort einen gehärteten Offline-Read-Only-Smoke-Test (`--network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --user=65534:65534`) aus und aktiviert das Image optional samt Audit-Log-Eintrag in `hermes.db`.
+  - `rusty_hermes sandbox status [--json]` & `rusty_hermes sandbox test [--image ...] [--engine ...]` prüfen Backend, lokale Image-Verfügbarkeit und tatsächlich im Container nutzbare Werkzeuge (unterstützt `--profile <name>`).
+- **Installer- & Desktop-UI-Integration (Zero-Trust-konform, `crates/hermes-installer`, `crates/hermes-gateway`, `crates/hermes-desktop`):**
+  - **Installer (`--build-sandbox-image` / GUI-Checkbox / interaktive CLI):** Bei Auswahl von Docker oder Podman kann `hermes-sandbox:dev` direkt während der Installation mitgebaut und aktiviert werden (fällt offline oder bei gestopptem Daemon sauber ohne Abbruch zurück).
+  - **Gateway & Desktop-UI:** `/api/security/sandbox-status` und `/api/security/effective` melden `sandbox_image`, lokalen `image inspect`-Status (gecacht, non-blocking in `spawn_blocking`) und Presets; Backend-Hub & Security-Wizard zeigen Status-Badges sowie 1-Klick-CLI-Copy-Buttons (`permissions.sandbox_image` bleibt strikt CLI-geschützt).
+
 ## [0.5.9] - 2026-12-09
 
 ### Added & Fixed (Subagent-Baum, Vererbungs-Matrix, Light-Theme-Fix & Härtung beider v0.5.8-Audits)

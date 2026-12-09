@@ -16,7 +16,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Core-Rust%20%2B%20WebView%20UI-orange?style=for-the-badge&logo=rust" alt="Rust Core + WebView UI">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v0.5.9-blue?style=for-the-badge" alt="Version v0.5.9"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v0.5.10-blue?style=for-the-badge" alt="Version v0.5.10"></a>
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20(x86__64)-lightgrey?style=for-the-badge" alt="Windows and Linux x86_64">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge" alt="License: MIT"></a>
   <a href="https://github.com/NousResearch/hermes-agent"><img src="https://img.shields.io/badge/Forked%20from-Nous%20Research%20Hermes%20Agent-blueviolet?style=for-the-badge" alt="Forked from Nous Research Hermes Agent"></a>
@@ -86,22 +86,22 @@ Prebuilt self-contained offline installers and packages are distributed via **Gi
 
 ### Windows (`x86_64`)
 
-1. Download **`hermes-installer-v0.5.9.exe`** from the latest Release.
-2. Run the installer (Win32 GUI Wizard, or headless CLI `--dir <path> --cli --security-profile strict --allow-live-lease --sandbox-backend wsl_bwrap --with-prompt-guard --prompt-guard-fail-closed`). It detects existing custom installations automatically, replaces running binaries transactionally (`.old` hot-swap + rollback + stale `.old` cleanup), installs by default into `%LOCALAPPDATA%\Rusty_Hermes\bin` (keeping user data/DB in `%LOCALAPPDATA%\rusty-hermes`), creates Desktop & Start-Menu shortcuts, provisions `hermes-uninstaller.exe` + registers **Windows "Apps & Features"** uninstall (`hermes-installer --uninstall [--purge-data]`), includes a **Guided Security Profile & Sandbox Backend Selector** right before first launch (*Standard*, *Strict + Live-PC-Lease*, *Strict / Zero-Trust* + *Auto / WSL2 bwrap / Docker / OS* with concise impact explanations and automatic WSL2 `bubblewrap` setup), and offers checkboxes/flags for optional extras including **Llama Prompt Guard 2 (`86M`, Meta Llama 4 Community License)**, Python 3.14, Node.js LTS, Faster-Whisper STT, Graphify, Wireshark, and Ghidra.
+1. Download **`hermes-installer-v0.5.10.exe`** from the latest Release.
+2. Run the installer (Win32 GUI Wizard, or headless CLI `--dir <path> --cli --security-profile strict --allow-live-lease --sandbox-backend wsl_bwrap --with-prompt-guard --prompt-guard-fail-closed`; for Docker/Podman add `--sandbox-backend docker --build-sandbox-image` to build and activate `hermes-sandbox:dev` automatically). It detects existing custom installations automatically, replaces running binaries transactionally (`.old` hot-swap + rollback + stale `.old` cleanup), installs by default into `%LOCALAPPDATA%\Rusty_Hermes\bin` (keeping user data/DB in `%LOCALAPPDATA%\rusty-hermes`), creates Desktop & Start-Menu shortcuts, provisions `hermes-uninstaller.exe` + registers **Windows "Apps & Features"** uninstall (`hermes-installer --uninstall [--purge-data]`), includes a **Guided Security Profile & Sandbox Backend Selector** right before first launch (*Standard*, *Strict + Live-PC-Lease*, *Strict / Zero-Trust* + *Auto / WSL2 bwrap / Docker / OS* with concise impact explanations, automatic WSL2 `bubblewrap` setup, and optional `hermes-sandbox:dev` container image build), and offers checkboxes/flags for optional extras including **Llama Prompt Guard 2 (`86M`, Meta Llama 4 Community License)**, Python 3.14, Node.js LTS, Faster-Whisper STT, Graphify, Wireshark, and Ghidra.
 
 ### Linux (`x86_64`)
 
 **Option A — Self-contained offline installer:**
 ```bash
-chmod +x hermes-installer-linux-x86_64-v0.5.9
-./hermes-installer-linux-x86_64-v0.5.9            # interactive CLI (guided Security Profile & Sandbox Setup, Prompt Guard 2 & optional tools)
+chmod +x hermes-installer-linux-x86_64-v0.5.10
+./hermes-installer-linux-x86_64-v0.5.10            # interactive CLI (guided Security Profile & Sandbox Setup, Prompt Guard 2 & optional tools)
 # or unattended with Security Profile, Prompt Guard 2 (86m | 22m | both) & Sandbox Hardening:
-./hermes-installer-linux-x86_64-v0.5.9 --dir ~/.local/bin --security-profile strict --allow-live-lease --sandbox-backend auto --with-prompt-guard --prompt-guard-variant 86m --prompt-guard-fail-closed
+./hermes-installer-linux-x86_64-v0.5.10 --dir ~/.local/bin --security-profile strict --allow-live-lease --sandbox-backend auto --with-prompt-guard --prompt-guard-variant 86m --prompt-guard-fail-closed
 ```
 
 **Option B — Debian / Ubuntu `.deb` package:**
 ```bash
-sudo apt install ./rusty-hermes_0.5.9_amd64.deb
+sudo apt install ./rusty-hermes_0.5.10_amd64.deb
 ```
 
 ### What the Installer Ships
@@ -124,7 +124,7 @@ Rainbow Hermes checks [GitHub Releases (`B1ackbu2n51/Rainbow-Hermes`)](https://g
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\hermes-installer-v0.5.9.exe -Algorithm SHA256
+Get-FileHash .\hermes-installer-v0.5.10.exe -Algorithm SHA256
 ```
 
 ```bash
@@ -237,7 +237,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build-linux.ps1 -Variant S
 | --- | --- |
 | [`AGENTS.md`](AGENTS.md) | Developer &amp; AI assistant architecture, invariants, and crate overview |
 | [`SECURITY.md`](SECURITY.md) | Guardrails, honest Windows/Linux sandbox matrix, exact Prompt Guard 2 &amp; Stage-2 defaults, CSP (`csp-events.js`), gateway auth &amp; vault |
-| [`CHANGELOG.md`](CHANGELOG.md) | Version history and release notes (`v0.5.9` down to `v0.1.0`) |
+| [`CHANGELOG.md`](CHANGELOG.md) | Version history and release notes (`v0.5.10` down to `v0.1.0`) |
 | [`docs/BUILD_SCRIPTS.md`](docs/BUILD_SCRIPTS.md) | Complete reference for `build-all.ps1`, `build.ps1`, `build-linux.ps1`, `bump-version.ps1`, variants, signing &amp; troubleshooting |
 | [`reports/verification/security-regression-latest.md`](reports/verification/security-regression-latest.md) | Automated Security Regression, `unsafe` Inventory &amp; Unified Test Counts (JSON + Markdown) |
 | [`reports/verification/unsafe-audit-v0.4.0.md`](reports/verification/unsafe-audit-v0.4.0.md) | `v0.4.0` `unsafe` Audit Inventory, 6 Fixed UB/Soundness Findings &amp; Remaining FFI Audit Scope |

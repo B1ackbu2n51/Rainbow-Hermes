@@ -2005,12 +2005,19 @@ function wizardRenderStepContent(stepIdx, readiness) {
 
     if (stepIdx === 1) {
         const backend = String(eff.sandbox_backend || sb.sandbox_backend || 'os');
+        const sbImage = String(eff.sandbox_image || sb.sandbox_image || 'alpine:3.20');
+        const sbIsContainer = backend.toLowerCase() === 'docker' || backend.toLowerCase() === 'podman';
+        const sbImagePresent = sb.sandbox_image_present;
+        const sbImageMinimal = Boolean(sb.sandbox_image_is_minimal_default);
         const mode = String(eff.sandbox_mode || 'project');
         const profile = String(eff.security_profile || 'standard');
         const activeProfile = String(eff.active_profile || 'default').trim();
         const cliSetPrefix = (activeProfile && activeProfile.toLowerCase() !== 'default')
             ? `rusty_hermes config --profile ${activeProfile} set`
             : 'rusty_hermes config set';
+        const cliSandboxPrefix = (activeProfile && activeProfile.toLowerCase() !== 'default')
+            ? `rusty_hermes sandbox --profile ${activeProfile}`
+            : 'rusty_hermes sandbox';
         const allowLiveLease = eff.allow_session_live_lease !== undefined
             ? Boolean(eff.allow_session_live_lease)
             : ['true', '1', 'yes'].includes(String(cfg['security.allow_session_live_lease'] || '').trim().toLowerCase());
@@ -2027,22 +2034,28 @@ function wizardRenderStepContent(stepIdx, readiness) {
                     📦 Aktive Host- &amp; Sandbox-Isolation
                     <span class="wizard-badge ${profile === 'strict' ? 'green' : 'amber'}">Profil: ${escapeHtml(profile)}</span>
                     <span class="wizard-badge neutral">Backend: ${escapeHtml(backend)}</span>
+                    ${sbIsContainer ? `<span class="wizard-badge ${sbImagePresent === false ? 'amber' : 'neutral'}">Image: ${escapeHtml(sbImage)}</span>` : ''}
                     <span class="wizard-badge neutral">Modus: ${escapeHtml(mode)}</span>
                     <button type="button" class="btn-outline" style="margin-left:auto; font-size:0.71rem; padding:2px 8px;" data-on-click="wizardRefreshLiveData()">🔄 Status prüfen</button>
                 </div>
                 <div style="display:flex; flex-wrap:wrap; gap:0.4rem;">
                     <span class="wizard-badge ${fsIso ? 'green' : 'amber'}">${fsIso ? '✔ FS-Namespace isoliert' : '⚠ Keine FS-Namespace-Isolation'}</span>
                     <span class="wizard-badge ${netIso ? 'green' : 'amber'}">${netIso ? '✔ Netzwerk-Namespace isoliert' : '⚠ Keine Netzwerk-Isolation'}</span>
+                    ${sbIsContainer && sbImagePresent === true ? '<span class="wizard-badge green">🐳 Container-Image lokal bereit</span>' : ''}
+                    ${sbIsContainer && sbImagePresent === false ? '<span class="wizard-badge amber">⚠ Container-Image fehlt lokal</span>' : ''}
+                    ${sbIsContainer && sbImageMinimal ? '<span class="wizard-badge amber">ℹ Basis-Alpine ohne git/python/node/gcc</span>' : ''}
                     ${winFloor ? '<span class="wizard-badge green">🔒 RH-001 Windows Manual-Floor aktiv</span>' : ''}
                     ${profile === 'strict' && allowLiveLease ? '<span class="wizard-badge green">⚡ Live-PC-Lease im Strict-Profil erlaubt</span>' : ''}
                 </div>
                 ${winWarn ? `<div class="wizard-hint" style="color:#fbbf24;">⚠ ${escapeHtml(winWarn)}</div>` : ''}
-                <div class="wizard-hint">Zero-Trust-Prinzip: Sandbox-Backend, Sandbox-Modus und Sicherheitsprofil sind bewusst nur über Installer oder lokale CLI änderbar, damit kein kompromittierter Browser-Tab die Isolation aufweichen kann. CLI-Änderungen greifen sofort im laufenden Betrieb${profileHint}.</div>
+                <div class="wizard-hint">Zero-Trust-Prinzip: Sandbox-Backend, Container-Image, Sandbox-Modus und Sicherheitsprofil sind bewusst nur über Installer oder lokale CLI änderbar, damit kein kompromittierter Browser-Tab die Isolation aufweichen kann. CLI-Änderungen greifen sofort im laufenden Betrieb${profileHint}.</div>
             </div>
             <div class="wizard-card">
                 <div class="wizard-card-title">⌨️ Zero-Trust CLI-Hardening (1-Klick kopieren)</div>
                 ${wizardRenderCliRow(`${cliSetPrefix} permissions.sandbox_backend wsl_bwrap`, 'WSL2 Bubblewrap (empfohlene FS- & Netzwerk-Isolation unter Windows)', backend.toLowerCase() === 'wsl_bwrap')}
-                ${wizardRenderCliRow(`${cliSetPrefix} permissions.sandbox_backend docker`, 'Docker-Container-Sandbox (vollständige Container-Isolation)', backend.toLowerCase() === 'docker' || backend.toLowerCase() === 'podman')}
+                ${wizardRenderCliRow(`${cliSandboxPrefix} build-image --activate`, 'Docker/Podman Dev-Sandbox-Image bauen & aktivieren (hermes-sandbox:dev: bash, git, python3, node, npm, gcc, make, jq, rg)', sbIsContainer && sbImage === 'hermes-sandbox:dev')}
+                ${wizardRenderCliRow(`${cliSandboxPrefix} build-image --variant minimal --activate`, 'Schlankes Minimal-Sandbox-Image bauen & aktivieren (hermes-sandbox:minimal ~120 MB ohne Node/GCC)', sbIsContainer && sbImage === 'hermes-sandbox:minimal')}
+                ${wizardRenderCliRow(`${cliSetPrefix} permissions.sandbox_backend docker`, 'Docker-Container-Sandbox aktivieren (mit aktuell gesetztem Sandbox-Image)', sbIsContainer)}
                 ${wizardRenderCliRow(`${cliSetPrefix} security.profile strict`, 'Sicherheitsprofil "strict" (Prompt Guard Fail-Closed, keine Allowlist-Auto-Approvals, Namespace-Sandbox Pflicht)', profile.toLowerCase() === 'strict')}
                 ${wizardRenderCliRow(`${cliSetPrefix} security.allow_session_live_lease true`, 'Optionales CLI-Opt-in: zeitliche Live-PC-Leases trotz Profil "strict" zulassen', allowLiveLease)}
             </div>

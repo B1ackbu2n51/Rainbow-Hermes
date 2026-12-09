@@ -152,6 +152,7 @@ pub struct SecuritySetupPlan {
     pub prompt_guard_fail_closed: bool,
     pub allow_session_live_lease: bool,
     pub setup_wsl_bwrap: bool,
+    pub build_sandbox_image: bool,
     pub windows_restricted_token: bool,
 }
 
@@ -164,6 +165,7 @@ impl Default for SecuritySetupPlan {
             prompt_guard_fail_closed: false,
             allow_session_live_lease: false,
             setup_wsl_bwrap: false,
+            build_sandbox_image: false,
             windows_restricted_token: true,
         }
     }
@@ -274,6 +276,17 @@ impl SecuritySetupPlan {
         applied_count: usize,
         wsl_note: Option<&str>,
     ) -> Vec<String> {
+        self.format_security_setup_report_with_image(readiness, applied_count, wsl_note, None)
+    }
+
+    /// Extended German Security Setup summary including optional Docker/Podman sandbox image build status.
+    pub fn format_security_setup_report_with_image(
+        &self,
+        readiness: &HostSecurityReadiness,
+        applied_count: usize,
+        wsl_note: Option<&str>,
+        sandbox_image_note: Option<&str>,
+    ) -> Vec<String> {
         let backend = self.resolved_backend(readiness);
         let (profile, downgrade_warn) = self.effective_profile(readiness);
         let (fail_closed, fc_warn) = self.effective_fail_closed(readiness);
@@ -301,6 +314,9 @@ impl SecuritySetupPlan {
         ];
         if let Some(note) = wsl_note {
             lines.push(format!("  • WSL2-bwrap: {note}"));
+        }
+        if let Some(note) = sandbox_image_note {
+            lines.push(format!("  • Sandbox-Image: {note}"));
         }
         if let Some(warn) = downgrade_warn {
             lines.push(format!("  ⚠ {warn}"));
@@ -365,12 +381,12 @@ pub fn describe_security_profile_choice(
         }
         "docker" => {
             if readiness.docker_available {
-                "Sandbox Docker: vollständige Container-Isolation (Docker erkannt ✔ — benötigt laufenden Docker-Daemon).".to_string()
+                "Sandbox Docker: vollständige Container-Isolation (Docker erkannt ✔ — optional direkt mit vorbestücktem Dev-Image hermes-sandbox:dev: bash, git, python3, node, npm, gcc, make, jq, rg).".to_string()
             } else {
-                "Sandbox Docker: vollständige Container-Isolation (Docker aktuell nicht im PATH erkannt).".to_string()
+                "Sandbox Docker: vollständige Container-Isolation (Docker aktuell nicht im PATH erkannt; später `rusty_hermes sandbox build-image --activate`).".to_string()
             }
         }
-        "podman" => "Sandbox Podman: rootless Container-Isolation für Shell-Befehle.".to_string(),
+        "podman" => "Sandbox Podman: rootless Container-Isolation für Shell-Befehle (optional direkt mit hermes-sandbox:dev).".to_string(),
         _ => {
             if matches!(preset_id, "strict" | "strict_lease") {
                 "Sandbox OS-Standard: keine Namespace-Isolation — mit Strict nicht kompatibel (fällt automatisch sicher auf Standard zurück, bis WSL2 bwrap oder Docker aktiv ist).".to_string()
@@ -418,6 +434,7 @@ pub struct InstallerArgs {
     pub prompt_guard_fail_closed: bool,
     pub allow_session_live_lease: bool,
     pub setup_wsl_bwrap: bool,
+    pub build_sandbox_image: bool,
     pub no_security_setup: bool,
     pub with_wireshark: bool,
     pub with_ghidra: bool,
@@ -450,6 +467,7 @@ pub fn parse_args(args: &[String]) -> InstallerArgs {
     let mut prompt_guard_fail_closed = false;
     let mut allow_session_live_lease = false;
     let mut setup_wsl_bwrap = false;
+    let mut build_sandbox_image = false;
     let mut no_security_setup = false;
     let mut with_wireshark = false;
     let mut with_ghidra = false;
@@ -515,6 +533,10 @@ pub fn parse_args(args: &[String]) -> InstallerArgs {
             allow_session_live_lease = true;
         } else if args[i] == "--setup-wsl-bwrap" {
             setup_wsl_bwrap = true;
+        } else if args[i] == "--build-sandbox-image" {
+            build_sandbox_image = true;
+        } else if args[i] == "--no-build-sandbox-image" {
+            build_sandbox_image = false;
         } else if args[i] == "--no-security-setup" {
             no_security_setup = true;
         } else if args[i] == "--with-wireshark" {
@@ -558,6 +580,7 @@ pub fn parse_args(args: &[String]) -> InstallerArgs {
         prompt_guard_fail_closed,
         allow_session_live_lease,
         setup_wsl_bwrap,
+        build_sandbox_image,
         no_security_setup,
         with_wireshark,
         with_ghidra,

@@ -215,11 +215,11 @@ impl ProcessRegistry {
         {
             // RH43-03: Zero-Race `CREATE_SUSPENDED` → `ChildJobGuard::try_new` → `assign_handle` → `ResumeThread`.
             let (prog, args) = if let Some((prog, args)) =
-                crate::sandbox::wrap_command_for_backend_with_extras(
+                crate::sandbox::wrap_command_for_backend_with_limits(
                     backend,
                     cmd,
                     working_dir,
-                    &effective_limits.extra_workspace_dirs,
+                    &effective_limits,
                 )
             {
                 (prog, args)
@@ -304,11 +304,11 @@ impl ProcessRegistry {
         #[cfg(not(windows))]
         {
             let mut c = if let Some((prog, args)) =
-                crate::sandbox::wrap_command_for_backend_with_extras(
+                crate::sandbox::wrap_command_for_backend_with_limits(
                     backend,
                     cmd,
                     working_dir,
-                    &effective_limits.extra_workspace_dirs,
+                    &effective_limits,
                 )
             {
                 let mut c = Command::new(prog);

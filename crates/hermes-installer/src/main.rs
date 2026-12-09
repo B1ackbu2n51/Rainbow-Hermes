@@ -96,6 +96,7 @@ pub(crate) struct InstallConfig {
     pub prompt_guard_fail_closed: bool,
     pub allow_session_live_lease: bool,
     pub setup_wsl_bwrap: bool,
+    pub build_sandbox_image: bool,
     pub skip_security_setup: bool,
     pub with_wireshark: bool,
     pub with_ghidra: bool,
@@ -1108,6 +1109,7 @@ fn run_cli_install(cli: &InstallerArgs) -> Result<()> {
         prompt_guard_fail_closed: cli.prompt_guard_fail_closed,
         allow_session_live_lease: cli.allow_session_live_lease,
         setup_wsl_bwrap: cli.setup_wsl_bwrap,
+        build_sandbox_image: cli.build_sandbox_image,
         skip_security_setup: cli.no_security_setup,
         with_wireshark: cli.with_wireshark,
         with_ghidra: cli.with_ghidra,
@@ -1291,6 +1293,7 @@ fn main() -> Result<()> {
             && cli.sandbox_backend.is_none()
             && !cli.prompt_guard_fail_closed
             && !cli.setup_wsl_bwrap
+            && !cli.build_sandbox_image
             && !cli.no_security_setup
             && !cli.with_wireshark
             && !cli.with_ghidra
@@ -2782,7 +2785,8 @@ fn setup_security_components(
         || cfg.sandbox_backend.is_some()
         || cfg.prompt_guard_fail_closed
         || cfg.allow_session_live_lease
-        || cfg.setup_wsl_bwrap;
+        || cfg.setup_wsl_bwrap
+        || cfg.build_sandbox_image;
     if cfg.skip_security_setup || (cfg.no_extras && !has_explicit_security_flags) {
         return;
     }
@@ -2861,6 +2865,22 @@ fn setup_security_components(
         #[cfg(not(windows))]
         let setup_wsl_bwrap = false;
 
+        let resolved_interactive_backend = if sandbox_backend == "auto" {
+            readiness.recommended_sandbox_backend()
+        } else {
+            sandbox_backend.as_str()
+        };
+        let interactive_engine_ready = (resolved_interactive_backend == "docker"
+            && readiness.docker_available)
+            || (resolved_interactive_backend == "podman" && readiness.podman_available);
+        let build_sandbox_image = if interactive_engine_ready {
+            ask_yes_no(
+                "Vorkonfiguriertes Dev-Sandbox-Image 'hermes-sandbox:dev' (bash, git, python3, node, gcc, make, jq, rg) jetzt lokal bauen?",
+            )
+        } else {
+            false
+        };
+
         let has_pg = readiness.prompt_guard_86m_installed || readiness.prompt_guard_22m_installed;
         let prompt_guard_fail_closed = if default_fc {
             true
@@ -2878,6 +2898,7 @@ fn setup_security_components(
             prompt_guard_fail_closed,
             allow_session_live_lease,
             setup_wsl_bwrap,
+            build_sandbox_image,
             windows_restricted_token: true,
         }
     } else {
@@ -2898,6 +2919,7 @@ fn setup_security_components(
             prompt_guard_fail_closed: cfg.prompt_guard_fail_closed,
             allow_session_live_lease: cfg.allow_session_live_lease,
             setup_wsl_bwrap: cfg.setup_wsl_bwrap,
+            build_sandbox_image: cfg.build_sandbox_image,
             windows_restricted_token: true,
         }
     };
@@ -2993,7 +3015,95 @@ fn setup_security_components(
         );
     }
 
-    for line in plan.format_security_setup_report(&readiness, applied, wsl_note.as_deref()) {
+    let resolved_backend = plan.resolved_backend(&readiness);
+    let sandbox_image_note: Option<String> = if plan.build_sandbox_image
+        && matches!(resolved_backend.as_str(), "docker" | "podman")
+        && hermes_bin.is_file()
+    {
+        on_progress(
+            95,
+            &format!(
+                "⏳ Baue vorkonfiguriertes Dev-Sandbox-Image 'hermes-sandbox:dev' via {resolved_backend} (inkl. Offline-Smoke-Test)..."
+            ),
+        );
+        #[cfg(windows)]
+        let mut build_cmd = spawn_silent_command(hermes_bin.to_string_lossy().as_ref());
+        #[cfg(not(windows))]
+        let mut build_cmd = Command::new(&hermes_bin);
+        match build_cmd
+            .args([
+                "sandbox",
+                "build-image",
+                "--variant",
+                "dev",
+                "--engine",
+                &resolved_backend,
+                "--activate",
+            ])
+            .env("RUSTY_HERMES_HOME", state_root)
+            .stdin(std::process::Stdio::null())
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                on_progress(
+                    95,
+                    "  ✔ Dev-Sandbox-Image 'hermes-sandbox:dev' gebaut, offline verifiziert & aktiviert.",
+                );
+                Some("hermes-sandbox:dev gebaut, offline verifiziert & aktiviert ✔".to_string())
+            }
+            Ok(out) => {
+                let err_tail = String::from_utf8_lossy(&out.stderr);
+                let out_tail = String::from_utf8_lossy(&out.stdout);
+                let hint = err_tail
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .or_else(|| out_tail.lines().rev().find(|l| !l.trim().is_empty()))
+                    .unwrap_or("Daemon nicht erreichbar / offline")
+                    .trim();
+                on_progress(
+                    95,
+                    &format!(
+                        "⚠ Dev-Sandbox-Image konnte jetzt nicht gebaut werden ({hint}) — Installation bleibt erfolgreich. Später ausführen: rusty_hermes sandbox build-image --activate"
+                    ),
+                );
+                Some(format!(
+                    "vorerst übersprungen ({hint}) — später: rusty_hermes sandbox build-image --activate"
+                ))
+            }
+            Err(e) => {
+                on_progress(
+                    95,
+                    &format!(
+                        "⚠ Dev-Sandbox-Image-Build fehlgeschlagen ({e}) — später: rusty_hermes sandbox build-image --activate"
+                    ),
+                );
+                Some(format!(
+                    "vorerst übersprungen ({e}) — später: rusty_hermes sandbox build-image --activate"
+                ))
+            }
+        }
+    } else if plan.build_sandbox_image {
+        let msg = format!(
+            "übersprungen, da aktives Sandbox-Backend '{resolved_backend}' (nicht docker/podman) — explizit mit: --sandbox-backend docker --build-sandbox-image oder später: rusty_hermes sandbox build-image --activate"
+        );
+        on_progress(95, &format!("ℹ Sandbox-Image-Build {msg}"));
+        Some(msg)
+    } else if matches!(resolved_backend.as_str(), "docker" | "podman") {
+        Some(
+            "Standard-Basis alpine:3.20 (für bash/git/python3/node/gcc später ausführen: rusty_hermes sandbox build-image --activate)"
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
+    for line in plan.format_security_setup_report_with_image(
+        &readiness,
+        applied,
+        wsl_note.as_deref(),
+        sandbox_image_note.as_deref(),
+    ) {
         on_progress(95, &line);
     }
 }
