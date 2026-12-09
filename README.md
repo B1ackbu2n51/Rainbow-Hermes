@@ -16,7 +16,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Core-Rust%20%2B%20WebView%20UI-orange?style=for-the-badge&logo=rust" alt="Rust Core + WebView UI">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v0.5.11-blue?style=for-the-badge" alt="Version v0.5.11"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v0.5.12-blue?style=for-the-badge" alt="Version v0.5.12"></a>
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20(x86__64)-lightgrey?style=for-the-badge" alt="Windows and Linux x86_64">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge" alt="License: MIT"></a>
   <a href="https://github.com/NousResearch/hermes-agent"><img src="https://img.shields.io/badge/Forked%20from-Nous%20Research%20Hermes%20Agent-blueviolet?style=for-the-badge" alt="Forked from Nous Research Hermes Agent"></a>
@@ -70,7 +70,7 @@ Du bist kein Entwickler und kein KI-Spezialist? Kein Problem — kurz gesagt ist
 <tr><td><b>A real terminal, TUI &amp; multi-protocol Sprite Renderer</b></td><td>Full TUI (<code>hermes-tui</code> with <code>[HH:MM]</code> transcript timestamps &amp; <code>/fork</code>/<code>/export</code>) and 86-subcommand CLI (<code>rusty_hermes</code> / <code>hermes-cli</code> — collision-free with upstream Python/Electron <code>hermes</code>; incl. offline <code>rusty_hermes sessions export|fork</code>, <code>rusty_hermes sandbox status|build-image|test</code>, and <code>rusty_hermes security prompt-guard</code>) with dynamic <code>CommandRegistry</code> (<code>/api/commands</code>, Slack manifest, console <code>/ask</code>), multiline editing, slash-command &amp; <code>@</code>-mention autocomplete, multi-protocol terminal <b>Sprite Renderer</b> (<code>rusty_hermes pets</code> — Unicode 24-bit half-block, Kitty chunked RGBA, iTerm2 OSC 1337, DEC Sixel + 6 built-in pixel pets), and <code>rusty_hermes pm</code> per-target artifact resolver &amp; Termux runtime pools.</td></tr>
 <tr><td><b>Local-first &amp; 40-provider cloud inference</b></td><td>Auto-discovery for LM Studio, Ollama, and vLLM, built-in <b>Local GGUF Model Manager &amp; HuggingFace Search</b> (<code>/api/local-models/*</code>), multi-GPU VRAM aggregation &amp; UMA/F16/growth-policy estimator, true incremental token-level SSE streaming, 40 built-in providers across Chat Completions, OpenAI Responses API (<code>/v1/responses</code>), Anthropic Messages, Gemini, AWS Bedrock (SigV4), Google Vertex AI, Provider OAuth (Device-Code &amp; Auth-Code+PKCE), and Nous Portal (<code>/api/portal</code>), live tool-schema sanitization + Nous-Hermes <code>&lt;tools&gt;</code> XML injection, multi-provider Image/Video generation, circuit-breaker health tracking, and MoA (Mixture of Agents).</td></tr>
 <tr><td><b>77 registered tools, 59 toolsets &amp; per-platform filtering</b></td><td>PowerShell/shell execution (<code>terminal_exec</code>, <code>process_manage</code> with SSH/Modal/Daytona/Vercel remote backends), fuzzy patching &amp; filesystem ops (<code>fs_*</code>, <code>search_files</code>, <code>patch</code>), 7 web-search/extract backends, CDP headless &amp; Cloud Browser, native Windows UIA &amp; Linux Computer-Use, Python code kernel, FTS5 <code>session_search</code>, <code>memory</code> (+ Mem0/Honcho/ByteRover), <code>skills_*</code>, <code>email_*</code>/<code>sms_send</code>, <code>delegate_task</code>, <code>send_session_message</code>, <code>goal_manage</code>, <code>clarify</code>, <code>kanban_*</code> (15 tools), native <code>disk-cleanup</code> &amp; <code>security-guidance</code> plugins, and semantic <code>LoopGuard</code> (<code>RepeatedTargetFailure</code>, <code>ErrorStreak</code>, <code>RedundantReadOnlyProbe</code>, QLoRA <code>DegenerateOutputRepetition</code> + intra-batch read-only deduplication + <code>agent.max_iterations</code>). Per-platform toolset filtering (22 platforms, <code>platform.&lt;name&gt;.toolsets</code> in CLI &amp; Desktop UI) scopes schemas cleanly for 4B–27B models.</td></tr>
-<tr><td><b>Test Controller, Security Regression, Fuzz/Differential &amp; Reliability</b></td><td>Reproducible <b>Automated Security Regression Report</b> (<code>hermes-dev-tools security-report</code>, schema <code>1.2</code> with commit-bound Git/toolchain provenance → JSON + Markdown single-source-of-truth counts, <code>unsafe</code> inventory &amp; CI gates) + <code>scripts/verify-release-v0.4.0.ps1</code>, <b>Rainbow Hermes Test Controller</b> (<code>rusty_hermes test-controller</code>, <code>--verify-repro</code>, fail-closed <code>--live</code> LLM grading), <b>77-test Adversarial Red-Team Suite</b>, <b>14-test Memory (Q1–Q6) &amp; Multi-Agent (R1–R7) Reliability Suite</b>, <b>20-test Fuzz, Differential, Evasion &amp; Novel Red-Team Suite</b>, <b>100–1,000-Turn Multi-Profile &amp; Live-Model Soak Harness</b>, <b>84-test Critical-Boundaries Audit</b>, 7-pillar Commit/CI Alignment Gate, <b>External &amp; Harness Audit Reports (<code>v0.5.7</code>–<code>v0.5.11</code>)</b> &amp; <b><code>unsafe</code> Audit Report</b>, and <b>5,823 literal <code>#[test]</code> attributes</b> (<code>0</code> test macros, <code>0</code> Clippy warnings).</td></tr>
+<tr><td><b>Test Controller, Security Regression, Fuzz/Differential &amp; Reliability</b></td><td>Reproducible <b>Automated Security Regression Report</b> (<code>hermes-dev-tools security-report</code>, schema <code>1.2</code> with commit-bound Git/toolchain provenance → JSON + Markdown single-source-of-truth counts, <code>unsafe</code> inventory &amp; CI gates) + <code>scripts/verify-release-v0.4.0.ps1</code>, <b>Rainbow Hermes Test Controller</b> (<code>rusty_hermes test-controller</code>, <code>--verify-repro</code>, fail-closed <code>--live</code> LLM grading), <b>77-test Adversarial Red-Team Suite</b>, <b>14-test Memory (Q1–Q6) &amp; Multi-Agent (R1–R7) Reliability Suite</b>, <b>20-test Fuzz, Differential, Evasion &amp; Novel Red-Team Suite</b>, <b>100–1,000-Turn Multi-Profile &amp; Live-Model Soak Harness</b>, <b>84-test Critical-Boundaries Audit</b>, 7-pillar Commit/CI Alignment Gate, <b>External &amp; Harness Audit Reports (<code>v0.5.7</code>–<code>v0.5.11</code>)</b> &amp; <b><code>unsafe</code> Audit Report</b>, and <b>5,832 literal <code>#[test]</code> attributes</b> (<code>0</code> test macros, <code>0</code> Clippy warnings).</td></tr>
 <tr><td><b>ACP Engine, MCP Server, OpenClaw &amp; RL Harness</b></td><td>Native JSON-RPC 2.0 editor engine (<code>rusty_hermes acp</code>, strict <code>acp*</code> session isolation), MCP Server over stdio and hardened fail-closed Streamable HTTP (<code>rusty_hermes mcp serve</code>, <code>POST /api/mcp/serve</code>, DB toolset intersection &amp; redacted resources), remote orchestration (<code>/api/runs</code>, <code>/api/jobs</code>, <code>rusty_hermes peer run|status|stop</code>), OpenClaw workspace/skill migration (<code>rusty_hermes claw migrate|cleanup</code>, <code>rusty_hermes import-agent openclaw</code>), concurrent JSONL Batch/Eval execution (<code>rusty_hermes batch|eval</code>), and built-in RL environments + ShareGPT trajectory exporter/compressor (<code>rusty_hermes rl</code>).</td></tr>
 <tr><td><b>Live Steering, Subagent Inheritance, Autonomous Goals &amp; Kanban Engine</b></td><td>Soft &amp; immediate interrupt steering (<code>steer_turn_with_options</code>, teardown inbox drain so live steers are never dropped) with multimodal attachments, single-mutex atomic <code>TurnGate</code>, <b>Monotonic Subagent Inheritance Matrix</b> (<code>workspace_scope</code>, <code>sandbox_policy</code> with 1&times;-per-session interactive prompt default or explicit Matrix lock, <code>approval_policy</code>, collapsible sidebar subagent tree &amp; inline main-chat approvals), cooperative <code>delegation.pause</code>/<code>resume</code> + parent-abort propagation &amp; per-root tree spawn caps, cross-session direct messages via <code>send_session_message</code> &amp; <code>session_inbox</code>, long-running autonomous Goals (<code>/goal</code>, <code>goal_manage</code>, <code>/api/goals</code>) with step/token/duration budgets &amp; guardrailed <code>verify_command</code> gates, and live <code>kanban_supervisor</code> dispatching with SQLite <code>busy_timeout</code>, unique idempotency keys, atomic rollback &amp; global ESTOP.</td></tr>
 <tr><td><b>Three-tier learning &amp; multi-profile isolation</b></td><td>Separates <b>Memory Learning</b> (profile-scoped <code>MEMORY.md</code>/<code>USER.md</code> with per-path mutex + atomic writes, canonical <code>Key: Value</code> superseding, lexical/paraphrase Jaccard dedup, expiry pruning, taint-gated quality-scored <code>memory.auto_extract</code>, and active-filtered hybrid FTS5 + vector RRF recall), <b>Skill Learning</b> (reusable <code>SKILL.md</code> bundles compatible with <a href="https://agentskills.io">agentskills.io</a> gated by <code>skills_guard</code>), and <b>Offline Trajectory Export</b> (<code>rusty_hermes rl</code> ShareGPT JSONL), backed by isolated per-profile SQLite WAL databases (<code>TASK_PROFILE_DB</code> / <code>RUSTY_HERMES_PROFILE</code>) and optional Graphify knowledge-graph MCP.</td></tr>
@@ -86,22 +86,22 @@ Prebuilt self-contained offline installers and packages are distributed via **Gi
 
 ### Windows (`x86_64`)
 
-1. Download **`hermes-installer-v0.5.11.exe`** from the latest Release.
+1. Download **`hermes-installer-v0.5.12.exe`** from the latest Release.
 2. Run the installer (Win32 GUI Wizard, or headless CLI `--dir <path> --cli --security-profile strict --allow-live-lease --sandbox-backend wsl_bwrap --with-prompt-guard --prompt-guard-fail-closed`; for Docker/Podman add `--sandbox-backend docker --build-sandbox-image` to build and activate `hermes-sandbox:dev` automatically). It detects existing custom installations automatically, replaces running binaries transactionally (`.old` hot-swap + rollback + stale `.old` cleanup), installs by default into `%LOCALAPPDATA%\Rusty_Hermes\bin` (keeping user data/DB in `%LOCALAPPDATA%\rusty-hermes`), creates Desktop & Start-Menu shortcuts, provisions `hermes-uninstaller.exe` + registers **Windows "Apps & Features"** uninstall (`hermes-installer --uninstall [--purge-data]`), includes a **Guided Security Profile & Sandbox Backend Selector** right before first launch (*Standard*, *Strict + Live-PC-Lease*, *Strict / Zero-Trust* + *Auto / WSL2 bwrap / Docker / OS* with concise impact explanations, automatic WSL2 `bubblewrap` setup, and optional `hermes-sandbox:dev` container image build), and offers checkboxes/flags for optional extras including **Llama Prompt Guard 2 (`86M`, Meta Llama 4 Community License)**, Python 3.14, Node.js LTS, Faster-Whisper STT, Graphify, Wireshark, and Ghidra.
 
 ### Linux (`x86_64`)
 
 **Option A — Self-contained offline installer:**
 ```bash
-chmod +x hermes-installer-linux-x86_64-v0.5.11
-./hermes-installer-linux-x86_64-v0.5.11            # interactive CLI (guided Security Profile & Sandbox Setup, Prompt Guard 2 & optional tools)
+chmod +x hermes-installer-linux-x86_64-v0.5.12
+./hermes-installer-linux-x86_64-v0.5.12            # interactive CLI (guided Security Profile & Sandbox Setup, Prompt Guard 2 & optional tools)
 # or unattended with Security Profile, Prompt Guard 2 (86m | 22m | both) & Sandbox Hardening:
-./hermes-installer-linux-x86_64-v0.5.11 --dir ~/.local/bin --security-profile strict --allow-live-lease --sandbox-backend auto --with-prompt-guard --prompt-guard-variant 86m --prompt-guard-fail-closed
+./hermes-installer-linux-x86_64-v0.5.12 --dir ~/.local/bin --security-profile strict --allow-live-lease --sandbox-backend auto --with-prompt-guard --prompt-guard-variant 86m --prompt-guard-fail-closed
 ```
 
 **Option B — Debian / Ubuntu `.deb` package:**
 ```bash
-sudo apt install ./rusty-hermes_0.5.11_amd64.deb
+sudo apt install ./rusty-hermes_0.5.12_amd64.deb
 ```
 
 ### What the Installer Ships
@@ -124,7 +124,7 @@ Rainbow Hermes checks [GitHub Releases (`B1ackbu2n51/Rainbow-Hermes`)](https://g
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\hermes-installer-v0.5.11.exe -Algorithm SHA256
+Get-FileHash .\hermes-installer-v0.5.12.exe -Algorithm SHA256
 ```
 
 ```bash
@@ -200,7 +200,7 @@ Requires **Rust** (Edition 2024 toolchain), **Node.js** (for UI tests), and on W
 cargo check --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Run Rust, UI, Security Regression Report, Memory/Multi-Agent, Fuzz/Differential/Red-Team, Soak, Critical-Boundaries & Test Controller suites (5,823 literal #[test] attrs, 0 macros, 0 Clippy warnings)
+# Run Rust, UI, Security Regression Report, Memory/Multi-Agent, Fuzz/Differential/Red-Team, Soak, Critical-Boundaries & Test Controller suites (5,832 literal #[test] attrs, 0 macros, 0 Clippy warnings)
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-release-v0.4.0.ps1
 # or run individual gates:
 cargo test --workspace
@@ -243,7 +243,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build-linux.ps1 -Variant S
 | --- | --- |
 | [`AGENTS.md`](AGENTS.md) | Developer &amp; AI assistant architecture, invariants, and crate overview |
 | [`SECURITY.md`](SECURITY.md) | Guardrails, honest Windows/Linux sandbox matrix, exact Prompt Guard 2 &amp; Stage-2 defaults, CSP (`csp-events.js`), gateway auth &amp; vault |
-| [`CHANGELOG.md`](CHANGELOG.md) | Version history and release notes (`v0.5.11` down to `v0.1.0`) |
+| [`CHANGELOG.md`](CHANGELOG.md) | Version history and release notes (`v0.5.12` down to `v0.1.0`) |
 | [`docs/BUILD_SCRIPTS.md`](docs/BUILD_SCRIPTS.md) | Complete reference for `build-all.ps1`, `build.ps1`, `build-linux.ps1`, `bump-version.ps1`, variants, signing &amp; troubleshooting |
 | [`Dockerfile.sandbox`](Dockerfile.sandbox) | Embedded hardened Alpine sandbox container image (`hermes-sandbox:dev` &amp; `minimal`, built via `rusty_hermes sandbox build-image --activate`) |
 | [`reports/verification/security-regression-latest.md`](reports/verification/security-regression-latest.md) | Automated Security Regression (schema `1.2`, commit-bound provenance), `unsafe` Inventory &amp; Unified Test Counts (JSON + Markdown) |

@@ -144,6 +144,7 @@
                 'browser.allow_private_urls': { label: 'Browser-Zugriff auf lokale/private URLs', hint: 'Erlaubt dem Browser-Tool Zugriff auf lokale Webserver (:3000, :8080).' },
                 'browser.auto_local_for_private_urls': { label: 'Lokalen Browser für interne URLs nutzen', hint: 'Verwendet immer die lokale Chromium-Instanz für interne URLs.' },
                 'permissions.approval_mode': { label: 'Freigabemodus', hint: 'Wann der Agent vor Werkzeugausführung um Bestätigung fragen muss.' },
+                'permissions.prompt_gatekeeper_mode': { label: 'Chat-Rückfrage-Verhalten (Gatekeeper-Modus)', hint: 'Steuert, ob das Modell vor Tool-Calls zusätzlich im Chat rückfragt (Auto koppelt an den Freigabemodus: bei Smart/Manual übernimmt das UI-Modal, bei Auto/Headless fragt der Chat vorab).' },
                 'permissions.auto_approve_readonly': { label: 'Leseoperationen automatisch erlauben', hint: 'Dateien lesen und Git Status ohne Nachfrage erlauben.' },
                 'permissions.allow_workspace_builds': { label: 'Projekt-Builds & Tests automatisch erlauben', hint: 'Erlaubt unverkettete Build-/Test-Befehle (cargo build/test/clippy, npm run build/test, dotnet build/test, pytest) im aktiven Projektordner mit Audit-Protokoll (Standard: aus).' },
                 'permissions.allow_workspace_scripts': { label: 'Projekt-Skripte (scripts/*, build*.ps1) erlauben', hint: 'Erlaubt unverkettete Ausführung von Skripten innerhalb des Projektordners (./scripts/*, ./build*.ps1) ohne Symlink-Ausbruch, mit Audit-Protokoll (Standard: aus).' },
@@ -252,6 +253,12 @@
                     'smart (kritische Aktionen)': 'Smart (kritische Aktionen)',
                     'immer (jede Aktion)': 'Immer (jede Aktion)',
                     'vertrauenswürdig (nur Warnungen)': 'Vertrauenswürdig (nur Warnungen)',
+                },
+                'permissions.prompt_gatekeeper_mode': {
+                    'auto': 'Auto (an Freigabemodus gekoppelt)',
+                    'delegate_to_ui': 'UI-Modal als Gatekeeper (keine doppelte Text-Rückfrage)',
+                    'plan_then_execute': 'Erst Plan im Chat, dann über UI-Modals ausführen',
+                    'chat_first': 'Immer zuerst im Chat rückfragen (konservativ)',
                 },
                 'permissions.sandbox_mode': {
                     'Projektordner & Unterverzeichnisse (Sicher)': 'Projektordner & Unterverzeichnisse (Sicher)',
@@ -640,6 +647,7 @@
                 'browser.allow_private_urls': { label: 'Browser Access to Local / Private URLs', hint: 'Allows the browser tool to reach local web servers (:3000, :8080).' },
                 'browser.auto_local_for_private_urls': { label: 'Use Local Browser for Internal URLs', hint: 'Always uses the local Chromium instance for private/internal URLs.' },
                 'permissions.approval_mode': { label: 'Approval Mode', hint: 'Determines when the agent must ask for confirmation before running tools.' },
+                'permissions.prompt_gatekeeper_mode': { label: 'Chat Confirmation Behavior (Gatekeeper Mode)', hint: 'Controls whether the model asks in chat before tool calls (Auto links to Approval Mode: Smart/Manual delegates to the UI modal, Auto/Headless asks in chat first).' },
                 'permissions.auto_approve_readonly': { label: 'Auto-Approve Read-Only Operations', hint: 'Allows reading files and checking Git status without prompting.' },
                 'permissions.allow_workspace_builds': { label: 'Auto-Approve Project Builds & Tests', hint: 'Allows unchained build/test commands (cargo build/test/clippy, npm run build/test, dotnet build/test, pytest) inside the active workspace with audit logging (default: off).' },
                 'permissions.allow_workspace_scripts': { label: 'Allow Project Scripts (scripts/*, build*.ps1)', hint: 'Allows unchained execution of scripts inside the workspace (./scripts/*, ./build*.ps1) without symlink escape, with audit logging (default: off).' },
@@ -748,6 +756,12 @@
                     'smart (kritische Aktionen)': 'Smart (critical actions)',
                     'immer (jede Aktion)': 'Always (every action)',
                     'vertrauenswürdig (nur Warnungen)': 'Trusted (warnings only)',
+                },
+                'permissions.prompt_gatekeeper_mode': {
+                    'auto': 'Auto (coupled to Approval Mode)',
+                    'delegate_to_ui': 'UI modal as gatekeeper (no duplicate chat prompt)',
+                    'plan_then_execute': 'Plan once in chat, then run via UI modals',
+                    'chat_first': 'Always ask in chat first (conservative)',
                 },
                 'permissions.sandbox_mode': {
                     'Projektordner & Unterverzeichnisse (Sicher)': 'Project folder & subfolders (Safe)',

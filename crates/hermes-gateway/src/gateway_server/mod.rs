@@ -316,6 +316,11 @@ impl GatewayServer {
                 get(Self::memory_get_handler).post(Self::memory_save_handler),
             )
             .route("/api/memory/get", get(Self::memory_get_handler))
+            .route("/api/memory/hygiene", get(Self::memory_hygiene_get_handler))
+            .route(
+                "/api/memory/hygiene/apply",
+                post(Self::memory_hygiene_apply_handler),
+            )
             // Remote Support & Einmal-Token Routes
             .route(
                 "/api/remote/token/create",
@@ -376,6 +381,7 @@ impl GatewayServer {
             // Toolsets & Guardrails Routes
             .route("/api/toolsets", get(Self::toolsets_get_handler))
             .route("/api/toolsets/toggle", post(Self::toolsets_toggle_handler))
+            .route("/api/toolsets/preset", post(Self::toolsets_preset_handler))
             // Connectors & Accounts Routes
             .route("/api/connectors", get(Self::connectors_get_handler))
             .route("/api/connectors/save", post(Self::connectors_save_handler))
@@ -386,6 +392,10 @@ impl GatewayServer {
             .route("/api/lm-monitor/bench/stream", post(Self::lm_monitor_bench_stream_handler))
             .route("/api/lm-monitor/clear", post(Self::lm_monitor_clear_handler))
             .route("/api/system/metrics", get(Self::system_metrics_handler))
+            .route(
+                "/api/debug/prompt-budget",
+                get(Self::debug_prompt_budget_handler),
+            )
             // Messaging Platforms Routes
             .route("/api/messaging/status", get(Self::messaging_status_handler))
             .route("/api/messaging/save", post(Self::messaging_save_handler))

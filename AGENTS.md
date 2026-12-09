@@ -30,7 +30,7 @@ Two invariants shape every design decision:
 <!-- os:linux -->
 - **Linux runtime & tests:** `cargo build --release` / `cargo test --workspace`; use `tempfile::tempdir()` + `StateDb::open_at(...)`, never `~/.hermes/` or `default-state/*.db*`.
 <!-- /os:linux -->
-- **Verification** (exit `0`): `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`5,823` tests, `0` macros), `hermes-dev-tools security-report`, `memory_and_multiagent_reliability_suite` + `security_fuzz_differential_redteam_suite` + `alignment_gate` + `adversarial_redteam_suite` + `soak_endurance_suite` + `critical_boundaries_audit`, `node crates/hermes-desktop/tests/ui_controllers_test.mjs`.
+- **Verification** (exit `0`): `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`5,832` tests, `0` macros), `hermes-dev-tools security-report`, `memory_and_multiagent_reliability_suite` + `security_fuzz_differential_redteam_suite` + `alignment_gate` + `adversarial_redteam_suite` + `soak_endurance_suite` + `critical_boundaries_audit`, `node crates/hermes-desktop/tests/ui_controllers_test.mjs`.
 
 ## Project Structure
 

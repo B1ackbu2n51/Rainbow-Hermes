@@ -1177,8 +1177,12 @@
                         <button class="btn-outline" id="btn-mem-agents" data-on-click="loadMemoryEditor('AGENTS.md')">AGENTS.md (Agent-Regeln)</button>
                         <button class="btn-outline" id="btn-mem-user" data-on-click="loadMemoryEditor('USER.md')">USER.md (Benutzerprofil)</button>
                         <button class="btn-outline active" id="btn-mem-memory" data-on-click="loadMemoryEditor('MEMORY.md')">MEMORY.md (Wissen)</button>
-                        <button class="btn-send" style="margin-left:auto; padding:0.35rem 0.85rem; font-size:0.8rem;" data-on-click="saveMemoryEditor()">💾 Speichern</button>
+                        <button class="btn-outline" id="btn-mem-archive" data-on-click="loadMemoryEditor('MEMORY_ARCHIVE.md')">📦 Archiv</button>
+                        <button type="button" class="btn-outline" id="btn-mem-hygiene" style="margin-left:auto; padding:0.35rem 0.75rem; font-size:0.8rem;" data-on-click="openMemoryHygienePreview()">🧹 Prüfen &amp; archivieren</button>
+                        <button class="btn-send" style="padding:0.35rem 0.85rem; font-size:0.8rem;" data-on-click="saveMemoryEditor()">💾 Speichern</button>
                     </div>
+                    <div id="memory-hygiene-bar" style="display:none; margin-bottom:0.6rem; padding:0.55rem 0.8rem; border-radius:8px; border:1px solid var(--border); background:var(--bg-card); font-size:0.78rem; align-items:center; justify-content:space-between; gap:0.6rem; flex-wrap:wrap;"></div>
+                    <div id="memory-hygiene-panel" style="display:none; margin-bottom:0.75rem; padding:0.8rem; border-radius:8px; border:1px solid var(--accent); background:var(--bg-card);"></div>
                     <div id="memory-editor-meta" style="font-size:0.74rem; color:var(--text-secondary); margin-bottom:0.55rem;">Profil: wird geladen…</div>
                     <textarea id="memory-editor-textarea" style="width:100%; height:420px; background:var(--bg-input); border:1px solid var(--border); border-radius:8px; padding:0.75rem; color:var(--text-primary); font-family:'JetBrains Mono', Consolas, monospace; font-size:0.85rem; resize:vertical; outline:none;"></textarea>
                 `;
@@ -1334,6 +1338,159 @@
         }
 
         let activeMemoryFile = 'MEMORY.md';
+        let __memoryHygieneState = null;
+
+        async function loadMemoryHygieneStatus(file, showPanel) {
+            const bar = document.getElementById("memory-hygiene-bar");
+            const panel = document.getElementById("memory-hygiene-panel");
+            const btn = document.getElementById("btn-mem-hygiene");
+            const target = file || activeMemoryFile;
+            const supported = target === 'MEMORY.md' || target === 'USER.md';
+            if (btn) btn.style.display = supported ? '' : 'none';
+            if (!supported) {
+                if (bar) bar.style.display = 'none';
+                if (panel) panel.style.display = 'none';
+                return;
+            }
+            try {
+                const res = await fetch(`${API_BASE}/api/memory/hygiene?file=${encodeURIComponent(target)}`);
+                const data = await res.json();
+                if (!res.ok || !data.ok || !data.report) return;
+                __memoryHygieneState = {
+                    file: target,
+                    report: data.report,
+                    archive_path: data.archive_path || '',
+                    selected: new Set((data.report.candidates || []).map(c => c.line_index)),
+                };
+                const r = data.report;
+                const candCnt = Array.isArray(r.candidates) ? r.candidates.length : 0;
+                if (bar) {
+                    if (r.needs_hygiene || candCnt > 0) {
+                        bar.style.display = 'flex';
+                        const badgeColor = candCnt > 0 ? '#fbbf24' : '#38bdf8';
+                        bar.innerHTML = `
+                            <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
+                                <span style="padding:1px 7px; border-radius:999px; font-size:0.7rem; font-weight:700; background:rgba(245,158,11,0.14); color:${badgeColor}; border:1px solid rgba(245,158,11,0.32);">🧹 Hygiene-Hinweis</span>
+                                <span><strong>${Number(r.total_entries || 0)}</strong> Einträge · <strong>${Number(r.usage_pct || 0)}%</strong> Budget (~${Number(r.estimated_tokens || 0)} tok) · <strong>${candCnt}</strong> Archiv-Kandidat(en) ${candCnt > 0 ? `(−~${Number(r.potential_saved_tokens || 0)} tok)` : ''}</span>
+                            </div>
+                            <button type="button" class="btn-outline" style="padding:2px 9px; font-size:0.74rem;" data-on-click="openMemoryHygienePreview()">Diff-Vorschau öffnen</button>
+                        `;
+                    } else {
+                        bar.style.display = 'none';
+                    }
+                }
+                if (showPanel) renderMemoryHygienePanel();
+            } catch {}
+        }
+
+        function renderMemoryHygienePanel() {
+            const panel = document.getElementById("memory-hygiene-panel");
+            if (!panel || !__memoryHygieneState || !__memoryHygieneState.report) return;
+            const r = __memoryHygieneState.report;
+            const cands = Array.isArray(r.candidates) ? r.candidates : [];
+            const sel = __memoryHygieneState.selected || new Set();
+            const catMeta = {
+                expired: { label: 'Abgelaufen', color: '#f87171', bg: 'rgba(239,68,68,0.14)' },
+                duplicate: { label: 'Duplikat', color: '#a78bfa', bg: 'rgba(167,139,250,0.14)' },
+                ephemeral_state: { label: 'Temporärer Zustand', color: '#fbbf24', bg: 'rgba(245,158,11,0.14)' },
+                stale_dated: { label: '> 45 Tage', color: '#38bdf8', bg: 'rgba(56,189,248,0.14)' },
+            };
+            const selectedTok = cands
+                .filter(c => sel.has(c.line_index))
+                .reduce((acc, c) => acc + (Number(c.estimated_tokens) || 0), 0);
+            panel.style.display = 'block';
+            if (cands.length === 0) {
+                panel.innerHTML = `
+                    <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem;">
+                        <span style="font-size:0.82rem; color:#34d399;">✅ <strong>${escapeHtml(__memoryHygieneState.file)}</strong> ist sauber — keine abgelaufenen, doppelten oder temporären Archiv-Kandidaten (${Number(r.total_entries || 0)} Einträge · ~${Number(r.estimated_tokens || 0)} tok).</span>
+                        <button type="button" class="btn-outline" style="padding:2px 8px; font-size:0.74rem;" data-on-click="closeMemoryHygienePanel()">Schließen</button>
+                    </div>
+                `;
+                return;
+            }
+            panel.innerHTML = `
+                <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:0.5rem; margin-bottom:0.6rem; flex-wrap:wrap;">
+                    <div>
+                        <div style="font-weight:700; font-size:0.88rem; color:var(--text-primary);">🧹 Memory-Hygiene Diff-Vorschau (${escapeHtml(__memoryHygieneState.file)} → MEMORY_ARCHIVE.md)</div>
+                        <div style="font-size:0.74rem; color:var(--text-secondary);">Ausgewählte Einträge werden <strong>verlustfrei</strong> mit Zeitstempel nach <code>MEMORY_ARCHIVE.md</code> verschoben und aus dem aktiven System-Prompt entfernt.</div>
+                    </div>
+                    <button type="button" class="btn-outline" style="padding:2px 8px; font-size:0.74rem;" data-on-click="closeMemoryHygienePanel()">✕</button>
+                </div>
+                <div style="display:flex; flex-direction:column; gap:0.4rem; max-height:240px; overflow-y:auto; margin-bottom:0.65rem;">
+                    ${cands.map(c => {
+                        const checked = sel.has(c.line_index);
+                        const m = Object.prototype.hasOwnProperty.call(catMeta, c.category)
+                            ? catMeta[c.category]
+                            : { label: c.category, color: '#94a3b8', bg: 'rgba(148,163,184,0.14)' };
+                        return `
+                            <label style="display:flex; align-items:flex-start; gap:0.5rem; padding:0.45rem 0.6rem; border-radius:6px; border:1px solid var(--border); background:var(--bg-input); cursor:pointer;">
+                                <input type="checkbox" ${checked ? 'checked' : ''} data-line-index="${Number(c.line_index)}" data-on-change="toggleMemoryHygieneLine(Number(this.dataset.lineIndex), this.checked)" style="margin-top:3px;">
+                                <span style="min-width:0; flex:1;">
+                                    <span style="display:flex; align-items:center; gap:0.4rem; flex-wrap:wrap; margin-bottom:2px;">
+                                        <span style="font-size:0.66rem; padding:1px 6px; border-radius:999px; background:${m.bg}; color:${m.color}; font-weight:700;">${escapeHtml(m.label)}</span>
+                                        <span style="font-size:0.69rem; color:var(--text-secondary);">${escapeHtml(c.reason || '')}</span>
+                                        <span style="font-size:0.67rem; font-family:monospace; color:var(--text-secondary); margin-left:auto;">Z.${Number(c.line_index) + 1} · ~${Number(c.estimated_tokens || 0)} tok</span>
+                                    </span>
+                                    <code style="display:block; font-size:0.75rem; color:var(--text-primary); white-space:pre-wrap; word-break:break-word;">${escapeHtml(c.entry || '')}</code>
+                                </span>
+                            </label>
+                        `;
+                    }).join('')}
+                </div>
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; flex-wrap:wrap;">
+                    <span style="font-size:0.76rem; color:var(--text-secondary);">Ausgewählt: <strong>${sel.size}/${cands.length}</strong> (spart ca. <strong>${selectedTok} Tokens</strong> im Turn-1-Prompt)</span>
+                    <div style="display:flex; gap:0.45rem;">
+                        <button type="button" class="btn-outline" style="font-size:0.76rem; padding:0.32rem 0.7rem;" data-on-click="closeMemoryHygienePanel()">Abbrechen</button>
+                        <button type="button" class="btn-send" style="font-size:0.76rem; padding:0.32rem 0.8rem;" ${sel.size === 0 ? 'disabled' : ''} data-on-click="applyMemoryHygieneSelection()">📦 Ausgewählte archivieren</button>
+                    </div>
+                </div>
+            `;
+        }
+
+        async function openMemoryHygienePreview() {
+            await loadMemoryHygieneStatus(activeMemoryFile, true);
+        }
+
+        function closeMemoryHygienePanel() {
+            const panel = document.getElementById("memory-hygiene-panel");
+            if (panel) panel.style.display = 'none';
+        }
+
+        function toggleMemoryHygieneLine(lineIndex, checked) {
+            if (!__memoryHygieneState || !__memoryHygieneState.selected) return;
+            if (checked) __memoryHygieneState.selected.add(lineIndex);
+            else __memoryHygieneState.selected.delete(lineIndex);
+            renderMemoryHygienePanel();
+        }
+
+        async function applyMemoryHygieneSelection() {
+            if (!__memoryHygieneState || !__memoryHygieneState.report) return;
+            const indices = Array.from(__memoryHygieneState.selected || []);
+            if (indices.length === 0) return;
+            try {
+                const res = await fetch(`${API_BASE}/api/memory/hygiene/apply`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        file: __memoryHygieneState.file,
+                        line_indices: indices,
+                        expected_sha256: __memoryHygieneState.report.content_sha256 || null,
+                    }),
+                });
+                const data = await res.json();
+                if (!res.ok || !data.ok) {
+                    showButterbarNotice(`⚠️ Archivierung fehlgeschlagen: ${data.error || res.status}`);
+                    return;
+                }
+                const r = data.result || {};
+                showButterbarNotice(`📦 ${Number(r.archived_count || 0)} Einträge nach MEMORY_ARCHIVE.md archiviert (−~${Number(r.saved_tokens || 0)} Tokens)`);
+                closeMemoryHygienePanel();
+                await loadMemoryEditor(__memoryHygieneState.file);
+            } catch (e) {
+                showButterbarNotice(`⚠️ Archivierung fehlgeschlagen: ${e.message || e}`);
+            }
+        }
+
         async function loadMemoryEditor(file) {
             activeMemoryFile = file;
             const btnMap = {
@@ -1341,7 +1498,9 @@
                 'AGENTS.md': 'btn-mem-agents',
                 'USER.md': 'btn-mem-user',
                 'MEMORY.md': 'btn-mem-memory',
+                'MEMORY_ARCHIVE.md': 'btn-mem-archive',
             };
+            closeMemoryHygienePanel();
             Object.entries(btnMap).forEach(([fname, id]) => {
                 const b = document.getElementById(id);
                 if (b) b.classList.toggle("active", fname === file);
@@ -1359,6 +1518,7 @@
                     const scopeInfo = formatPersonaScopeBadge(data.scope || 'template', !!data.exists).text;
                     metaEl.innerHTML = `Profil: <strong>${escapeHtml(data.profile || getSettingsPersonaProfileKey())}</strong> · Status: <strong>${escapeHtml(scopeInfo)}</strong> · Pfad: <code>${escapeHtml(data.path || '—')}</code>`;
                 }
+                loadMemoryHygieneStatus(file, false);
             } catch (err) {
                 textarea.value = `# ${file}\nKonnte nicht geladen werden.`;
                 if (metaEl) metaEl.textContent = `Fehler beim Laden von ${file}`;
@@ -1390,6 +1550,7 @@
                     metaEl.innerHTML = `Profil: <strong>${escapeHtml(prof)}</strong> · Status: <strong>Gespeichert</strong> · Pfad: <code>${escapeHtml(savedPath)}</code>`;
                 }
                 if (typeof loadProfiles === 'function') await loadProfiles();
+                loadMemoryHygieneStatus(activeMemoryFile, false);
                 showButterbarNotice(`✔ ${activeMemoryFile} erfolgreich gespeichert!`);
             } catch (err) {
                 showButterbarNotice(`Fehler beim Speichern von ${activeMemoryFile}`);

@@ -1647,7 +1647,14 @@ async fn stream_chat_forwards_image_attachments_and_persists_them() -> Result<()
         assert_eq!(user_msg["role"], "user");
         let parts = user_msg["content"].as_array().context("multimodal array expected")?;
         assert_eq!(parts[0]["type"], "text");
-        assert_eq!(parts[0]["text"], "und auf dem");
+        let user_text = parts[0]["text"].as_str().context("text content missing")?;
+        assert!(user_text.starts_with("und auf dem"), "unexpected text: {user_text}");
+        assert!(
+            user_text.contains("/attachments/regal")
+                && user_text.contains(".jpg")
+                && user_text.contains("$HERMES_ATTACHMENTS_DIR"),
+            "sandbox attachment notice missing: {user_text}"
+        );
         assert_eq!(parts[1]["type"], "image_url");
         assert_eq!(parts[1]["image_url"]["url"], data_url);
 

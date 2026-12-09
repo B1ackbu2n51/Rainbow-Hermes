@@ -229,6 +229,13 @@ pub struct MemorySaveRequest {
 }
 
 #[derive(Deserialize)]
+pub struct MemoryHygieneApplyRequest {
+    pub file: Option<String>,
+    pub line_indices: Vec<usize>,
+    pub expected_sha256: Option<String>,
+}
+
+#[derive(Deserialize)]
 pub struct SkillImportRequest {
     pub name: String,
     pub source_path: Option<String>,
@@ -376,6 +383,11 @@ fn mcp_install_default_true() -> bool {
 pub struct ToolsetTogglePayload {
     pub id: String,
     pub enabled: bool,
+}
+
+#[derive(Deserialize)]
+pub struct ToolsetPresetPayload {
+    pub preset: String,
 }
 
 #[derive(Deserialize)]

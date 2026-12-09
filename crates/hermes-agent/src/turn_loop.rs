@@ -1140,16 +1140,18 @@ impl AgentLoop {
             .unwrap_or(3)
             .min(10);
 
-        // 4. Nachrichten für Inferenz vorbereiten (Chat-spezifisches Arbeitsverzeichnis in System-Prompt einblenden)
-        let mut prompt_overrides_buf: std::collections::HashMap<String, String>;
-        let effective_prompt_overrides = if let Some(ref scwd) = session_cwd_override {
-            prompt_overrides_buf = config_overrides.clone();
+        // 4. Nachrichten für Inferenz vorbereiten (Chat-spezifisches Arbeitsverzeichnis &
+        //    Session-Interaktivität für P4.1-B Gatekeeper-Auto-Kopplung in System-Prompt einblenden)
+        let mut prompt_overrides_buf = config_overrides.clone();
+        if let Some(ref scwd) = session_cwd_override {
             prompt_overrides_buf.insert("terminal.cwd".to_string(), scwd.clone());
-            &prompt_overrides_buf
-        } else {
-            config_overrides
-        };
-        let mut system_prompt = self.get_system_prompt_with_overrides(effective_prompt_overrides);
+        }
+        let interactive_ui_turn = !is_external_session && crate::turn_runtime::has_live_ui_event_hook();
+        prompt_overrides_buf.insert(
+            "_turn.interactive_ui".to_string(),
+            if interactive_ui_turn { "true" } else { "false" }.to_string(),
+        );
+        let mut system_prompt = self.get_system_prompt_with_overrides(&prompt_overrides_buf);
 
         // Aktive Skills erfassen (entdeckte SKILL.md inkl. exaktem Pfad + YAML-Beschreibung)
         let active_skills = resolve_active_skills_with_paths(&configs);
@@ -3416,7 +3418,17 @@ impl AgentLoop {
                                     let is_live_host_req = denied_args
                                         .get("execution_target")
                                         .and_then(Value::as_str)
-                                        .is_some_and(|v| v.eq_ignore_ascii_case("live_host"));
+                                        .is_some_and(|v| v.eq_ignore_ascii_case("live_host"))
+                                        || (denied_tool == "terminal_exec"
+                                            && crate::tool_dispatch::detect_windows_host_only_command(
+                                                &denied_summary,
+                                                configs
+                                                    .get("permissions.sandbox_backend")
+                                                    .map(String::as_str)
+                                                    .unwrap_or("os"),
+                                                std::env::consts::OS,
+                                            )
+                                            .is_some());
                                     let can_offer_pattern = denied_risk != approval::RiskLevel::Dangerous
                                         && !is_live_host_req;
                                     let preview: String = denied_summary.chars().take(120).collect();
@@ -3534,22 +3546,62 @@ impl AgentLoop {
                                 if !asked_permission_blocks.insert(dedup_key) {
                                     continue;
                                 }
+                                let db_cur_perm = self.db.current();
+                                let mut live_cfg_cur = db_cur_perm.get_all_configs().unwrap_or_default();
+                                for (k, v) in config_overrides {
+                                    live_cfg_cur.insert(k.clone(), v.clone());
+                                }
+                                // Audit #1: Strikte Sicherheitsprofil-Erkennung identisch zu SandboxLimits
+                                // (inkl. HERMES_SECURITY_PROFILE, Aliases high/paranoid/enterprise/secure & config_overrides).
+                                let is_strict_now = hermes_tools::sandbox::SandboxLimits::from_configs(&live_cfg_cur)
+                                    .strict_profile;
+                                let live_lease_allowed = !is_strict_now
+                                    || live_cfg_cur
+                                        .get("security.allow_session_live_lease")
+                                        .is_some_and(|v| {
+                                            matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1")
+                                        });
+                                // Audit #1: Subagenten dürfen NIEMALS über P4.2 1-Shot Live-PC oder
+                                // einen Live-PC-Lease eskalieren (schützt sandbox_only & subagent_deny_mutating!).
+                                let is_subagent_session = session_id.starts_with("subagent_")
+                                    || crate::delegation::resolve_root_session(session_id) != session_id
+                                    || crate::delegation::get_child_session_overrides(session_id).is_some()
+                                    || config_overrides.contains_key("_delegation.profile")
+                                    || live_cfg_cur
+                                        .get("security.subagent_deny_mutating")
+                                        .is_some_and(|v| {
+                                            matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1")
+                                        })
+                                    || db_cur_perm
+                                        .get_session_meta(session_id)
+                                        .is_some_and(|m| m.source.eq_ignore_ascii_case("delegation"));
+                                let can_unlock_live_1shot = !is_external_session
+                                    && !is_subagent_session
+                                    && matches!(
+                                        block_kind,
+                                        PermissionBlockKind::LiveHostDisabled
+                                            | PermissionBlockKind::HostToolInLinuxSandbox
+                                            | PermissionBlockKind::StrictSandboxBackend
+                                    )
+                                    && matches!(blocked_tool.as_str(), "terminal_exec" | "execute_code");
+                                let can_offer_live_lease = can_unlock_live_1shot && live_lease_allowed;
                                 emit_agent_event(json!({
                                     "type": "permission_feedback_triggered",
                                     "session_id": session_id,
                                     "tool": blocked_tool,
                                     "kind": block_kind.key(),
                                     "label": block_kind.label_de(),
+                                    "actionable": {
+                                        "can_one_shot": can_unlock_live_1shot,
+                                        "can_start_live_lease": can_offer_live_lease,
+                                        "strict_profile": is_strict_now,
+                                        "suggested_lease_minutes": [15, 60]
+                                    },
                                     "timestamp": chrono::Utc::now().to_rfc3339()
                                 }));
-                                let can_unlock_live_1shot = !is_external_session
-                                    && matches!(
-                                        block_kind,
-                                        PermissionBlockKind::LiveHostDisabled
-                                            | PermissionBlockKind::StrictSandboxBackend
-                                    )
-                                    && matches!(blocked_tool.as_str(), "terminal_exec" | "execute_code");
-                                let unlock_live_opt = "⚡ 1-Shot Live-PC-Anfragen für diesen Chat freischalten & Aktion vorschlagen".to_string();
+                                let unlock_live_opt = "🎯 1-Shot Live-PC freischalten & diesen Befehl direkt vorschlagen".to_string();
+                                let lease_15_opt = "⚡ Live-PC-Lease starten (15 Min., nur dieser Chat) & fortfahren".to_string();
+                                let lease_60_opt = "⚡ Live-PC-Lease starten (60 Min., nur dieser Chat) & fortfahren".to_string();
                                 let ask_grant_opt = "🔑 Ich passe die Berechtigung selbst an — sag mir kurz wo, und pausiere".to_string();
                                 let propose_alt_opt = "💡 Erst sichere Alternativen vorschlagen (noch nichts ausführen)".to_string();
                                 let proceed_alt_opt = "✅ Mit sicherer Alternative innerhalb der aktuellen Berechtigungen fortfahren".to_string();
@@ -3557,6 +3609,10 @@ impl AgentLoop {
                                 let mut choices: Vec<String> = Vec::new();
                                 if can_unlock_live_1shot {
                                     choices.push(unlock_live_opt.clone());
+                                }
+                                if can_offer_live_lease {
+                                    choices.push(lease_15_opt.clone());
+                                    choices.push(lease_60_opt.clone());
                                 }
                                 choices.push(ask_grant_opt.clone());
                                 choices.push(propose_alt_opt.clone());
@@ -3611,6 +3667,47 @@ impl AgentLoop {
                                         api_messages.push(json!({
                                             "role": "user",
                                             "content": "[BERECHTIGUNGS-FEEDBACK: Der Nutzer hat 1-Shot Live-PC-Anfragen für diesen Chat freigeschaltet. Schlage den benötigten Befehl jetzt sauber über `terminal_exec` mit `execution_target: \"live_host\"` vor (es erscheint automatisch eine rote Einmal-Bestätigung).]"
+                                        }));
+                                    } else if outcome == "submitted"
+                                        && can_offer_live_lease
+                                        && (picked == lease_15_opt || picked == lease_60_opt)
+                                    {
+                                        let lease_mins: u64 = if picked == lease_60_opt { 60 } else { 15 };
+                                        let db_cur = self.db.current();
+                                        let sess_cwd = db_cur
+                                            .get_session_cwd(session_id)
+                                            .ok()
+                                            .flatten()
+                                            .or_else(|| live_cfg_cur.get("terminal.cwd").cloned());
+                                        let st = hermes_state::sync_scope_profile_db(
+                                            std::sync::Arc::clone(&db_cur),
+                                            || approval::grant_live_lease(session_id, lease_mins, true, sess_cwd),
+                                        );
+                                        let _ = db_cur.record_audit_event(
+                                            Some(session_id),
+                                            "live_host",
+                                            "lease_granted_via_permission_feedback",
+                                            Some(&blocked_tool),
+                                            Some("dangerous"),
+                                            &format!(
+                                                "Live-PC-Lease ({lease_mins} Min.) direkt über Block-Karte gestartet ({})",
+                                                block_kind.key()
+                                            ),
+                                        );
+                                        emit_agent_event(json!({
+                                            "type": "live_lease_changed",
+                                            "session_id": session_id,
+                                            "lease_active": st.lease_active,
+                                            "remaining_secs": st.remaining_secs,
+                                            "allow_live_requests": st.allow_live_requests,
+                                            "timestamp": chrono::Utc::now().to_rfc3339()
+                                        }));
+                                        blocked_terminal_permission = None;
+                                        api_messages.push(json!({
+                                            "role": "user",
+                                            "content": format!(
+                                                "[BERECHTIGUNGS-FEEDBACK: Der Nutzer hat direkt einen zeitbegrenzten Live-PC-Lease ({lease_mins} Min., nur dieser Chat) gestartet. Wiederhole den benötigten Schritt jetzt direkt sauber mit `terminal_exec` — blocked_paths, Destruktiv-Schutz und Audit-Log bleiben aktiv.]"
+                                            )
                                         }));
                                     } else if outcome == "submitted" && picked == ask_grant_opt {
                                         force_summary_next_step = true;

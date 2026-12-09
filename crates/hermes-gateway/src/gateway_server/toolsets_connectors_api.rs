@@ -5,7 +5,8 @@ use axum::{
 };
 use serde_json::{Value, json};
 use super::types::{
-    ConnectorSavePayload, MessagingSavePayload, MessagingTogglePayload, ToolsetTogglePayload,
+    ConnectorSavePayload, MessagingSavePayload, MessagingTogglePayload, ToolsetPresetPayload,
+    ToolsetTogglePayload,
 };
 
 impl GatewayServer {
@@ -61,7 +62,11 @@ impl GatewayServer {
                 "seam-stub",
                 "Noch nicht als Desktop-Provider/Adapter verdrahtet (gibt ehrlichen Status zurück)",
             ),
-            "memory" | "developer" | "timeline" => (
+            "memory" => (
+                "rust-native",
+                "Profil-isoliertes Langzeitgedächtnis (MEMORY.md / USER.md)",
+            ),
+            "developer" | "timeline" => (
                 "alias",
                 "Legacy-Alias (keine eigenen Tools; nutzt moderne Standard-Toolsets)",
             ),
@@ -72,7 +77,8 @@ impl GatewayServer {
     pub async fn toolsets_get_handler(
         State(state): State<AppState>,
     ) -> Json<serde_json::Value> {
-        let configs = state.db.get_all_configs().unwrap_or_default();
+        let db = state.db.current();
+        let configs = db.get_all_configs().unwrap_or_default();
         let is_enabled = |id: &str| hermes_tools::toolsets::is_toolset_toggle_enabled(&configs, id);
 
         let specs: &[(&str, &str, &str, &str, &[&str])] = &[
@@ -94,8 +100,8 @@ impl GatewayServer {
             ("desktop_ui", "Desktop GUI Bridge", "Automation", "Vorschau-Panel, Terminal-Buffer, Theme und Tour direkt steuern.", &["desktop_preview", "drive_preview", "read_terminal", "set_theme", "annotate_preview", "read_window_below", "focus_pane", "show_tip", "gui_tour", "close_terminal"]),
             ("todos", "Session Aufgabenliste", "Workflow", "Strukturierte To-dos pro Session verfolgen.", &["todo_list"]),
             ("session_search", "Session-Verlaufssuche", "Workflow", "FTS5-Volltextsuche über vergangene Konversationen.", &["session_search"]),
-            ("skills", "Skills (On-Demand Laden)", "Workflow", "Aktive Skills auflisten und SKILL.md gezielt per skill_view laden.", &["skills_list", "skill_view"]),
-            ("delegation", "Subagenten & Delegation", "Workflow", "Aufgaben an spezialisierte Subagenten delegieren.", &["delegate_task"]),
+            ("skills", "Skills (On-Demand Laden)", "Workflow", "Aktive Skills auflisten und SKILL.md gezielt per skill_view laden.", &["skills_list", "skill_view", "skill_manage"]),
+            ("delegation", "Subagenten & Delegation", "Workflow", "Aufgaben an spezialisierte Subagenten delegieren.", &["delegate_task", "send_session_message", "goal_manage"]),
             ("clarify", "Rückfragen-Dialog (Clarify)", "Workflow", "Interaktive Rückfragen mit Optionen im UI.", &["clarify"]),
             ("kanban", "Kanban Board Tools", "Workflow", "Karten erstellen, prüfen, verknüpfen, blockieren, anhängen und zeitplanen.", &[
                 "kanban_show", "kanban_list", "kanban_complete", "kanban_block",
@@ -106,20 +112,32 @@ impl GatewayServer {
             ("project", "Desktop Projekte", "Workspace", "Projekt-Kontexte und lokale Ordner verwalten.", &["desktop_project"]),
             ("connections", "Connectors & Konten", "Integrations", "Verbundene API-Konten und OAuth-Status abfragen.", &["manage_connections"]),
             ("platform", "Messaging Plattform-Versand", "Integrations", "Nachrichten und Reaktionen auf aktive Plattformen senden.", &["send_message", "react_to_message"]),
+            ("email", "E-Mail (IMAP / SMTP)", "Integrations", "E-Mails lesen und versenden (erfordert konfigurierte Zugangsdaten).", &["email_send", "email_read"]),
+            ("sms", "SMS Versand", "Integrations", "SMS über konfigurierten SMS-Provider versenden.", &["sms_send"]),
             ("discord", "Discord Admin & Kanäle", "Integrations", "Erweiterte Discord-Verwaltungsfunktionen.", &["discord", "discord_admin"]),
             ("feishu", "Feishu / Lark Docs & Drive", "Integrations", "Dokumente und Drive-Kommentare auf Feishu verwalten.", &["feishu_doc_read", "feishu_drive_list_comments"]),
             ("yuanbao", "Yuanbao Chat Integration", "Integrations", "Gruppenabfragen und Direktnachrichten in Yuanbao.", &["yb_query_group_info", "yb_send_dm"]),
+            ("memory", "Langzeitgedächtnis (MEMORY.md / USER.md)", "Workflow", "Dauerhafte Fakten, Präferenzen und zeitbegrenzte Arbeitszustände speichern.", &["memory"]),
             // Legacy-Config-Schlüssel für Abwärtskompatibilität in /v1/toolsets
-            ("memory", "Session & Memory Sync", "Legacy / Alias", "Erhaltener Abwärtskompatibilitäts-Schalter für Speicherfunktionen.", &[]),
             ("developer", "Code Execution & Developer Suite", "Legacy / Alias", "Erhaltener Alias für Entwickler-Funktionen (nutzt 'code'/'edit'/'git').", &[]),
             ("timeline", "TimeLine ERP Adapter Tools", "Legacy / Alias", "Erhaltener Schalter für TimeLine-Spezialfunktionen.", &[]),
         ];
 
+        let schema_stats = hermes_agent::AgentLoop::estimate_toolset_schema_stats();
         let mut toolsets_map = serde_json::Map::new();
         let mut catalog = Vec::with_capacity(specs.len());
+        let mut active_schema_tokens: usize = 0;
+        let mut total_active_tools: usize = 0;
         for (id, label, category, description, tools) in specs {
             let en = is_enabled(id);
             toolsets_map.insert((*id).to_string(), Value::Bool(en));
+            let (stat_tools, stat_bytes, stat_tokens) =
+                schema_stats.get(id).copied().unwrap_or((tools.len(), 0, 0));
+            if en && !tools.is_empty() {
+                active_schema_tokens += stat_tokens;
+                total_active_tools += stat_tools;
+            }
+            let opt_in = hermes_tools::toolsets::OPT_IN_TOOLSETS.contains(id);
             catalog.push(json!({
                 "id": id,
                 "label": label,
@@ -127,11 +145,44 @@ impl GatewayServer {
                 "description": description,
                 "enabled": en,
                 "tools": tools,
+                "tool_count": stat_tools,
+                "schema_bytes": stat_bytes,
+                "estimated_tokens": stat_tokens,
+                "opt_in": opt_in,
                 "is_alias": tools.is_empty(),
                 "status": Self::toolset_runtime_status(id).0,
                 "status_note": Self::toolset_runtime_status(id).1,
             }));
         }
+
+        let presets: Vec<Value> = hermes_tools::toolsets::TOOLSET_PRESETS
+            .iter()
+            .map(|preset| {
+                let mut preset_tokens: usize = 0;
+                let mut preset_tools: usize = 0;
+                for tid in preset.enabled {
+                    if let Some((cnt, _bytes, toks)) = schema_stats.get(tid) {
+                        preset_tools += *cnt;
+                        preset_tokens += *toks;
+                    }
+                }
+                let matches_current = hermes_tools::toolsets::MANAGED_PRESET_TOOLSET_IDS
+                    .iter()
+                    .all(|tid| {
+                        let expected = preset.enabled.contains(tid);
+                        is_enabled(tid) == expected
+                    });
+                json!({
+                    "id": preset.id,
+                    "label": preset.label,
+                    "description": preset.description,
+                    "enabled_toolsets": preset.enabled,
+                    "tool_count": preset_tools,
+                    "estimated_tokens": preset_tokens,
+                    "active": matches_current,
+                })
+            })
+            .collect();
 
         let upstream_sets = hermes_tools::toolsets::get_all_toolsets().len();
         let max_bytes = configs
@@ -175,6 +226,9 @@ impl GatewayServer {
         Json(json!({
             "toolsets": Value::Object(toolsets_map),
             "catalog": catalog,
+            "presets": presets,
+            "active_schema_tokens": active_schema_tokens,
+            "total_active_tools": total_active_tools,
             "upstream_toolsets_count": upstream_sets,
             "guardrails": {
                 "max_bytes": max_bytes,
@@ -205,6 +259,79 @@ impl GatewayServer {
             .to_string(),
         );
         Json(json!({ "success": true, "id": payload.id, "enabled": payload.enabled }))
+    }
+
+    pub(super) async fn toolsets_preset_handler(
+        State(state): State<AppState>,
+        Json(payload): Json<ToolsetPresetPayload>,
+    ) -> Json<serde_json::Value> {
+        let Some(preset) = hermes_tools::toolsets::find_toolset_preset(&payload.preset) else {
+            return Json(json!({
+                "success": false,
+                "error": format!("Unbekanntes Toolset-Preset '{}'", payload.preset),
+            }));
+        };
+        let mut pairs: Vec<(String, String)> = Vec::with_capacity(
+            hermes_tools::toolsets::MANAGED_PRESET_TOOLSET_IDS.len() + 1,
+        );
+        for tid in hermes_tools::toolsets::MANAGED_PRESET_TOOLSET_IDS {
+            let enabled = preset.enabled.contains(tid);
+            pairs.push((
+                format!("toolset.{tid}"),
+                if enabled { "true" } else { "false" }.to_string(),
+            ));
+        }
+        let db = state.db.current();
+        // Audit #12: `toolset.profile = "lean"` für alle Presets (inkl. `full_kanban`), damit
+        // künftige opt-in-Toolsets fail-closed bleiben, während alle verwalteten IDs explizit gesetzt werden.
+        pairs.push(("toolset.profile".to_string(), "lean".to_string()));
+        let pair_refs: Vec<(&str, &str)> = pairs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        if let Err(e) = db.set_configs_atomic(&pair_refs) {
+            return Json(json!({
+                "success": false,
+                "error": format!("Preset konnte nicht gespeichert werden: {e}"),
+            }));
+        }
+        let _ = db.record_audit_event(
+            None,
+            "toolset",
+            "preset_applied",
+            None,
+            Some("safe"),
+            &format!(
+                "Toolset-Preset '{}' aktiviert ({} Gruppen aktiv)",
+                preset.id,
+                preset.enabled.len()
+            ),
+        );
+        let _ = state.event_bus.send(
+            json!({
+                "type": "toolsets_updated",
+                "preset": preset.id,
+                "timestamp": chrono::Utc::now().to_rfc3339()
+            })
+            .to_string(),
+        );
+        let schema_stats = hermes_agent::AgentLoop::estimate_toolset_schema_stats();
+        let mut est_tokens = 0usize;
+        let mut tool_count = 0usize;
+        for tid in preset.enabled {
+            if let Some((cnt, _bytes, toks)) = schema_stats.get(tid) {
+                tool_count += *cnt;
+                est_tokens += *toks;
+            }
+        }
+        Json(json!({
+            "success": true,
+            "preset": preset.id,
+            "label": preset.label,
+            "enabled_toolsets": preset.enabled,
+            "tool_count": tool_count,
+            "estimated_tokens": est_tokens,
+        }))
     }
 
     /* ----------------------------------------------------------------------

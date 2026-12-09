@@ -136,7 +136,7 @@ Optionale Flags: `-IncludeOptionalCoverage` (`cargo-llvm-cov`), `-IncludeOptiona
   ```
 - **Manuell signieren:**
   ```powershell
-  .\bin\hermes-dev-tools.exe sign-file --key C:\AI\Hermes_releases\.signing\ed25519-release.key --file C:\AI\Hermes_releases\v0.5.11\windows\SHA256SUMS.txt
+  .\bin\hermes-dev-tools.exe sign-file --key C:\AI\Hermes_releases\.signing\ed25519-release.key --file C:\AI\Hermes_releases\v0.5.12\windows\SHA256SUMS.txt
   ```
 - **Release-Verzeichnisstruktur nach erfolgreichem Lauf:**
   ```text

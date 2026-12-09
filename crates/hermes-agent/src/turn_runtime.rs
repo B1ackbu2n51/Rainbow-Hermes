@@ -47,6 +47,11 @@ pub(crate) fn has_live_clarify_hook() -> bool {
     clarify_lock(&CLARIFY_EVENT_HOOK).is_some()
 }
 
+/// P4.1-B: true, wenn ein interaktiver UI-Event-Hook (Desktop/Gateway/TUI) aktiv ist.
+pub(crate) fn has_live_ui_event_hook() -> bool {
+    clarify_lock(&AGENT_EVENT_HOOK).is_some() || clarify_lock(&CLARIFY_EVENT_HOOK).is_some()
+}
+
 /// Phase 3 (2d): Stellt dem Nutzer eine strukturierte HIL-Rückfrage über das bestehende Clarify-UI
 /// und wartet auf die Antwort (oder liefert `None`, wenn kein UI-Hook verbunden ist).
 pub(crate) async fn request_hil_clarify(

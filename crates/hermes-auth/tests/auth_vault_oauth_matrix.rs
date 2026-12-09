@@ -1143,8 +1143,17 @@ fn assert_mcp_token_filename(server: &str, expected_file: &str) {
     let path = save_mcp_tokens_in(tmp.path(), server, &tok).unwrap();
     assert_eq!(path.file_name().unwrap().to_str().unwrap(), expected_file);
     assert_eq!(path.parent().unwrap(), tmp.path());
-    let raw: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    assert_eq!(raw, tok);
+    let disk = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !disk.contains("mcp-tok"),
+        "MCP token file must not store plaintext secret on disk"
+    );
+    let raw: Value = serde_json::from_str(&disk).unwrap();
+    assert_eq!(raw["encrypted"], true);
+    let ct = raw["ciphertext"].as_str().expect("encrypted ciphertext");
+    let plain = hermes_state::secrets::unprotect_secret(ct).expect("decrypt mcp tokens");
+    let decoded: Value = serde_json::from_str(&plain).unwrap();
+    assert_eq!(decoded, tok);
 }
 
 #[test]
@@ -1183,8 +1192,14 @@ fn mcp_save_overwrites_atomically_without_tmp_leftovers() {
     let p1 = save_mcp_tokens_in(tmp.path(), "linear", &json!({"access_token": "v1"})).unwrap();
     let p2 = save_mcp_tokens_in(tmp.path(), "linear", &json!({"access_token": "v2"})).unwrap();
     assert_eq!(p1, p2);
-    let raw: Value = serde_json::from_str(&std::fs::read_to_string(&p2).unwrap()).unwrap();
-    assert_eq!(raw["access_token"], "v2");
+    let disk = std::fs::read_to_string(&p2).unwrap();
+    assert!(!disk.contains("\"v2\""), "overwrite must remain encrypted on disk");
+    let raw: Value = serde_json::from_str(&disk).unwrap();
+    assert_eq!(raw["encrypted"], true);
+    let ct = raw["ciphertext"].as_str().expect("encrypted ciphertext");
+    let plain = hermes_state::secrets::unprotect_secret(ct).expect("decrypt overwritten mcp tokens");
+    let decoded: Value = serde_json::from_str(&plain).unwrap();
+    assert_eq!(decoded["access_token"], "v2");
     let temps: Vec<_> = std::fs::read_dir(tmp.path())
         .unwrap()
         .filter_map(|e| e.ok())

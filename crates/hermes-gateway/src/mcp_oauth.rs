@@ -1016,11 +1016,16 @@ mod tests {
             }
         }
 
-        // Tokens must be stored in the override dir.
+        // Tokens must be stored encrypted at rest in the override dir.
         let token_file = tmp.path().join("mock_srv.json");
         assert!(token_file.exists(), "token file missing at {:?}", token_file);
-        let tokens: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(token_file).unwrap()).unwrap();
+        let disk = std::fs::read_to_string(token_file).unwrap();
+        assert!(!disk.contains("at-123"), "OAuth token must not be stored in plaintext");
+        let envelope: serde_json::Value = serde_json::from_str(&disk).unwrap();
+        assert_eq!(envelope["encrypted"], true);
+        let ct = envelope["ciphertext"].as_str().expect("encrypted ciphertext");
+        let plain = hermes_state::secrets::unprotect_secret(ct).expect("decrypt token envelope");
+        let tokens: serde_json::Value = serde_json::from_str(&plain).unwrap();
         assert_eq!(tokens["access_token"], "at-123");
     }
 

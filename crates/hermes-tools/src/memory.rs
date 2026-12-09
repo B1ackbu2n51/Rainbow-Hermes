@@ -2,7 +2,9 @@
 //! facts (`USER.md`), compatible with the UI Memory Editor and System Prompt injection.
 
 use anyhow::Context;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -137,7 +139,7 @@ pub fn write_memory_file_atomic(path: &Path, content: &str) -> anyhow::Result<()
 pub fn memory_schema() -> Value {
     json!({
         "name": "memory",
-        "description": "Manage durable cross-session memory in MEMORY.md (project notes, conventions, decisions) or USER.md (user preferences and environment facts). Entries persist across sessions and are injected into future system prompts. Use action 'add' to store a new durable fact, 'replace' to update an existing entry matching old_text, 'remove' to delete an entry, or 'list' to inspect stored entries.",
+        "description": "Manage durable cross-session memory in MEMORY.md (project notes, conventions, decisions) or USER.md (user preferences and environment facts). Entries persist across sessions and are injected into future system prompts. Use action 'add' to store a new fact/preference/state, 'replace' to update an existing entry matching old_text, 'remove' to delete an entry, or 'list' to inspect stored entries. For ephemeral working state (pending files, current line numbers, temporary paths), pass kind='state' so an automatic expiry TTL is attached.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -158,6 +160,15 @@ pub fn memory_schema() -> Value {
                 "old_text": {
                     "type": "string",
                     "description": "Exact entry text or unique substring identifying the existing entry to 'replace' or 'remove'."
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": ["fact", "preference", "state"],
+                    "description": "Optional entry class: 'fact' (durable convention/decision), 'preference' (user preference), or 'state' (ephemeral working state — automatically receives [expires:YYYY-MM-DD])."
+                },
+                "ttl_days": {
+                    "type": "integer",
+                    "description": "Optional TTL in days (1–90, default 14) applied automatically when kind='state' and no explicit [expires:YYYY-MM-DD] tag is present."
                 }
             },
             "required": ["action"]
@@ -693,9 +704,21 @@ pub fn run_memory_tool(
         "add" => {
             let raw_content = args["content"].as_str().unwrap_or("");
             let normalized = normalize_inline_content(raw_content);
-            let clean_entry = strip_bullet(&normalized).to_string();
+            let mut clean_entry = strip_bullet(&normalized).to_string();
             if clean_entry.is_empty() {
                 return err_json("Parameter 'content' darf für action='add' nicht leer sein.");
+            }
+            let kind = args["kind"]
+                .as_str()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            if kind == "state" && extract_expiry_date(&clean_entry).is_none() {
+                let ttl_days = args["ttl_days"]
+                    .as_i64()
+                    .unwrap_or(14)
+                    .clamp(1, 90);
+                let exp = chrono::Utc::now().date_naive() + chrono::Duration::days(ttl_days);
+                clean_entry = format!("{clean_entry} [expires:{}]", exp.format("%Y-%m-%d"));
             }
             if let Err(e) = validate_memory_entry(&clean_entry) {
                 return err_json(e);
@@ -803,9 +826,21 @@ pub fn run_memory_tool(
         "replace" => {
             let old_text = args["old_text"].as_str().unwrap_or("");
             let normalized_new = normalize_inline_content(args["content"].as_str().unwrap_or(""));
-            let clean_new = strip_bullet(&normalized_new).to_string();
+            let mut clean_new = strip_bullet(&normalized_new).to_string();
             if clean_new.is_empty() {
                 return err_json("Parameter 'content' darf für action='replace' nicht leer sein.");
+            }
+            let kind = args["kind"]
+                .as_str()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            if kind == "state" && extract_expiry_date(&clean_new).is_none() {
+                let ttl_days = args["ttl_days"]
+                    .as_i64()
+                    .unwrap_or(14)
+                    .clamp(1, 90);
+                let exp = chrono::Utc::now().date_naive() + chrono::Duration::days(ttl_days);
+                clean_new = format!("{clean_new} [expires:{}]", exp.format("%Y-%m-%d"));
             }
             if let Err(e) = validate_memory_entry(&clean_new) {
                 return err_json(e);
@@ -877,6 +912,383 @@ pub fn run_memory_tool(
             "Unbekannte action '{other}': erlaubt sind add, replace, remove, list."
         )),
     }
+}
+
+// ── P2: Memory-Hygiene & Verlustfreie Archivierung (`MEMORY_ARCHIVE.md`) ───────────────────
+
+pub const MEMORY_ARCHIVE_FILENAME: &str = "MEMORY_ARCHIVE.md";
+pub const MEMORY_HYGIENE_ENTRY_THRESHOLD: usize = 25;
+pub const MEMORY_HYGIENE_USAGE_PCT_THRESHOLD: usize = 60;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemoryHygieneCandidate {
+    /// 0-basierter Zeilenindex innerhalb der Datei (für exaktes, diff-sicheres Archivieren).
+    pub line_index: usize,
+    pub entry: String,
+    /// `"expired"` | `"duplicate"` | `"ephemeral_state"` | `"stale_dated"`
+    pub category: String,
+    pub reason: String,
+    pub chars: usize,
+    pub estimated_tokens: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryHygieneReport {
+    pub total_entries: usize,
+    pub chars: usize,
+    pub char_limit: usize,
+    pub usage_pct: usize,
+    pub estimated_tokens: usize,
+    pub needs_hygiene: bool,
+    pub content_sha256: String,
+    pub candidates: Vec<MemoryHygieneCandidate>,
+    pub potential_saved_chars: usize,
+    pub potential_saved_tokens: usize,
+    pub preview_archive_block: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryHygieneApplyResult {
+    pub archived_count: usize,
+    pub remaining_entries: usize,
+    pub before_chars: usize,
+    pub after_chars: usize,
+    pub saved_chars: usize,
+    pub saved_tokens: usize,
+    pub archive_path: String,
+    pub memory_path: String,
+}
+
+fn sha256_hex_str(content: &str) -> String {
+    let digest = Sha256::digest(content.as_bytes());
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn extract_updated_date(entry: &str) -> Option<chrono::NaiveDate> {
+    let lower = entry.to_ascii_lowercase();
+    let start = lower.find("[updated:")?;
+    let after = &entry[start + "[updated:".len()..];
+    let end = after.find(']')?;
+    let date_str = after[..end].trim();
+    chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d").ok()
+}
+
+fn looks_like_ephemeral_state_entry(entry: &str) -> Option<&'static str> {
+    let lower = entry.to_ascii_lowercase();
+    const TRANSIENT_MARKERS: &[(&str, &str)] = &[
+        (".dsd.pending", "Temporärer `.dsd.pending`-Dateizustand"),
+        (".pending", "Temporärer `.pending`-Dateizustand"),
+        (".bak", "Temporäre `.bak`-Backup-Referenz"),
+        (".tmp", "Temporäre `.tmp`-Datei-Referenz"),
+        ("backup-pfad", "Granularer Backup-Pfad (Archiv-Kandidat)"),
+        ("backup_path", "Granularer Backup-Pfad (Archiv-Kandidat)"),
+        ("zwischenstand", "Temporärer Arbeits-Zwischenstand"),
+        ("aktuell offen", "Offener Aufgaben-Status (veraltet schnell)"),
+        ("in progress", "Temporärer Work-in-Progress-Status"),
+        ("todo:", "Temporärer Todo-Eintrag (besser im Chat/Kanban)"),
+    ];
+    for (needle, reason) in TRANSIENT_MARKERS {
+        if lower.contains(needle) {
+            return Some(reason);
+        }
+    }
+    // Sehr granulare Zeilennummern-Notizen wie "Zeile 412" oder "line 412" — strikt mit
+    // Wortgrenze vor dem Präfix (damit z. B. "TimeLine 17", "Pipeline 3", "Baseline 2026"
+    // oder "Online 24/7" niemals fälschlich als Zeilennummer erkannt werden!).
+    for prefix in ["zeile ", "line "] {
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find(prefix) {
+            let pos = search_from + rel;
+            let before_ok = lower[..pos]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric());
+            let after = &lower[pos + prefix.len()..];
+            if before_ok && after.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                return Some("Granulare Zeilennummern-Notiz (veraltet nach Code-Änderungen)");
+            }
+            search_from = pos + prefix.len();
+        }
+    }
+    None
+}
+
+/// Analysiert `MEMORY.md` / `USER.md` rein lesend (ohne Dateisystemänderung) auf abgelaufene
+/// TTLs, Duplikate, veraltete `[updated:]`-Daten und temporäre Arbeitszustände.
+pub fn analyze_memory_hygiene(
+    content: &str,
+    char_limit: usize,
+    today: chrono::NaiveDate,
+) -> MemoryHygieneReport {
+    let effective_limit = if char_limit == 0 {
+        DEFAULT_MEMORY_CHAR_LIMIT
+    } else {
+        char_limit
+    };
+    let lines: Vec<String> = content.lines().map(str::to_string).collect();
+    let chars = content.chars().count();
+    let usage_pct = ((chars * 100) / effective_limit.max(1)).min(999);
+    let estimated_tokens = content.len().div_ceil(4);
+    let content_sha256 = sha256_hex_str(content);
+
+    let entry_indices: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| is_entry_line(l))
+        .map(|(i, _)| i)
+        .collect();
+    let total_entries = entry_indices.len();
+
+    // Bei doppelten strukturierten Keys oder äquivalenten Einträgen behalten wir den *letzten*
+    // (neuesten) noch gültigen Eintrag und schlagen ältere Dubletten zur Archivierung vor.
+    // Audit #14: Bereits abgelaufene Zeilen überspringen, damit ein abgelaufener neuerer Eintrag
+    // niemals einen gültigen älteren Eintrag als Duplikat markiert.
+    let mut duplicate_indices: HashSet<usize> = HashSet::new();
+    let mut seen_keys: HashMap<String, usize> = HashMap::new();
+    let mut seen_entries: Vec<(usize, String)> = Vec::new();
+    for &idx in entry_indices.iter().rev() {
+        let text = strip_bullet(&lines[idx]).to_string();
+        if extract_expiry_date(&text).is_some_and(|exp| exp < today) {
+            continue;
+        }
+        if let Some(fk) = extract_structured_fact_key(&text) {
+            if seen_keys.contains_key(&fk) {
+                duplicate_indices.insert(idx);
+                continue;
+            }
+            seen_keys.insert(fk, idx);
+        }
+        if seen_entries
+            .iter()
+            .any(|(_, newer)| entries_are_equivalent(newer, &text))
+        {
+            duplicate_indices.insert(idx);
+        } else {
+            seen_entries.push((idx, text));
+        }
+    }
+
+    let stale_cutoff = today - chrono::Duration::days(45);
+    let mut candidates = Vec::new();
+    for &idx in &entry_indices {
+        let text = strip_bullet(&lines[idx]).to_string();
+        let entry_chars = lines[idx].chars().count() + 1;
+        let entry_tokens = (lines[idx].len() + 1).div_ceil(4);
+
+        if let Some(exp) = extract_expiry_date(&text)
+            && exp < today
+        {
+            candidates.push(MemoryHygieneCandidate {
+                line_index: idx,
+                entry: text,
+                category: "expired".to_string(),
+                reason: format!("Abgelaufen am {} (TTL überschritten)", exp.format("%Y-%m-%d")),
+                chars: entry_chars,
+                estimated_tokens: entry_tokens,
+            });
+            continue;
+        }
+        if duplicate_indices.contains(&idx) {
+            candidates.push(MemoryHygieneCandidate {
+                line_index: idx,
+                entry: text,
+                category: "duplicate".to_string(),
+                reason: "Duplikat oder durch neueren Key:Value-Eintrag überlagert".to_string(),
+                chars: entry_chars,
+                estimated_tokens: entry_tokens,
+            });
+            continue;
+        }
+        if let Some(reason) = looks_like_ephemeral_state_entry(&text) {
+            candidates.push(MemoryHygieneCandidate {
+                line_index: idx,
+                entry: text,
+                category: "ephemeral_state".to_string(),
+                reason: reason.to_string(),
+                chars: entry_chars,
+                estimated_tokens: entry_tokens,
+            });
+            continue;
+        }
+        if let Some(upd) = extract_updated_date(&text)
+            && upd < stale_cutoff
+        {
+            candidates.push(MemoryHygieneCandidate {
+                line_index: idx,
+                entry: text,
+                category: "stale_dated".to_string(),
+                reason: format!(
+                    "Zuletzt aktualisiert am {} (> 45 Tage — Aktualität prüfen)",
+                    upd.format("%Y-%m-%d")
+                ),
+                chars: entry_chars,
+                estimated_tokens: entry_tokens,
+            });
+        }
+    }
+
+    let potential_saved_chars: usize = candidates.iter().map(|c| c.chars).sum();
+    let potential_saved_tokens: usize = candidates.iter().map(|c| c.estimated_tokens).sum();
+    let preview_archive_block = if candidates.is_empty() {
+        String::new()
+    } else {
+        let mut blk = format!("## Archiviert {}\n\n", today.format("%Y-%m-%d"));
+        for c in &candidates {
+            blk.push_str(&format!("- {}  <!-- {} -->\n", c.entry, c.category));
+        }
+        blk
+    };
+    let needs_hygiene = total_entries > MEMORY_HYGIENE_ENTRY_THRESHOLD
+        || usage_pct >= MEMORY_HYGIENE_USAGE_PCT_THRESHOLD
+        || !candidates.is_empty();
+
+    MemoryHygieneReport {
+        total_entries,
+        chars,
+        char_limit: effective_limit,
+        usage_pct,
+        estimated_tokens,
+        needs_hygiene,
+        content_sha256,
+        candidates,
+        potential_saved_chars,
+        potential_saved_tokens,
+        preview_archive_block,
+    }
+}
+
+/// Archiviert explizit ausgewählte Eintragszeilen aus `memory_path` verlustfrei nach
+/// `archive_path` (`MEMORY_ARCHIVE.md`) mit Deadlock-freiem Pfad-Locking, Symlink-Abweisung
+/// und optionaler SHA-256-Optimistic-Concurrency-Prüfung.
+pub fn apply_memory_hygiene(
+    memory_path: &Path,
+    archive_path: &Path,
+    selected_line_indices: &[usize],
+    expected_sha256: Option<&str>,
+    today: chrono::NaiveDate,
+) -> anyhow::Result<MemoryHygieneApplyResult> {
+    // Audit #2: Kanonische Gleichheit VOR dem Locking prüfen (verhindert Self-Deadlock bei
+    // Pfad-Aliasing wie `./MEMORY.md` vs `MEMORY.md` oder Windows-Groß-/Kleinschreibung).
+    let k1 = canonical_lock_key(memory_path);
+    let k2 = canonical_lock_key(archive_path);
+    if k1 == k2 {
+        anyhow::bail!("memory_path und archive_path verweisen kanonisch auf dieselbe Datei");
+    }
+    // Deterministische Lock-Reihenfolge über kanonischen Schlüssel verhindert Deadlocks.
+    let (first_lock, second_lock) = if k1 < k2 {
+        (memory_path_lock(memory_path), memory_path_lock(archive_path))
+    } else {
+        (memory_path_lock(archive_path), memory_path_lock(memory_path))
+    };
+    let _g1 = first_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _g2 = second_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Audit #13: Symlink-Prüfung NACH Lock-Erwerb (schließt TOCTOU-Fenster).
+    for p in [memory_path, archive_path] {
+        if let Ok(meta) = std::fs::symlink_metadata(p)
+            && meta.file_type().is_symlink()
+        {
+            anyhow::bail!(
+                "Symlink im Memory-/Archivpfad wird sicherheitshalber abgelehnt: {}",
+                p.display()
+            );
+        }
+    }
+
+    let raw_content = std::fs::read_to_string(memory_path)
+        .with_context(|| format!("Memory-Datei konnte nicht gelesen werden: {}", memory_path.display()))?;
+    if let Some(expected) = expected_sha256
+        && !expected.trim().is_empty()
+    {
+        let actual = sha256_hex_str(&raw_content);
+        if !actual.eq_ignore_ascii_case(expected.trim()) {
+            anyhow::bail!(
+                "MEMORY-Datei wurde zwischenzeitlich geändert (Hash-Konflikt). Bitte Hygiene-Analyse neu laden."
+            );
+        }
+    }
+
+    let before_chars = raw_content.chars().count();
+    let lines: Vec<String> = raw_content.lines().map(str::to_string).collect();
+    let selected: BTreeSet<usize> = selected_line_indices
+        .iter()
+        .copied()
+        .filter(|&i| i < lines.len() && is_entry_line(&lines[i]))
+        .collect();
+
+    if selected.is_empty() {
+        let remaining_entries = entry_values(&lines).len();
+        return Ok(MemoryHygieneApplyResult {
+            archived_count: 0,
+            remaining_entries,
+            before_chars,
+            after_chars: before_chars,
+            saved_chars: 0,
+            saved_tokens: 0,
+            archive_path: archive_path.to_string_lossy().to_string(),
+            memory_path: memory_path.to_string_lossy().to_string(),
+        });
+    }
+
+    let mut archived_entries: Vec<String> = Vec::with_capacity(selected.len());
+    let mut kept_lines: Vec<String> = Vec::with_capacity(lines.len());
+    for (idx, line) in lines.into_iter().enumerate() {
+        if selected.contains(&idx) {
+            archived_entries.push(strip_bullet(&line).to_string());
+        } else {
+            kept_lines.push(line);
+        }
+    }
+
+    // Zuerst verlustfrei ins Archiv schreiben — erst wenn das Archiv sicher persistiert ist,
+    // wird die aktive Memory-Datei gekürzt.
+    // Audit #3: Nur `ErrorKind::NotFound` als neues leeres Archiv behandeln; jeder andere I/O-
+    // oder UTF-8-Fehler bricht fail-closed ab, damit ein bestehendes Archiv niemals überschrieben wird!
+    let mut archive_content = match std::fs::read_to_string(archive_path) {
+        Ok(existing) => existing,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            return Err(anyhow::Error::new(e).context(format!(
+                "Bestehendes Archiv {} konnte nicht gelesen werden (Abbruch zum Schutz vor Datenverlust)",
+                archive_path.display()
+            )));
+        }
+    };
+    if archive_content.trim().is_empty() {
+        archive_content = "# Gedächtnis-Archiv (MEMORY_ARCHIVE.md)\n\n<!-- Ausgelagerte historische oder abgelaufene Einträge — nicht automatisch im System-Prompt geladen. -->\n".to_string();
+    }
+    if !archive_content.ends_with('\n') {
+        archive_content.push('\n');
+    }
+    archive_content.push_str(&format!("\n## Archiviert {}\n\n", today.format("%Y-%m-%d")));
+    for entry in &archived_entries {
+        archive_content.push_str(&format!("{}\n", format_bullet(entry)));
+    }
+    write_memory_file_atomic_unlocked(archive_path, &archive_content)?;
+
+    let new_memory = render_lines(&kept_lines);
+    let after_chars = new_memory.chars().count();
+    write_memory_file_atomic_unlocked(memory_path, &new_memory)?;
+
+    let saved_chars = before_chars.saturating_sub(after_chars);
+    let saved_tokens = saved_chars.div_ceil(4);
+    let remaining_entries = entry_values(&kept_lines).len();
+
+    Ok(MemoryHygieneApplyResult {
+        archived_count: archived_entries.len(),
+        remaining_entries,
+        before_chars,
+        after_chars,
+        saved_chars,
+        saved_tokens,
+        archive_path: archive_path.to_string_lossy().to_string(),
+        memory_path: memory_path.to_string_lossy().to_string(),
+    })
 }
 
 #[cfg(test)]
@@ -1399,5 +1811,200 @@ mod tests {
             let name = entry.unwrap().file_name().to_string_lossy().to_string();
             assert!(!name.contains(".tmp."), "leftover temp file: {name}");
         }
+    }
+
+    #[test]
+    fn p2_state_kind_attaches_default_expiry_ttl_and_preserves_durable_facts() {
+        let tmp = TestTempDir::new("p2_state_ttl");
+        let resolve = |name: &str| tmp.path().join(name);
+
+        let r_state: Value = serde_json::from_str(&run_memory_tool(
+            &json!({
+                "action": "add",
+                "target": "memory",
+                "kind": "state",
+                "ttl_days": 7,
+                "content": "Aktuelle Migration laeuft fuer Modul OrderBo"
+            }),
+            resolve,
+            DEFAULT_MEMORY_CHAR_LIMIT,
+        ))
+        .unwrap();
+        assert_eq!(r_state["ok"], true);
+        let entry = r_state["entry"].as_str().unwrap();
+        assert!(
+            entry.contains("[expires:"),
+            "kind=state must attach automatic [expires:YYYY-MM-DD], got: {entry}"
+        );
+
+        let r_fact: Value = serde_json::from_str(&run_memory_tool(
+            &json!({
+                "action": "add",
+                "target": "memory",
+                "kind": "fact",
+                "content": "Datenbank: SQL Anywhere 17 Read-Only"
+            }),
+            resolve,
+            DEFAULT_MEMORY_CHAR_LIMIT,
+        ))
+        .unwrap();
+        assert_eq!(r_fact["ok"], true);
+        assert!(
+            !r_fact["entry"].as_str().unwrap().contains("[expires:"),
+            "kind=fact must not attach expiry TTL"
+        );
+    }
+
+    #[test]
+    fn p2_memory_hygiene_detects_candidates_and_archives_losslessly_with_sha_guard() {
+        let tmp = TestTempDir::new("p2_hygiene");
+        let mem_path = tmp.path().join("MEMORY.md");
+        let arch_path = tmp.path().join(MEMORY_ARCHIVE_FILENAME);
+        let content = "\
+# Langzeitgedächtnis (MEMORY.md)
+
+- Build-Profil: debug
+- Build-Profil: release
+- Datenbank: SQL Anywhere 17 Read-Only
+- Temporärer Build-Rest foo.dsd.pending offen
+- Bugfix-Hinweis in Datei Foo.cs Zeile 412 prüfen
+- Alte Session-Notiz [expires:2025-01-10]
+- Veralteter Check [updated:2025-01-01]
+";
+        std::fs::write(&mem_path, content).unwrap();
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+        let report = analyze_memory_hygiene(content, DEFAULT_MEMORY_CHAR_LIMIT, today);
+        assert_eq!(report.total_entries, 7);
+        assert!(report.needs_hygiene);
+
+        let cats: Vec<&str> = report
+            .candidates
+            .iter()
+            .map(|c| c.category.as_str())
+            .collect();
+        assert!(cats.contains(&"duplicate"), "expected duplicate candidate: {cats:?}");
+        assert!(cats.contains(&"ephemeral_state"), "expected ephemeral_state candidate: {cats:?}");
+        assert!(cats.contains(&"expired"), "expected expired candidate: {cats:?}");
+        assert!(cats.contains(&"stale_dated"), "expected stale_dated candidate: {cats:?}");
+        assert!(
+            !report
+                .candidates
+                .iter()
+                .any(|c| c.entry.contains("SQL Anywhere 17") || c.entry == "Build-Profil: release"),
+            "durable facts and newest Key:Value must NOT be marked for archive"
+        );
+
+        // Wrong expected_sha256 must fail closed without touching files.
+        let indices: Vec<usize> = report.candidates.iter().map(|c| c.line_index).collect();
+        assert!(
+            apply_memory_hygiene(&mem_path, &arch_path, &indices, Some("0000bad"), today).is_err(),
+            "hash mismatch must fail closed"
+        );
+        assert!(!arch_path.exists());
+
+        // Identical source and archive path must fail closed.
+        assert!(apply_memory_hygiene(&mem_path, &mem_path, &indices, None, today).is_err());
+
+        // Valid apply archives selected entries losslessly and shrinks MEMORY.md.
+        let res = apply_memory_hygiene(
+            &mem_path,
+            &arch_path,
+            &indices,
+            Some(&report.content_sha256),
+            today,
+        )
+        .expect("hygiene apply succeeds");
+        assert_eq!(res.archived_count, indices.len());
+        assert_eq!(res.remaining_entries, 2);
+        assert!(res.saved_chars > 0 && res.saved_tokens > 0);
+
+        let new_mem = std::fs::read_to_string(&mem_path).unwrap();
+        assert!(new_mem.contains("Build-Profil: release"));
+        assert!(new_mem.contains("SQL Anywhere 17 Read-Only"));
+        assert!(!new_mem.contains("foo.dsd.pending"));
+
+        let arch = std::fs::read_to_string(&arch_path).unwrap();
+        assert!(arch.contains("## Archiviert 2026-12-09"));
+        assert!(arch.contains("foo.dsd.pending"));
+        assert!(arch.contains("Build-Profil: debug"));
+        assert!(arch.contains("Alte Session-Notiz [expires:2025-01-10]"));
+    }
+
+    #[test]
+    fn p2_audit_fixes_timeline_word_boundary_expired_dedup_canonical_deadlock_and_archive_io() {
+        let tmp = TestTempDir::new("p2_audit_fixes");
+        let mem_path = tmp.path().join("MEMORY.md");
+        let arch_path = tmp.path().join(MEMORY_ARCHIVE_FILENAME);
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+
+        // Audit #9 & #14: "TimeLine 17", "Pipeline 3", "Baseline 2026", "Online 24/7" MUST NOT
+        // trigger ephemeral line-number detection; expired newer duplicate MUST NOT mark valid older fact duplicate.
+        let content = "\
+# Langzeitgedächtnis (MEMORY.md)
+
+- ERP: TimeLine 17 Produktiv
+- CI: Pipeline 3 Regel aktiv
+- Release: Baseline 2026 eingefroren
+- Dienst: Online 24/7 erreichbar
+- Build-Profil: release
+- Build-Profil: debug [expires:2025-01-01]
+- TimeLine ERP: Fix in line 42 prüfen
+";
+        std::fs::write(&mem_path, content).unwrap();
+        let report = analyze_memory_hygiene(content, DEFAULT_MEMORY_CHAR_LIMIT, today);
+        for durable in [
+            "TimeLine 17 Produktiv",
+            "Pipeline 3 Regel",
+            "Baseline 2026",
+            "Online 24/7",
+            "Build-Profil: release",
+        ] {
+            assert!(
+                !report.candidates.iter().any(|c| c.entry.contains(durable)),
+                "durable entry falsely flagged as hygiene candidate: {durable} -> {:?}",
+                report.candidates
+            );
+        }
+        assert!(
+            report
+                .candidates
+                .iter()
+                .any(|c| c.category == "ephemeral_state" && c.entry.contains("Fix in line 42")),
+            "real 'line 42' after 'TimeLine' must still be caught"
+        );
+        assert!(
+            report
+                .candidates
+                .iter()
+                .any(|c| c.category == "expired" && c.entry.contains("Build-Profil: debug")),
+            "expired entry must still be caught"
+        );
+
+        // Audit #2: Canonical path aliasing (dot-segment alias) MUST fail closed without self-deadlock!
+        let alias_path = tmp.path().join(".").join("MEMORY.md");
+        let indices: Vec<usize> = report.candidates.iter().map(|c| c.line_index).collect();
+        assert!(
+            apply_memory_hygiene(&mem_path, &alias_path, &indices, None, today).is_err(),
+            "canonical path alias must bail instead of self-deadlocking"
+        );
+
+        // Audit #3: Corrupted (non-UTF-8) existing MEMORY_ARCHIVE.md MUST fail closed without destroying it!
+        std::fs::write(&arch_path, [0xffu8, 0xfe, 0x00, 0x80]).unwrap();
+        assert!(
+            apply_memory_hygiene(
+                &mem_path,
+                &arch_path,
+                &indices,
+                Some(&report.content_sha256),
+                today
+            )
+            .is_err(),
+            "non-UTF-8 existing archive must fail closed to prevent silent data loss"
+        );
+        assert_eq!(
+            std::fs::read(&arch_path).unwrap(),
+            vec![0xffu8, 0xfe, 0x00, 0x80],
+            "existing archive bytes must remain untouched on read error"
+        );
     }
 }

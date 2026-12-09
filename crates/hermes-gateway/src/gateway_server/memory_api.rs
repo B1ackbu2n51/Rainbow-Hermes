@@ -4,7 +4,7 @@ use axum::{
     response::Json,
 };
 use serde_json::json;
-use super::types::{MemoryQuery, MemorySaveRequest};
+use super::types::{MemoryHygieneApplyRequest, MemoryQuery, MemorySaveRequest};
 
 impl GatewayServer {
     /// H-02: Reduziert einen Memory-Dateizugriff auf eine strenge Allowlist bekannter Persona-/Memory-Dateien.
@@ -14,8 +14,10 @@ impl GatewayServer {
             return None;
         }
         match trimmed {
-            "MEMORY.md" | "SOUL.md" | "USER.md" | "AGENTS.md" | "CLAUDE.md" | "TOOLS.md"
-            | "IDENTITY.md" | "HEARTBEAT.md" => Some(trimmed.to_string()),
+            "MEMORY.md" | "MEMORY_ARCHIVE.md" | "SOUL.md" | "USER.md" | "AGENTS.md"
+            | "CLAUDE.md" | "TOOLS.md" | "IDENTITY.md" | "HEARTBEAT.md" => {
+                Some(trimmed.to_string())
+            }
             _ => None,
         }
     }
@@ -25,6 +27,7 @@ impl GatewayServer {
             "SOUL.md" => "# Hermes — Agent Soul & Operational Directives\n\nDu bist Hermes, ein autonomer AI Coding Agent in 100% nativem Rust.".to_string(),
             "AGENTS.md" => "# Agent-Regeln (AGENTS.md)\n\n<!-- Definiere hier allgemeine Arbeitsanweisungen, Coding-Standards und Tool-Präferenzen für dieses Profil oder global. -->\n".to_string(),
             "USER.md" => "# Benutzerprofil (USER.md)\n\n<!-- Notiere hier dauerhafte Präferenzen, Name/Rolle, bevorzugte Sprache und Kontext über den Benutzer. -->\n".to_string(),
+            "MEMORY_ARCHIVE.md" => "# Gedächtnis-Archiv (MEMORY_ARCHIVE.md)\n\n<!-- Ausgelagerte historische oder abgelaufene Einträge — nicht automatisch im System-Prompt geladen. -->\n".to_string(),
             _ => "# Langzeitgedächtnis (MEMORY.md)\n\n- Projekt: Rusty Hermes ☤\n- Ziel: 100% Rust-Parität\n- Architektur: Axum Gateway + Embedded SPA + SQLite WAL".to_string(),
         }
     }
@@ -236,6 +239,147 @@ impl GatewayServer {
             "message": format!("{} erfolgreich gespeichert.", file),
             "paths": written
         }))
+    }
+
+    fn resolve_hygiene_memory_paths(
+        current_db: &hermes_state::StateDb,
+        raw_file: Option<&str>,
+    ) -> Result<(String, std::path::PathBuf, std::path::PathBuf), String> {
+        let target = raw_file.unwrap_or("MEMORY.md").trim();
+        let target_file = match target {
+            "MEMORY.md" | "USER.md" => target.to_string(),
+            _ => {
+                return Err(
+                    "Memory-Hygiene unterstützt ausschließlich 'MEMORY.md' oder 'USER.md'."
+                        .to_string(),
+                );
+            }
+        };
+        let memory_path = if let Some(prof_path) = current_db.profile_file(&target_file) {
+            prof_path
+        } else {
+            let dirs = Self::global_memory_dirs();
+            dirs.iter()
+                .map(|d| d.join(&target_file))
+                .find(|p| p.is_file())
+                .or_else(|| dirs.first().map(|d| d.join(&target_file)))
+                .unwrap_or_else(|| std::path::PathBuf::from(&target_file))
+        };
+        let archive_path = memory_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join(hermes_tools::memory::MEMORY_ARCHIVE_FILENAME);
+        Ok((target_file, memory_path, archive_path))
+    }
+
+    pub(super) async fn memory_hygiene_get_handler(
+        State(state): State<AppState>,
+        Query(query): Query<MemoryQuery>,
+    ) -> Json<serde_json::Value> {
+        let current_db = state.db.current();
+        let active_profile = current_db.profile_name();
+        let (target_file, memory_path, archive_path) =
+            match Self::resolve_hygiene_memory_paths(&current_db, query.file.as_deref()) {
+                Ok(v) => v,
+                Err(e) => return Json(json!({ "ok": false, "error": e })),
+            };
+        let char_limit: usize = current_db
+            .get_config("memory.memory_char_limit")
+            .ok()
+            .flatten()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| *n >= 256)
+            .unwrap_or(hermes_tools::memory::DEFAULT_MEMORY_CHAR_LIMIT);
+        if std::fs::symlink_metadata(&memory_path)
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Json(json!({
+                "ok": false,
+                "error": "Symlink im Memory-Pfad wird sicherheitshalber abgelehnt.",
+            }));
+        }
+        let content = std::fs::read_to_string(&memory_path).unwrap_or_default();
+        let report = hermes_tools::memory::analyze_memory_hygiene(
+            &content,
+            char_limit,
+            chrono::Utc::now().date_naive(),
+        );
+        Json(json!({
+            "ok": true,
+            "file": target_file,
+            "profile": active_profile,
+            "exists": memory_path.is_file(),
+            "path": memory_path.to_string_lossy().to_string(),
+            "archive_path": archive_path.to_string_lossy().to_string(),
+            "archive_exists": archive_path.is_file(),
+            "report": report,
+        }))
+    }
+
+    pub(super) async fn memory_hygiene_apply_handler(
+        State(state): State<AppState>,
+        Json(req): Json<MemoryHygieneApplyRequest>,
+    ) -> Json<serde_json::Value> {
+        let current_db = state.db.current();
+        let active_profile = current_db.profile_name();
+        let (target_file, memory_path, archive_path) =
+            match Self::resolve_hygiene_memory_paths(&current_db, req.file.as_deref()) {
+                Ok(v) => v,
+                Err(e) => return Json(json!({ "ok": false, "error": e })),
+            };
+        if !memory_path.is_file() {
+            return Json(json!({
+                "ok": false,
+                "error": format!("Datei '{}' existiert im aktiven Profil '{}' nicht.", target_file, active_profile),
+            }));
+        }
+        // Audit #13: Optimistic-Concurrency-Hash Pflicht bei HTTP-Apply (verhindert Stale-Index-Archivierung).
+        let Some(expected_sha) = req
+            .expected_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Json(json!({
+                "ok": false,
+                "error": "expected_sha256 ist für /api/memory/hygiene/apply erforderlich (bitte Hygiene-Analyse zuerst laden).",
+            }));
+        };
+        match hermes_tools::memory::apply_memory_hygiene(
+            &memory_path,
+            &archive_path,
+            &req.line_indices,
+            Some(expected_sha),
+            chrono::Utc::now().date_naive(),
+        ) {
+            Ok(result) => {
+                let _ = current_db.record_audit_event(
+                    None,
+                    "memory",
+                    "hygiene_archived",
+                    Some("memory"),
+                    Some("mutating"),
+                    &format!(
+                        "{} Einträge aus {} nach {} archiviert (-{} Zeichen / ~{} Tokens)",
+                        result.archived_count,
+                        target_file,
+                        hermes_tools::memory::MEMORY_ARCHIVE_FILENAME,
+                        result.saved_chars,
+                        result.saved_tokens
+                    ),
+                );
+                Json(json!({
+                    "ok": true,
+                    "file": target_file,
+                    "profile": active_profile,
+                    "result": result,
+                }))
+            }
+            Err(e) => Json(json!({
+                "ok": false,
+                "error": e.to_string(),
+            })),
+        }
     }
 
 }

@@ -1084,6 +1084,18 @@ pub(crate) enum MemoryAction {
         #[arg(default_value = "memory")]
         file: String,
     },
+    /// Memory-Hygiene prüfen und abgelaufene/temporäre/doppelte Einträge verlustfrei nach MEMORY_ARCHIVE.md archivieren (Default: Dry-Run)
+    Curate {
+        /// Änderungen tatsächlich anwenden und nach MEMORY_ARCHIVE.md archivieren (ohne Flag: nur Vorschau)
+        #[arg(long)]
+        apply: bool,
+        /// Maschinenlesbare JSON-Ausgabe
+        #[arg(long)]
+        json: bool,
+        /// Zieldatei: memory (MEMORY.md) oder user (USER.md)
+        #[arg(long, default_value = "memory")]
+        file: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1259,25 +1271,43 @@ fn launch_desktop_process() -> Result<()> {
 
 /// Kandidaten-Pfade für SOUL.md / MEMORY.md (Env, Exe-Verzeichnis, Standard-Orte).
 fn resolve_memory_file(file: &str) -> Option<std::path::PathBuf> {
-    let fname = if file.eq_ignore_ascii_case("soul") {
+    let fname = if file.eq_ignore_ascii_case("soul") || file.eq_ignore_ascii_case("soul.md") {
         "SOUL.md"
+    } else if file.eq_ignore_ascii_case("user") || file.eq_ignore_ascii_case("user.md") {
+        "USER.md"
+    } else if file.eq_ignore_ascii_case("archive")
+        || file.eq_ignore_ascii_case("memory_archive")
+        || file.eq_ignore_ascii_case("memory_archive.md")
+    {
+        hermes_tools::memory::MEMORY_ARCHIVE_FILENAME
     } else {
         "MEMORY.md"
     };
-    // Aktives Profil: profiles/<active>/<file> hat Vorrang vor allen globalen Kandidaten
-    // (sonst würde z. B. eine SOUL.md im CWD den Profile-Switch aushebeln).
-    if let Some(p) = hermes_state::StateDb::active_profile_file(fname)
-        && p.exists()
-    {
-        return Some(p);
+    // Aktives benanntes Profil: profiles/<active>/<file> hat strengen Vorrang.
+    // Audit #4: Für profil-isolierte Gedächtnisdateien (`MEMORY.md`, `USER.md`, `MEMORY_ARCHIVE.md`)
+    // darf bei aktivem benanntem Profil NIEMALS still auf CWD oder Default-Profil zurückgefallen werden!
+    if let Some(p) = hermes_state::StateDb::active_profile_file(fname) {
+        if matches!(
+            fname,
+            "MEMORY.md" | "USER.md" | hermes_tools::memory::MEMORY_ARCHIVE_FILENAME
+        ) {
+            return p.exists().then_some(p);
+        }
+        if p.exists() {
+            return Some(p);
+        }
     }
-    let env_var = if file.eq_ignore_ascii_case("soul") {
+    let env_var = if fname == "SOUL.md" {
         "HERMES_SOUL_PATH"
-    } else {
+    } else if fname == "MEMORY.md" {
         "HERMES_MEMORY_PATH"
+    } else {
+        ""
     };
     let mut candidates: Vec<std::path::PathBuf> = vec![std::path::PathBuf::from(fname)];
-    if let Ok(v) = std::env::var(env_var) {
+    if !env_var.is_empty()
+        && let Ok(v) = std::env::var(env_var)
+    {
         candidates.push(std::path::PathBuf::from(v));
     }
     // Aktives Profil: profiles/<active>/<file> vor den globalen Kandidaten.
@@ -2040,6 +2070,100 @@ pub(crate) fn cmd_memory(action: MemoryAction) -> Result<()> {
                 format!("Keine {}-Datei zum Löschen gefunden.", file).yellow()
             ),
         },
+        MemoryAction::Curate { apply, json: as_json, file } => {
+            let norm_file = file.trim().to_ascii_lowercase();
+            let (resolve_key, fname) = match norm_file.as_str() {
+                "memory" | "memory.md" => ("memory", "MEMORY.md"),
+                "user" | "user.md" => ("user", "USER.md"),
+                _ => {
+                    anyhow::bail!(
+                        "Ungültige Zieldatei '{}' für `memory curate` (erlaubt: memory | user).",
+                        file
+                    );
+                }
+            };
+            let Some(path) = resolve_memory_file(resolve_key).filter(|p| p.is_file()) else {
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::json!({ "ok": false, "error": format!("Keine {fname}-Datei gefunden.") })
+                    );
+                } else {
+                    println!("{}", format!("Keine {fname}-Datei gefunden.").yellow());
+                }
+                return Ok(());
+            };
+            let content = std::fs::read_to_string(&path)?;
+            let today = chrono::Utc::now().date_naive();
+            let report = hermes_tools::memory::analyze_memory_hygiene(
+                &content,
+                hermes_tools::memory::DEFAULT_MEMORY_CHAR_LIMIT,
+                today,
+            );
+            let archive_path = path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join(hermes_tools::memory::MEMORY_ARCHIVE_FILENAME);
+            if apply {
+                let indices: Vec<usize> = report.candidates.iter().map(|c| c.line_index).collect();
+                let res = hermes_tools::memory::apply_memory_hygiene(
+                    &path,
+                    &archive_path,
+                    &indices,
+                    Some(&report.content_sha256),
+                    today,
+                )?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!(
+                        "{} {} Einträge aus {} nach {} archiviert (-{} Zeichen / ~{} Tokens, {} verbleibend).",
+                        "✔".green(),
+                        res.archived_count,
+                        path.display(),
+                        archive_path.display(),
+                        res.saved_chars,
+                        res.saved_tokens,
+                        res.remaining_entries
+                    );
+                }
+            } else if as_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "{} {} ({} Einträge · {} / {} Zeichen · ~{} Tokens)",
+                    "🧹 Memory-Hygiene (Dry-Run):".bold(),
+                    path.display(),
+                    report.total_entries,
+                    report.chars,
+                    report.char_limit,
+                    report.estimated_tokens
+                );
+                if report.candidates.is_empty() {
+                    println!("{}", "✔ Keine abgelaufenen, doppelten oder temporären Archiv-Kandidaten gefunden.".green());
+                } else {
+                    println!(
+                        "Gefundene Archiv-Kandidaten: {} (Einsparpotenzial: -{} Zeichen / ~{} Tokens):",
+                        report.candidates.len(),
+                        report.potential_saved_chars,
+                        report.potential_saved_tokens
+                    );
+                    for c in &report.candidates {
+                        println!(
+                            "  [Z.{} · {}] {} — {}",
+                            c.line_index + 1,
+                            c.category.yellow(),
+                            c.entry,
+                            c.reason.dimmed()
+                        );
+                    }
+                    println!(
+                        "\nAusführen & verlustfrei nach {} archivieren mit:\n  rusty_hermes memory curate --apply",
+                        archive_path.display()
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }

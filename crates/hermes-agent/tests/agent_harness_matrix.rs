@@ -164,7 +164,14 @@ fn a01_21_toolset_disabled() {
 
 #[test]
 fn a01_22_sandbox_project() {
-    assert!(is_tool_failure("tool", "Datei außerhalb des Projektordners blockiert"), "summary={:?} out={:?}", "tool", "Datei außerhalb des Projektordners blockiert");
+    assert!(
+        is_tool_failure("tool", "Lesezugriff außerhalb des Projektordners blockiert"),
+        "read sandbox block must be detected as failure"
+    );
+    assert!(
+        is_tool_failure("tool", "Schreibzugriff außerhalb des Projektordners blockiert"),
+        "write sandbox block must be detected as failure"
+    );
 }
 
 #[test]

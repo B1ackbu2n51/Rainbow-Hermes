@@ -4800,4 +4800,52 @@ function loadController(ctx, filename) {
     assert.match(cssSrc, /body\.theme-light \.session-subagent-toggle\s*\{/);
 }
 
+// ============================================================================
+// P1–P4: Toolset Presets, Memory Hygiene UI, Prompt-Budget Popover & Gatekeeper
+// ============================================================================
+{
+    // P3: renderPromptBudgetHtml escapes XSS and renders stacked bar + 1-click jumps + top toolsets
+    const smCtx = vm.createContext({ window: {}, console, Date, Math, Number, String, Array, Object, Map, Set, Boolean, isFinite, NumberFormat: Intl.NumberFormat });
+    smCtx.window = smCtx;
+    vm.runInContext(fs.readFileSync(path.join(jsDir, 'status-metrics.js'), 'utf8'), smCtx);
+    const budgetHtml = smCtx.HermesStatusMetrics.renderPromptBudgetHtml({
+        profile: '<img src=x onerror=alert(1)>',
+        total_estimated_tokens: 14200,
+        sections: [
+            { id: 'tool_schemas', label: 'Tool-Schemas', estimated_tokens: 8000, pct: 56.3, detail: '22 aktive Tools', jump_tab: 'toolsets', color: '#38bdf8' },
+            { id: 'memory', label: 'MEMORY.md', estimated_tokens: 1200, pct: 999, detail: '12 Einträge', jump_tab: 'memory', color: 'red; background-image: url(evil)' },
+        ],
+        top_toolsets: [
+            { id: 'kanban', tool_count: 15, estimated_tokens: 2800 },
+            { id: 'desktop_ui', tool_count: 10, estimated_tokens: 1900 },
+        ],
+    });
+    assert.doesNotMatch(budgetHtml, /<img src=x onerror/);
+    assert.doesNotMatch(budgetHtml, /background-image/i);
+    assert.doesNotMatch(budgetHtml, /width:999%/);
+    assert.match(budgetHtml, /&lt;img src=x onerror=alert\(1\)&gt;/);
+    assert.match(budgetHtml, /background:var\(--accent\)/);
+    assert.match(budgetHtml, /Toolsets →/);
+    assert.match(budgetHtml, /Memory →/);
+    assert.match(budgetHtml, /kanban \(15/);
+    assert.match(budgetHtml, /data-on-click="window\.HermesStatusMetrics\.jumpToCapabilitiesTab/);
+
+    // P1: capabilities-panel exports applyToolsetPreset
+    const capSrc = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'capabilities-panel.js'), 'utf8');
+    assert.match(capSrc, /applyToolsetPreset/);
+    assert.match(capSrc, /\/api\/toolsets\/preset/);
+
+    // P2: app-panels includes MEMORY_ARCHIVE.md and memory hygiene diff preview
+    const panelsSrc = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'app-panels.js'), 'utf8');
+    assert.match(panelsSrc, /MEMORY_ARCHIVE\.md/);
+    assert.match(panelsSrc, /\/api\/memory\/hygiene\/apply/);
+
+    // P4.1: permissions.prompt_gatekeeper_mode registered in settings-panel + DE/EN i18n-settings
+    const settingsSrc = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'settings-panel.js'), 'utf8');
+    const i18nSetSrc = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'i18n-settings.js'), 'utf8');
+    assert.match(settingsSrc, /permissions\.prompt_gatekeeper_mode/);
+    assert.match(i18nSetSrc, /'permissions\.prompt_gatekeeper_mode': \{ label: 'Chat-Rückfrage-Verhalten/);
+    assert.match(i18nSetSrc, /'permissions\.prompt_gatekeeper_mode': \{ label: 'Chat Confirmation Behavior/);
+}
+
 console.log('ui_controllers_test.mjs: all assertions passed');

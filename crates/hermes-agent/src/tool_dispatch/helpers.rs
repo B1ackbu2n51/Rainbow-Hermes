@@ -65,6 +65,7 @@ pub fn is_approval_denial_output(out: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PermissionBlockKind {
     LiveHostDisabled,
+    HostToolInLinuxSandbox,
     StrictSandboxBackend,
     PathOrWorkspace,
     ManualApprovalRequired,
@@ -77,6 +78,7 @@ impl PermissionBlockKind {
     pub fn key(self) -> &'static str {
         match self {
             Self::LiveHostDisabled => "live_host_disabled",
+            Self::HostToolInLinuxSandbox => "host_tool_in_linux_sandbox",
             Self::StrictSandboxBackend => "strict_sandbox_backend",
             Self::PathOrWorkspace => "path_or_workspace",
             Self::ManualApprovalRequired => "manual_approval_required",
@@ -89,6 +91,7 @@ impl PermissionBlockKind {
     pub fn label_de(self) -> &'static str {
         match self {
             Self::LiveHostDisabled => "Live-PC-Zugriff nicht freigeschaltet",
+            Self::HostToolInLinuxSandbox => "Windows-Host-Tool in Linux-Sandbox erkannt",
             Self::StrictSandboxBackend => "Sandbox-Isolation (RH-001/RH-007 Strict-Profil)",
             Self::PathOrWorkspace => "Pfad-/Workspace-Berechtigung",
             Self::ManualApprovalRequired => "Manuelle Freigabe erforderlich",
@@ -97,6 +100,259 @@ impl PermissionBlockKind {
             Self::DestructiveOrCredential => "Destruktiver Befehl / Credential-Schutz",
         }
     }
+}
+
+/// P4.3-D: Ergebnis der automatischen Vorab-Erkennung eines eindeutigen Windows-Host-Tools
+/// innerhalb einer Linux-Sandbox (`wsl_bwrap`, `docker`, `podman`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostOnlyCommandMatch {
+    pub matched_signature: String,
+    pub reason: String,
+}
+
+/// Extrahiert nur unquotierte Befehls-Tokens in echter Befehlsposition (Start des Kommandos
+/// oder direkt nach unquotiertem `;`, `|`, `||`, `&&`, `&`, `(`, `` ` ``, `$(` bzw. nach
+/// Wrapper-Kommandos wie `env`/`sudo`/`nice`/`nohup`/`timeout`/`command`/`exec`/`time`).
+/// Verhindert False Positives auf Suchmuster/Argumente wie `rg "msbuild" src/` oder `git grep powershell`.
+fn extract_command_position_words_lower(cmd: &str) -> Vec<String> {
+    const WRAPPERS: &[&str] = &[
+        "env", "sudo", "nice", "nohup", "timeout", "command", "exec", "time", "&", ".",
+    ];
+    let mut out = Vec::new();
+    let chars: Vec<char> = cmd.chars().collect();
+    let n = chars.len();
+    let mut i = 0usize;
+    let mut at_cmd_pos = true;
+
+    while i < n {
+        let ch = chars[i];
+        if ch.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Shell-Trenner setzen Befehlsposition zurück
+        if matches!(ch, ';' | '|' | '&' | '(' | ')' | '`') {
+            at_cmd_pos = true;
+            i += 1;
+            continue;
+        }
+        if ch == '$' && i + 1 < n && chars[i + 1] == '(' {
+            at_cmd_pos = true;
+            i += 2;
+            continue;
+        }
+        // Ein einzelnes Token (inkl. eventueller Anführungszeichen) einlesen
+        let mut tok = String::new();
+        let mut was_quoted = false;
+        while i < n {
+            let c = chars[i];
+            if c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '`') {
+                break;
+            }
+            if c == '\'' {
+                was_quoted = true;
+                i += 1;
+                while i < n && chars[i] != '\'' {
+                    tok.push(chars[i]);
+                    i += 1;
+                }
+                if i < n {
+                    i += 1;
+                }
+            } else if c == '"' {
+                was_quoted = true;
+                i += 1;
+                while i < n && chars[i] != '"' {
+                    if chars[i] == '\\' && i + 1 < n && matches!(chars[i + 1], '"' | '\\') {
+                        i += 1;
+                    }
+                    tok.push(chars[i]);
+                    i += 1;
+                }
+                if i < n {
+                    i += 1;
+                }
+            } else {
+                tok.push(c);
+                i += 1;
+            }
+        }
+        if !at_cmd_pos || tok.is_empty() {
+            continue;
+        }
+        let lower = tok.to_ascii_lowercase();
+        // `FOO=bar cmd` Env-Zuweisungen vor dem eigentlichen Befehl überspringen
+        if !was_quoted && lower.contains('=') && !lower.starts_with('=') && !lower.contains('\\') && !lower.contains('/') {
+            continue;
+        }
+        // PowerShell Call-Operator `& "C:\...\msbuild.exe"` erlaubt explizit gequoteten Exe-Pfad in Befehlsposition
+        if !was_quoted && WRAPPERS.contains(&lower.as_str()) {
+            continue;
+        }
+        // Flag-Argumente von Wrappern wie `timeout 30` oder `env -u FOO` überspringen wir nicht endlos:
+        // nach dem ersten echten Command-Token verlassen wir `at_cmd_pos`.
+        out.push(lower);
+        at_cmd_pos = false;
+    }
+    out
+}
+
+fn find_unquoted_windows_drive_prefix(cmd: &str) -> Option<char> {
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single
+            && !in_double
+            && i + 2 < chars.len()
+            && c.is_ascii_alphabetic()
+            && chars[i + 1] == ':'
+            && chars[i + 2] == '\\'
+            && (i == 0 || !chars[i - 1].is_ascii_alphanumeric())
+        {
+            return Some(c.to_ascii_uppercase());
+        }
+        i += 1;
+    }
+    None
+}
+
+fn basename_lower(token: &str) -> &str {
+    token
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(token)
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')'))
+}
+
+/// P4.3-D: Erkennt eindeutige Windows-Host-only-Befehle (MSBuild, SQL Anywhere `dbisql`,
+/// PowerShell-Cmdlets, native Windows-EXEs oder nicht gemountete Windows-Laufwerkspfade im
+/// Container), BEVOR ein absehbar scheiternder Linux-Sandbox-Prozess gestartet wird.
+///
+/// Sicherheits-Invariante: Führt NIEMALS selbst aus — löst nur entweder die verpflichtende
+/// rote 1-Shot-Freigabe (wenn 1-Shot aktiviert ist) oder sofort die P4.2-Block-Karte aus.
+pub fn detect_windows_host_only_command(
+    cmd: &str,
+    sandbox_backend: &str,
+    host_os: &str,
+) -> Option<HostOnlyCommandMatch> {
+    if !host_os.eq_ignore_ascii_case("windows") {
+        return None;
+    }
+    let backend = sandbox_backend.trim().to_ascii_lowercase();
+    // Audit #5: Auch den Bindestrich-Alias `"wsl-bwrap"` (wie in SandboxBackend::from_configs) erkennen.
+    if !matches!(backend.as_str(), "wsl_bwrap" | "wsl-bwrap" | "docker" | "podman") {
+        return None;
+    }
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    const WINDOWS_HOST_BINS: &[(&str, &str)] = &[
+        ("msbuild", "MSBuild ist ein natives Windows-.NET-Buildtool"),
+        ("msbuild.exe", "MSBuild ist ein natives Windows-.NET-Buildtool"),
+        ("devenv", "Visual Studio (`devenv`) existiert nur auf dem Windows-Host"),
+        ("devenv.exe", "Visual Studio (`devenv.exe`) existiert nur auf dem Windows-Host"),
+        ("csc.exe", "Windows C#-Compiler (`csc.exe`) existiert nur auf dem Windows-Host"),
+        ("vstest.console", "Visual Studio Test Runner existiert nur auf dem Windows-Host"),
+        ("vstest.console.exe", "Visual Studio Test Runner existiert nur auf dem Windows-Host"),
+        ("nuget.exe", "Windows `nuget.exe` existiert nur auf dem Windows-Host"),
+        ("dbisql", "SQL Anywhere `dbisql` läuft auf dem Windows-Host"),
+        ("dbisql.exe", "SQL Anywhere `dbisql.exe` läuft auf dem Windows-Host"),
+        ("dbisqlc", "SQL Anywhere `dbisqlc` läuft auf dem Windows-Host"),
+        ("dbisqlc.exe", "SQL Anywhere `dbisqlc.exe` läuft auf dem Windows-Host"),
+        ("dbeng17", "SQL Anywhere Engine läuft auf dem Windows-Host"),
+        ("dbsrv17", "SQL Anywhere Server läuft auf dem Windows-Host"),
+        ("sqlcmd", "SQL Server `sqlcmd` läuft auf dem Windows-Host"),
+        ("sqlcmd.exe", "SQL Server `sqlcmd.exe` läuft auf dem Windows-Host"),
+        ("powershell", "Windows PowerShell ist in der Linux-Sandbox nicht verfügbar"),
+        ("powershell.exe", "Windows PowerShell ist in der Linux-Sandbox nicht verfügbar"),
+        ("pwsh.exe", "Windows PowerShell (`pwsh.exe`) ist in der Linux-Sandbox nicht verfügbar"),
+        ("cmd.exe", "Windows `cmd.exe` ist in der Linux-Sandbox nicht verfügbar"),
+        ("reg.exe", "Windows Registry (`reg.exe`) existiert nur auf dem Windows-Host"),
+        ("sc.exe", "Windows Service Control (`sc.exe`) existiert nur auf dem Windows-Host"),
+        ("netsh", "Windows `netsh` existiert nur auf dem Windows-Host"),
+        ("netsh.exe", "Windows `netsh.exe` existiert nur auf dem Windows-Host"),
+        ("winget", "Windows `winget` existiert nur auf dem Windows-Host"),
+        ("winget.exe", "Windows `winget.exe` existiert nur auf dem Windows-Host"),
+        ("choco", "Windows Chocolatey (`choco`) existiert nur auf dem Windows-Host"),
+        ("choco.exe", "Windows Chocolatey (`choco.exe`) existiert nur auf dem Windows-Host"),
+    ];
+
+    const POWERSHELL_CMDLETS: &[&str] = &[
+        "get-childitem",
+        "select-string",
+        "get-content",
+        "set-content",
+        "add-content",
+        "get-process",
+        "get-service",
+        "test-path",
+        "invoke-restmethod",
+        "invoke-webrequest",
+        "where-object",
+        "foreach-object",
+        "format-table",
+        "measure-object",
+        "get-item",
+        "get-itemproperty",
+        "copy-item",
+        "remove-item",
+        "new-item",
+        "out-file",
+        "convertto-json",
+        "convertfrom-json",
+        "select-object",
+        "sort-object",
+    ];
+
+    let words = extract_command_position_words_lower(trimmed);
+    for raw_tok in &words {
+        let base = basename_lower(raw_tok);
+        for (bin, reason) in WINDOWS_HOST_BINS {
+            if base == *bin {
+                return Some(HostOnlyCommandMatch {
+                    matched_signature: (*bin).to_string(),
+                    reason: (*reason).to_string(),
+                });
+            }
+        }
+        if POWERSHELL_CMDLETS.contains(&base) {
+            return Some(HostOnlyCommandMatch {
+                matched_signature: base.to_string(),
+                reason: format!(
+                    "PowerShell-Cmdlet `{base}` ist in der Linux-Sandbox (`{backend}`) nicht verfügbar"
+                ),
+            });
+        }
+    }
+
+    // In Docker/Podman existieren keine unquotierten Windows-Laufwerkspfade (`C:\...`, `D:\...`).
+    if matches!(backend.as_str(), "docker" | "podman")
+        && let Some(drive) = find_unquoted_windows_drive_prefix(trimmed)
+    {
+        return Some(HostOnlyCommandMatch {
+            matched_signature: format!("{drive}:\\"),
+            reason: format!(
+                "Windows-Laufwerkspfad `{drive}:\\...` existiert im Linux-Container (`{backend}`) nicht (nur `/workspace` ist gemountet)"
+            ),
+        });
+    }
+
+    None
 }
 
 fn starts_with_line_numbered_output(s: &str) -> bool {
@@ -195,6 +451,9 @@ pub fn classify_permission_block(tool_name: &str, out: &str) -> Option<Permissio
         s.len() <= 2000 && !s.contains("\n\n") && !looks_like_line_numbered_source(s);
     if !has_genuine_prefix && !is_concise_error_envelope {
         return None;
+    }
+    if lower.contains("windows-host-tool in linux-sandbox erkannt") {
+        return Some(PermissionBlockKind::HostToolInLinuxSandbox);
     }
     if lower.contains("live-pc-anfragen")
         || (lower.contains("execution_target") && lower.contains("live_host") && lower.contains("nicht aktiviert"))
@@ -1733,6 +1992,148 @@ guardrails.rs:1592: permissions.blocked_paths";
 
         crate::delegation::clear_child_session_overrides(&child_sid);
         let _ = std::fs::remove_dir_all(&parent_dir);
+    }
+
+    #[test]
+    fn p43d_detect_windows_host_only_command_and_permission_classification() {
+        // Windows + docker / wsl_bwrap catches unambiguous Windows host binaries & cmdlets
+        let m1 = detect_windows_host_only_command(
+            "msbuild /p:Configuration=Release MyApp.sln",
+            "docker",
+            "windows",
+        )
+        .expect("msbuild must be detected");
+        assert_eq!(m1.matched_signature, "msbuild");
+
+        let m2 = detect_windows_host_only_command(
+            "dbisql -c 'UID=ro' -nogui query.sql",
+            "wsl_bwrap",
+            "windows",
+        )
+        .expect("dbisql must be detected");
+        assert_eq!(m2.matched_signature, "dbisql");
+
+        let m3 = detect_windows_host_only_command(
+            "Get-ChildItem -Path src -Recurse",
+            "docker",
+            "windows",
+        )
+        .expect("PowerShell cmdlet must be detected");
+        assert_eq!(m3.matched_signature, "get-childitem");
+
+        let m4 = detect_windows_host_only_command(
+            "ls D:\\mycode\\TLCustom",
+            "docker",
+            "windows",
+        )
+        .expect("Windows drive letter in docker must be detected");
+        assert_eq!(m4.matched_signature, "D:\\");
+
+        // Zero false positives on normal Linux/POSIX commands (incl. quoted args mentioning Windows tools!)
+        for linux_cmd in [
+            "ls -la /workspace",
+            "python3 scripts/check.py",
+            "cargo test --workspace",
+            "git status --short",
+            "rg -n fn src/",
+            "bash -c 'echo ok'",
+            "rg \"msbuild\" src/",
+            "git grep powershell",
+            "git log --grep=dbisql -n 5",
+            "echo 'C:\\temp\\test.txt'",
+        ] {
+            assert!(
+                detect_windows_host_only_command(linux_cmd, "docker", "windows").is_none(),
+                "false positive on POSIX command: {linux_cmd}"
+            );
+            assert!(
+                detect_windows_host_only_command(linux_cmd, "wsl_bwrap", "windows").is_none(),
+                "false positive on POSIX command in wsl_bwrap: {linux_cmd}"
+            );
+            assert!(
+                detect_windows_host_only_command(linux_cmd, "wsl-bwrap", "windows").is_none(),
+                "false positive on POSIX command in wsl-bwrap: {linux_cmd}"
+            );
+        }
+
+        // Audit #5: Hyphenated wsl-bwrap alias + wrapper/chained command positions DO match
+        assert_eq!(
+            detect_windows_host_only_command("FOO=1 msbuild MyApp.sln", "wsl-bwrap", "windows")
+                .map(|m| m.matched_signature),
+            Some("msbuild".to_string())
+        );
+        assert_eq!(
+            detect_windows_host_only_command("echo hi && dbisql -nogui test.sql", "docker", "windows")
+                .map(|m| m.matched_signature),
+            Some("dbisql".to_string())
+        );
+        assert_eq!(
+            detect_windows_host_only_command(
+                "& \"C:\\Program Files\\MSBuild\\msbuild.exe\" App.sln",
+                "wsl_bwrap",
+                "windows"
+            )
+            .map(|m| m.matched_signature),
+            Some("msbuild.exe".to_string())
+        );
+
+        // Inactive on Linux host or native Windows `os` backend
+        assert!(detect_windows_host_only_command("msbuild App.sln", "os", "windows").is_none());
+        assert!(detect_windows_host_only_command("msbuild App.sln", "docker", "linux").is_none());
+
+        // Permission classifier maps the fast-fail message cleanly to HostToolInLinuxSandbox
+        let msg = "Aktion blockiert (Windows-Host-Tool in Linux-Sandbox erkannt: 'msbuild'): MSBuild ist ein natives Windows-.NET-Buildtool.";
+        assert_eq!(
+            classify_permission_block("terminal_exec", msg),
+            Some(PermissionBlockKind::HostToolInLinuxSandbox)
+        );
+    }
+
+    #[tokio::test]
+    async fn p43d_blocked_paths_and_destructive_guards_take_precedence_over_host_tool_detection() {
+        let dir = std::env::temp_dir().join(format!(
+            "hermes_p43d_guard_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = std::sync::Arc::new(
+            hermes_state::StateDb::open(dir.join("hermes.db")).unwrap(),
+        );
+        db.set_config("permissions.sandbox_backend", "docker").unwrap();
+        let sid = format!("sess_p43d_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        db.create_session(&sid, "test", None).unwrap();
+
+        let mut allowed = std::collections::HashSet::new();
+        allowed.insert("terminal_exec".to_string());
+        let guardrails = hermes_tools::GuardrailConfig {
+            project_dir: Some(dir.display().to_string()),
+            ..Default::default()
+        };
+
+        // A command referencing ~/.ssh via powershell MUST hit blocked_paths first — NEVER host-tool shortcut!
+        let (_, out) = execute_tool_guarded(
+            "terminal_exec",
+            &serde_json::json!({ "cmd": "Get-Content ~/.ssh/id_rsa" }).to_string(),
+            &allowed,
+            10_000,
+            "auto",
+            &db,
+            &sid,
+            false,
+            10,
+            &guardrails,
+        )
+        .await;
+        assert!(
+            out.contains("blocked_paths") || out.contains("gesperrt"),
+            "blocked_paths must take strict precedence over P4.3-D host tool detection, got: {out}"
+        );
+        assert!(
+            !out.contains("Windows-Host-Tool in Linux-Sandbox erkannt"),
+            "must NOT classify blocked_paths violation as host tool shortcut: {out}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

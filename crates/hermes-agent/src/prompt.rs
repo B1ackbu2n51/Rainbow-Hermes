@@ -472,9 +472,450 @@ impl AgentLoop {
             );
         }
 
+        // P4.1-A + P4.1-B: Gatekeeper-Rollenaufteilung (konfigurierbar + automatische Kopplung an
+        // aktiven Freigabemodus & Session-Interaktivität; externe/Headless-Gateway-Sessions erhalten
+        // über `_turn.interactive_ui=false` korrekt `"chat_first"` statt `"delegate_to_ui"`).
+        let has_interactive_ui = match cfg_map.get("_turn.interactive_ui").map(|s| s.trim()) {
+            Some("true" | "1") => true,
+            Some("false" | "0") => false,
+            _ => crate::turn_runtime::has_live_ui_event_hook(),
+        };
+        let eff_gatekeeper = resolve_prompt_gatekeeper_mode(&cfg_map, has_interactive_ui);
+        if let Some(gk_block) = format_prompt_gatekeeper_directive(eff_gatekeeper) {
+            soul.push_str(gk_block);
+        }
+
         soul
     }
 
+    /// P3: Analysiert das exakte Turn-1-Prompt-Budget (System-Prompt-Blöcke + aktive Skills +
+    /// ausgewählte Tool-Schemas nach Toolset-Familie + optionale MCP-Tools) rein lesend.
+    pub fn analyze_prompt_budget(
+        &self,
+        platform: Option<&str>,
+        mcp_tools: &[serde_json::Value],
+    ) -> PromptBudgetBreakdown {
+        // Audit #11: StateDb einmalig pinnen, damit Profilwechsel während der Analyse keine
+        // gemischten Kennzahlen aus zwei Profilen erzeugen.
+        let db = self.db.current();
+        let cfg_map = db.get_all_configs().unwrap_or_default();
+        let active_profile = db.profile_name();
+        let full_prompt = self.get_system_prompt();
+
+        let resolve_doc_for_profile = |fname: &str| -> Option<std::path::PathBuf> {
+            db.profile_file(fname)
+        };
+        let mut home_data_dirs: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(rh) = std::env::var("RUSTY_HERMES_HOME")
+            && !rh.trim().is_empty()
+        {
+            home_data_dirs.push(std::path::PathBuf::from(rh.trim()));
+        }
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA")
+            && !local_app.trim().is_empty()
+        {
+            let p = std::path::PathBuf::from(local_app.trim()).join("rusty-hermes");
+            if !home_data_dirs.contains(&p) {
+                home_data_dirs.push(p);
+            }
+        }
+        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"))
+            && !home.trim().is_empty()
+        {
+            let p = std::path::PathBuf::from(home.trim()).join(".hermes");
+            if !home_data_dirs.contains(&p) {
+                home_data_dirs.push(p);
+            }
+        }
+        let read_nonempty = |p: &std::path::Path| -> Option<String> {
+            let raw = std::fs::read_to_string(p).ok()?;
+            if raw.trim().is_empty() { None } else { Some(raw) }
+        };
+
+        // 1. SOUL.md (+ Personality + bundled CWD/Exe-Fallback identisch zu get_system_prompt_with_overrides)
+        let mut soul_text = resolve_doc_for_profile("SOUL.md")
+            .and_then(|p| read_nonempty(&p))
+            .or_else(|| {
+                std::env::var("HERMES_SOUL_PATH")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .and_then(|v| read_nonempty(std::path::Path::new(v.trim())))
+            })
+            .or_else(|| {
+                home_data_dirs
+                    .iter()
+                    .find_map(|d| read_nonempty(&d.join("SOUL.md")))
+            })
+            .or_else(|| {
+                let mut bundled = vec![std::path::PathBuf::from("SOUL.md")];
+                if let Ok(exe) = std::env::current_exe()
+                    && let Some(p) = exe.parent()
+                {
+                    bundled.push(p.join("SOUL.md"));
+                }
+                bundled.iter().find_map(|c| read_nonempty(c))
+            })
+            .unwrap_or_else(|| default_soul_for_os(std::env::consts::OS));
+        if let Some((pname, p_prompt)) = resolve_personality_instruction(&cfg_map) {
+            soul_text.push_str(&format!("\n\nPERSÖNLICHKEIT / STIL ({pname}):\n{p_prompt}"));
+        }
+        let soul_bytes = soul_text.len();
+
+        // 2. MEMORY.md & USER.md
+        let mem_limit = cfg_map
+            .get("memory.memory_char_limit")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| *n >= 256)
+            .unwrap_or(32_000)
+            .min(32_000);
+        let mem_enabled = cfg_map
+            .get("memory.memory_enabled")
+            .map(|v| v != "false" && v != "0")
+            .unwrap_or(true);
+        let user_enabled = cfg_map
+            .get("memory.user_profile_enabled")
+            .map(|v| v != "false" && v != "0")
+            .unwrap_or(true);
+        let read_tail_bytes = |fname: &str, enabled: bool| -> (usize, usize) {
+            if !enabled {
+                return (0, 0);
+            }
+            let raw = if let Some(p) = resolve_doc_for_profile(fname) {
+                read_nonempty(&p)
+            } else {
+                home_data_dirs
+                    .iter()
+                    .find_map(|d| read_nonempty(&d.join(fname)))
+            };
+            let Some(raw) = raw else {
+                return (0, 0);
+            };
+            let preview = safe_tail_lines_preview(raw.trim(), mem_limit);
+            let entries = raw
+                .lines()
+                .filter(|l| {
+                    let t = l.trim();
+                    t.starts_with("- ") || t.starts_with("* ")
+                })
+                .count();
+            (preview.len(), entries)
+        };
+        let (memory_bytes, memory_entries) = read_tail_bytes("MEMORY.md", mem_enabled);
+        let (user_bytes, user_entries) = read_tail_bytes("USER.md", user_enabled);
+
+        // 3. AGENTS.md (Profil/Home + Workspace)
+        let os_agents_name = format!("AGENTS.{}.md", std::env::consts::OS);
+        let workspace_dir = cfg_map
+            .get("terminal.cwd")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && std::path::Path::new(s).is_dir())
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::current_dir().ok());
+        let mut agents_bytes: usize = 0;
+        let read_agents_filtered = |p: &std::path::Path, cap: usize, os_filter: bool| -> usize {
+            std::fs::read_to_string(p)
+                .ok()
+                .map(|raw| {
+                    let preview = Self::safe_preview(raw.trim(), cap);
+                    if os_filter {
+                        filter_markdown_for_os(preview, std::env::consts::OS).len()
+                    } else {
+                        preview.len()
+                    }
+                })
+                .unwrap_or(0)
+        };
+        if let Some(p) = resolve_doc_for_profile("AGENTS.md") {
+            let b = read_agents_filtered(&p, 8192, true);
+            if b > 0 {
+                agents_bytes += b;
+                if let Some(osp) = resolve_doc_for_profile(&os_agents_name) {
+                    agents_bytes += read_agents_filtered(&osp, 4096, false);
+                }
+            }
+        } else {
+            let ws_agents = workspace_dir.as_ref().map(|ws| ws.join("AGENTS.md"));
+            for d in &home_data_dirs {
+                let cand = d.join("AGENTS.md");
+                if ws_agents.as_ref().is_some_and(|w| *w == cand) {
+                    continue;
+                }
+                let b = read_agents_filtered(&cand, 8192, true);
+                if b > 0 {
+                    agents_bytes += b;
+                    agents_bytes += read_agents_filtered(&d.join(&os_agents_name), 4096, false);
+                    break;
+                }
+            }
+        }
+        if let Some(ws) = &workspace_dir {
+            for doc_name in ["AGENTS.md", os_agents_name.as_str(), "CLAUDE.md"] {
+                let cand = ws.join(doc_name);
+                if cand.is_file() {
+                    agents_bytes += read_agents_filtered(&cand, 8192, true);
+                }
+            }
+        }
+
+        // 4. Runtime, Sandbox, Matrix & Direktiven (exakter Rest von get_system_prompt())
+        let accounted_prompt_bytes = soul_bytes + memory_bytes + user_bytes + agents_bytes;
+        let runtime_bytes = full_prompt.len().saturating_sub(accounted_prompt_bytes);
+
+        // 5. Aktiver Skills-Index (wie er im Turn-Loop an den System-Prompt angehängt wird)
+        let active_skills = crate::skills_runtime::resolve_active_skills_with_paths(&cfg_map);
+        let active_skills_count = active_skills.len();
+        let skills_prompt = crate::skills_runtime::format_active_skills_prompt(
+            &primary_skills_dir(),
+            &active_skills,
+        );
+        let skills_bytes = skills_prompt.len();
+
+        // 6. Aktive Tool-Schemas (aufgeschlüsselt nach Toolset-Familie)
+        let selected_tools = Self::select_run_tools_for_platform(&cfg_map, platform)
+            .map(|s| s.tools)
+            .unwrap_or_else(|_| Self::get_tools_schema());
+        let active_tools_count = selected_tools.len();
+        let mut by_family: HashMap<&'static str, (usize, usize)> = HashMap::new();
+        let mut tools_bytes: usize = 0;
+        for t in &selected_tools {
+            let tname = t["function"]["name"].as_str().unwrap_or("");
+            let fam = crate::tool_schemas::tool_toggle_family(tname);
+            let b = serde_json::to_string(t).map(|s| s.len()).unwrap_or(0);
+            tools_bytes += b;
+            let entry = by_family.entry(fam).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 += b;
+        }
+        let mut top_toolsets: Vec<PromptBudgetToolsetEntry> = by_family
+            .into_iter()
+            .map(|(id, (tool_count, bytes))| PromptBudgetToolsetEntry {
+                id: id.to_string(),
+                tool_count,
+                bytes,
+                estimated_tokens: bytes.div_ceil(4),
+            })
+            .collect();
+        top_toolsets.sort_by(|a, b| {
+            b.estimated_tokens
+                .cmp(&a.estimated_tokens)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        // 7. MCP-Tool-Schemas (falls aktive MCP-Server angebunden sind)
+        let mcp_tools_count = mcp_tools.len();
+        let mcp_bytes: usize = mcp_tools
+            .iter()
+            .map(|t| serde_json::to_string(t).map(|s| s.len()).unwrap_or(0))
+            .sum();
+
+        struct RawBudgetSection {
+            id: &'static str,
+            label: &'static str,
+            bytes: usize,
+            detail: String,
+            jump_tab: Option<&'static str>,
+            color: &'static str,
+        }
+        let raw_sections = vec![
+            RawBudgetSection {
+                id: "tool_schemas",
+                label: "Tool-Schemas",
+                bytes: tools_bytes,
+                detail: format!("{active_tools_count} aktive Tools"),
+                jump_tab: Some("toolsets"),
+                color: "#38bdf8",
+            },
+            RawBudgetSection {
+                id: "skills_index",
+                label: "Aktive Skills (Index)",
+                bytes: skills_bytes,
+                detail: format!("{active_skills_count} aktive Skills"),
+                jump_tab: Some("skills"),
+                color: "#a78bfa",
+            },
+            RawBudgetSection {
+                id: "memory",
+                label: "MEMORY.md",
+                bytes: memory_bytes,
+                detail: format!("{memory_entries} Einträge"),
+                jump_tab: Some("memory"),
+                color: "#f59e0b",
+            },
+            RawBudgetSection {
+                id: "soul",
+                label: "SOUL.md & Persona",
+                bytes: soul_bytes,
+                detail: "Kernidentität".to_string(),
+                jump_tab: Some("memory"),
+                color: "#34d399",
+            },
+            RawBudgetSection {
+                id: "agents_rules",
+                label: "AGENTS.md (Profil + Repo)",
+                bytes: agents_bytes,
+                detail: "Regeln & Projektkontext".to_string(),
+                jump_tab: Some("memory"),
+                color: "#f472b6",
+            },
+            RawBudgetSection {
+                id: "user_profile",
+                label: "USER.md",
+                bytes: user_bytes,
+                detail: format!("{user_entries} Einträge"),
+                jump_tab: Some("memory"),
+                color: "#2dd4bf",
+            },
+            RawBudgetSection {
+                id: "mcp_tools",
+                label: "MCP-Tools",
+                bytes: mcp_bytes,
+                detail: format!("{mcp_tools_count} MCP-Tools"),
+                jump_tab: Some("mcp"),
+                color: "#fb923c",
+            },
+            RawBudgetSection {
+                id: "runtime_and_directives",
+                label: "Runtime, Sandbox & Matrix",
+                bytes: runtime_bytes,
+                detail: "OS-/Sandbox-Kontext & Regeln".to_string(),
+                jump_tab: None,
+                color: "#94a3b8",
+            },
+        ];
+
+        let total_bytes: usize = raw_sections.iter().map(|s| s.bytes).sum();
+        let total_estimated_tokens = total_bytes.div_ceil(4);
+        let sections: Vec<PromptBudgetSection> = raw_sections
+            .into_iter()
+            .map(|s| {
+                let estimated_tokens = s.bytes.div_ceil(4);
+                let pct = s
+                    .bytes
+                    .saturating_mul(1000)
+                    .checked_div(total_bytes)
+                    .map_or(0.0, |v| v as f64 / 10.0);
+                PromptBudgetSection {
+                    id: s.id.to_string(),
+                    label: s.label.to_string(),
+                    bytes: s.bytes,
+                    estimated_tokens,
+                    pct,
+                    detail: s.detail,
+                    jump_tab: s.jump_tab.map(str::to_string),
+                    color: s.color.to_string(),
+                }
+            })
+            .collect();
+
+        PromptBudgetBreakdown {
+            profile: active_profile,
+            platform: platform.unwrap_or("desktop").to_string(),
+            total_bytes,
+            total_estimated_tokens,
+            active_tools_count,
+            active_skills_count,
+            mcp_tools_count,
+            memory_entries,
+            sections,
+            top_toolsets,
+        }
+    }
+
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PromptBudgetSection {
+    pub id: String,
+    pub label: String,
+    pub bytes: usize,
+    pub estimated_tokens: usize,
+    pub pct: f64,
+    pub detail: String,
+    pub jump_tab: Option<String>,
+    pub color: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PromptBudgetToolsetEntry {
+    pub id: String,
+    pub tool_count: usize,
+    pub bytes: usize,
+    pub estimated_tokens: usize,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PromptBudgetBreakdown {
+    pub profile: String,
+    pub platform: String,
+    pub total_bytes: usize,
+    pub total_estimated_tokens: usize,
+    pub active_tools_count: usize,
+    pub active_skills_count: usize,
+    pub mcp_tools_count: usize,
+    pub memory_entries: usize,
+    pub sections: Vec<PromptBudgetSection>,
+    pub top_toolsets: Vec<PromptBudgetToolsetEntry>,
+}
+
+/// P4.1-A + P4.1-B: Löst den effektiven Gatekeeper-Rückfrage-Modus für den System-Prompt auf.
+/// - Explizite Modi: `"delegate_to_ui"`, `"plan_then_execute"`, `"chat_first"`
+/// - `"auto"` (Standard): Koppelt automatisch an den aktiven `approval_mode` + UI-Verbindung:
+///   Bei `smart`/`manual` mit verbundener UI → `"delegate_to_ui"` (keine doppelte Text-Rückfrage),
+///   bei `auto`/`yolo` oder Headless (ohne UI-Stopp) → `"chat_first"`.
+pub fn resolve_prompt_gatekeeper_mode(
+    cfg_map: &HashMap<String, String>,
+    has_interactive_ui: bool,
+) -> &'static str {
+    let raw = cfg_map
+        .get("permissions.prompt_gatekeeper_mode")
+        .or_else(|| cfg_map.get("approval.prompt_gatekeeper_mode"))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if raw.starts_with("delegate_to_ui") || raw.contains("ui-modal") || raw == "ui" {
+        return "delegate_to_ui";
+    }
+    if raw.starts_with("plan_then_execute") || raw.contains("erst plan") || raw == "plan" {
+        return "plan_then_execute";
+    }
+    if raw.starts_with("chat_first") || raw.contains("immer im chat") || raw == "chat" {
+        return "chat_first";
+    }
+    // P4.1-B: Auto-Kopplung an aktiven approval_mode + UI-Hook
+    let yolo = cfg_map
+        .get("security.yolo_mode")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
+    if yolo || !has_interactive_ui {
+        return "chat_first";
+    }
+    let raw_mode = cfg_map
+        .get("security.approval_mode")
+        .or_else(|| cfg_map.get("permissions.approval_mode"))
+        .or_else(|| cfg_map.get("approvals.mode"))
+        .map(String::as_str)
+        .unwrap_or("smart");
+    match crate::approval::ApprovalMode::parse(raw_mode) {
+        crate::approval::ApprovalMode::Smart | crate::approval::ApprovalMode::Manual => {
+            "delegate_to_ui"
+        }
+        crate::approval::ApprovalMode::Auto => "chat_first",
+    }
+}
+
+/// P4.1-A: Formatiert die kompakte Gatekeeper-Rollenaufteilungs-Direktive für den System-Prompt.
+pub fn format_prompt_gatekeeper_directive(mode: &str) -> Option<&'static str> {
+    match mode {
+        "delegate_to_ui" => Some(
+            "\n\n# Freigabe-Rollenaufteilung (UI-Gatekeeper aktiv)\n\
+            - Interaktive UI-Freigaben (`smart`/`manual`) sind aktiv: Löse reguläre lokale Datei- und Shell-Tool-Calls direkt aus — das Freigabe-Modal übernimmt die menschliche Bestätigung (schalte keine doppelte Text-Rückfrage im Chat vor).\n\
+            - Frage vorab im Chat nur noch bei Planungs-/Architekturentscheidungen, produktiven Datenbank-Schreibvorgängen, externen Deploys/Nachrichten oder fehlender Live-PC-Freigabe nach.",
+        ),
+        "plan_then_execute" => Some(
+            "\n\n# Freigabe-Rollenaufteilung (Erst Plan, dann Ausführen)\n\
+            - Stelle bei mehrstufigen Änderungen einmalig einen kompakten Plan (3–5 Punkte) im Chat vor.\n\
+            - Nach einmaliger Zustimmung des Nutzers arbeite die Einzelschritte direkt über die Tools und deren Freigabe-Modals ab, ohne jeden Zwischenschritt nochmals per Text anzukündigen.",
+        ),
+        _ => None,
+    }
 }
 
 /// A-04: Injiziert `<tools>...</tools>`-XML-Definitionen (Nous-Hermes ChatML Format) in den
@@ -913,5 +1354,77 @@ mod tests {
         assert!(!clean.contains('\u{202E}'));
         assert!(!clean.contains('\u{E0041}'));
         assert!(!clean.contains("sk-1234567890abcdef1234567890"));
+    }
+
+    #[test]
+    fn p3_analyze_prompt_budget_breaks_down_sections_and_toolsets() {
+        let dir = std::env::temp_dir().join(format!(
+            "hermes_p3_budget_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = std::sync::Arc::new(
+            hermes_state::StateDb::open(dir.join("hermes.db")).unwrap(),
+        );
+        db.set_config("toolset.kanban", "true").unwrap();
+        db.set_config("toolset.desktop_ui", "true").unwrap();
+        let agent = AgentLoop::new(std::sync::Arc::clone(&db));
+        let full_budget = agent.analyze_prompt_budget(None, &[]);
+        assert!(full_budget.total_estimated_tokens > 0);
+        assert!(full_budget.active_tools_count >= 25);
+        assert!(full_budget.sections.iter().any(|s| s.id == "tool_schemas" && s.estimated_tokens > 0));
+        assert!(full_budget.top_toolsets.iter().any(|t| t.id == "kanban"));
+        assert!(full_budget.top_toolsets.iter().any(|t| t.id == "desktop_ui"));
+        // Sorted descending by estimated_tokens
+        for win in full_budget.top_toolsets.windows(2) {
+            assert!(win[0].estimated_tokens >= win[1].estimated_tokens);
+        }
+
+        // Turning off kanban + desktop_ui drops schema budget significantly.
+        db.set_config("toolset.kanban", "false").unwrap();
+        db.set_config("toolset.desktop_ui", "false").unwrap();
+        let lean_budget = agent.analyze_prompt_budget(None, &[]);
+        assert!(lean_budget.active_tools_count < full_budget.active_tools_count);
+        assert!(lean_budget.total_estimated_tokens < full_budget.total_estimated_tokens);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p41_prompt_gatekeeper_mode_auto_coupling_and_explicit_overrides() {
+        let mut cfg = HashMap::new();
+        // Auto + smart + UI => delegate_to_ui
+        cfg.insert("security.approval_mode".into(), "smart".into());
+        assert_eq!(resolve_prompt_gatekeeper_mode(&cfg, true), "delegate_to_ui");
+        assert!(format_prompt_gatekeeper_directive("delegate_to_ui").is_some());
+
+        // Auto + manual + UI => delegate_to_ui
+        cfg.insert("security.approval_mode".into(), "manual".into());
+        assert_eq!(resolve_prompt_gatekeeper_mode(&cfg, true), "delegate_to_ui");
+
+        // Auto + headless (no UI) => chat_first
+        assert_eq!(resolve_prompt_gatekeeper_mode(&cfg, false), "chat_first");
+        assert!(format_prompt_gatekeeper_directive("chat_first").is_none());
+
+        // Auto + approval_mode=auto => chat_first (no UI approval stop)
+        cfg.insert("security.approval_mode".into(), "auto".into());
+        assert_eq!(resolve_prompt_gatekeeper_mode(&cfg, true), "chat_first");
+
+        // Auto + yolo => chat_first
+        cfg.insert("security.approval_mode".into(), "smart".into());
+        cfg.insert("security.yolo_mode".into(), "true".into());
+        assert_eq!(resolve_prompt_gatekeeper_mode(&cfg, true), "chat_first");
+
+        // Explicit user overrides win over auto coupling
+        cfg.insert("permissions.prompt_gatekeeper_mode".into(), "plan_then_execute".into());
+        assert_eq!(resolve_prompt_gatekeeper_mode(&cfg, false), "plan_then_execute");
+        assert!(
+            format_prompt_gatekeeper_directive("plan_then_execute")
+                .unwrap()
+                .contains("kompakten Plan")
+        );
+
+        cfg.insert("permissions.prompt_gatekeeper_mode".into(), "chat_first".into());
+        assert_eq!(resolve_prompt_gatekeeper_mode(&cfg, true), "chat_first");
     }
 }

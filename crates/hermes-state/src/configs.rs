@@ -68,6 +68,59 @@ impl StateDb {
         Ok(())
     }
 
+    /// Schreibt mehrere Konfigurationswerte atomar in einer einzigen `BEGIN IMMEDIATE`-Transaktion
+    /// (verhindert Teilzustände und Cross-Profile-Drifts bei Multi-Key-Updates wie Toolset-Presets).
+    pub fn set_configs_atomic(&self, pairs: &[(&str, &str)]) -> Result<()> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let encrypt_enabled = {
+            let conn = self.read_conn();
+            secrets::dpapi_supported() && Self::is_encrypt_secrets_enabled_locked(&conn)
+        };
+        let mut prepared: Vec<(&str, String)> = Vec::with_capacity(pairs.len());
+        for &(key, value) in pairs {
+            let should_encrypt = encrypt_enabled
+                && secrets::is_sensitive_config_key(key)
+                && !value.is_empty()
+                && !secrets::is_encrypted_value(value);
+            let stored = if should_encrypt {
+                secrets::protect_secret(value)?
+            } else {
+                value.to_string()
+            };
+            prepared.push((key, stored));
+        }
+        {
+            let conn = self.conn.lock();
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let tx_res: Result<()> = (|| {
+                let mut stmt = conn.prepare(
+                    r#"INSERT INTO configs (key, value) VALUES (?1, ?2)
+                       ON CONFLICT(key) DO UPDATE SET value = excluded.value"#,
+                )?;
+                for (key, stored) in &prepared {
+                    stmt.execute(params![key, stored])?;
+                }
+                Ok(())
+            })();
+            match tx_res {
+                Ok(()) => {
+                    if let Err(e) = conn.execute_batch("COMMIT") {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        return Err(e.into());
+                    }
+                }
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(e);
+                }
+            }
+        }
+        self.invalidate_config_cache();
+        Ok(())
+    }
+
     /// Ergänzt einen Default-Konfigurationswert ausschließlich dann, wenn `key` noch nicht existiert
     /// (`INSERT OR IGNORE`), sodass bestehende Nutzereinstellungen bei Upgrades erhalten bleiben.
     pub fn seed_config_if_absent(&self, key: &str, value: &str) -> Result<bool> {

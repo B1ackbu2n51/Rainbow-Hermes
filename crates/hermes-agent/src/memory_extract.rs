@@ -34,6 +34,10 @@ const EPHEMERAL_PATTERNS: &[&str] = &[
     "error occurred",
     "heute",
     "gerade dabei",
+    ".dsd.pending",
+    ".pending",
+    "backup-pfad",
+    "temporärer zwischenstand",
 ];
 
 fn contains_phrase_boundary(haystack: &str, needle: &str) -> bool {

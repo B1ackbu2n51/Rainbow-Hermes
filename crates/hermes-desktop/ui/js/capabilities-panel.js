@@ -21,6 +21,9 @@
         skillEditMode: false,
 
         toolsetsCatalog: [],
+        toolsetsPresets: [],
+        toolsetsActiveSchemaTokens: 0,
+        toolsetsTotalActiveTools: 0,
         toolsetsFilter: '',
 
         mcpSubTab: 'installed', // 'installed' | 'catalog'
@@ -966,6 +969,9 @@
                     .filter(k => typeof data[k] === 'boolean')
                     .map(k => ({ id: k, label: k, category: 'Core', description: '', enabled: data[k], tools: [] }));
             }
+            state.toolsetsPresets = Array.isArray(data.presets) ? data.presets : [];
+            state.toolsetsActiveSchemaTokens = Number(data.active_schema_tokens || 0) || 0;
+            state.toolsetsTotalActiveTools = Number(data.total_active_tools || 0) || 0;
         } catch (e) {
             container.innerHTML = `<div class="cap-card" style="color:#f87171;">Fehler beim Laden der Toolsets: ${esc(e.message || e)}</div>`;
             return;
@@ -1011,6 +1017,12 @@
         return `<span data-toolset-status="${esc(st)}" title="${esc(note)}" style="font-size:0.65rem; padding:1px 6px; border-radius:999px; background:${meta.bg}; color:${meta.color}; border:1px solid ${meta.border}; white-space:nowrap;">${meta.label}</span>`;
     }
 
+    function formatSchemaTokensCompact(toks) {
+        const n = Math.max(0, Math.round(Number(toks) || 0));
+        if (n >= 1000) return `~${(n / 1000).toFixed(1).replace(/\.0$/, '')}k tok`;
+        return `~${n} tok`;
+    }
+
     function renderToolsetsView(container) {
         if (!container) return;
         const q = (state.toolsetsFilter || '').toLowerCase();
@@ -1027,20 +1039,50 @@
             byCategory[cat].push(item);
         }
 
+        const activeItems = state.toolsetsCatalog.filter(t => t.enabled !== false && !t.is_alias);
         const activeCount = state.toolsetsCatalog.filter(t => t.enabled !== false).length;
+        const liveSchemaTokens = activeItems.reduce((sum, t) => sum + (Number(t.estimated_tokens) || 0), 0);
+        const liveToolCount = activeItems.reduce((sum, t) => sum + (Number(t.tool_count || (Array.isArray(t.tools) ? t.tools.length : 0)) || 0), 0);
+        const presets = Array.isArray(state.toolsetsPresets) ? state.toolsetsPresets : [];
 
         container.innerHTML = `
             <div style="display:flex; flex-direction:column; gap:0.85rem;">
                 <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem;">
                     <div>
-                        <h3 style="margin:0; font-size:1.05rem; color:var(--text-primary);">🛠️ Aktive Toolsets (${activeCount}/${state.toolsetsCatalog.length})</h3>
+                        <h3 style="margin:0; font-size:1.05rem; color:var(--text-primary);">🛠️ Aktive Toolsets (${activeCount}/${state.toolsetsCatalog.length} · ${liveToolCount} Tools · ${formatSchemaTokensCompact(liveSchemaTokens)})</h3>
                         <div style="font-size:0.78rem; color:var(--text-secondary); margin-top:2px;">
-                            Steuert direkt, welche Werkzeug-Gruppen <code>select_run_tools</code> dem Agenten zur Verfügung stellt.
+                            Steuert direkt, welche Werkzeug-Gruppen <code>select_run_tools</code> dem Agenten zur Verfügung stellt. Weniger aktive Toolsets sparen Turn-1-Kontext-Tokens.
                         </div>
                     </div>
                     <input id="toolsets-filter-input" type="text" placeholder="Toolsets / Tools suchen…" value="${esc(state.toolsetsFilter)}"
                         style="width:240px; background:var(--bg-input); border:1px solid var(--border); border-radius:6px; padding:0.44rem 0.7rem; color:var(--text-primary); font-size:0.82rem;">
                 </div>
+
+                ${presets.length > 0 ? `
+                    <div id="toolsets-preset-bar" style="display:flex; flex-direction:column; gap:0.45rem; padding:0.7rem 0.85rem; background:var(--bg-card); border:1px solid var(--border); border-radius:8px;">
+                        <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; flex-wrap:wrap;">
+                            <span style="font-size:0.76rem; font-weight:700; color:var(--text-primary); text-transform:uppercase; letter-spacing:0.04em;">⚡ 1-Klick-Toolset-Presets (Profil-Budget)</span>
+                            <span style="font-size:0.72rem; color:var(--text-secondary);">Gilt ab dem nächsten Chat/Turn (Prompt-Cache bleibt intakt)</span>
+                        </div>
+                        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(200px, 1fr)); gap:0.5rem;">
+                            ${presets.map(p => {
+                                const active = !!p.active;
+                                return `
+                                    <button type="button" class="btn-outline" data-preset-id="${esc(p.id)}"
+                                        data-on-click="window.HermesCapabilities.applyToolsetPreset(this.dataset.presetId)"
+                                        title="${esc(p.description || '')}"
+                                        style="text-align:left; padding:0.5rem 0.65rem; border-radius:7px; display:flex; flex-direction:column; gap:3px; border-color:${active ? 'var(--accent)' : 'var(--border)'}; background:${active ? 'rgba(56,189,248,0.12)' : 'var(--bg-input)'};">
+                                        <span style="display:flex; justify-content:space-between; align-items:center; gap:6px; width:100%;">
+                                            <strong style="font-size:0.82rem; color:var(--text-primary);">${active ? '✓ ' : ''}${esc(p.label || p.id)}</strong>
+                                            <span style="font-size:0.68rem; font-family:monospace; padding:1px 5px; border-radius:999px; background:rgba(99,102,241,0.15); color:var(--accent);">${Number(p.tool_count || 0)} Tools · ${formatSchemaTokensCompact(p.estimated_tokens)}</span>
+                                        </span>
+                                        <span style="font-size:0.71rem; color:var(--text-secondary); line-height:1.25;">${esc(p.description || '')}</span>
+                                    </button>
+                                `;
+                            }).join('')}
+                        </div>
+                    </div>
+                ` : ''}
 
                 ${Object.keys(byCategory).map(cat => `
                     <div style="display:flex; flex-direction:column; gap:0.5rem;">
@@ -1051,6 +1093,8 @@
                             ${byCategory[cat].map(ts => {
                                 const on = ts.enabled !== false;
                                 const tools = Array.isArray(ts.tools) ? ts.tools : [];
+                                const toolCnt = Number(ts.tool_count || tools.length) || 0;
+                                const estTok = Number(ts.estimated_tokens || 0) || 0;
                                 const showNote = ts.status && ts.status !== 'rust-native' && ts.status_note;
                                 return `
                                     <div class="cap-card" style="padding:0.8rem; background:var(--bg-card); border:1px solid var(--border); border-radius:8px; display:flex; flex-direction:column; gap:0.45rem; opacity:${on ? '1' : '0.68'};">
@@ -1059,6 +1103,8 @@
                                                 <div style="display:flex; align-items:center; gap:0.35rem; flex-wrap:wrap;">
                                                     <strong style="color:var(--text-primary); font-size:0.88rem;">${esc(ts.label || ts.id)}</strong>
                                                     ${renderToolsetStatusBadge(ts)}
+                                                    ${toolCnt > 0 ? `<span data-toolset-tokens="${estTok}" title="Geschätzte Schema-Tokens im System-Aufruf" style="font-size:0.65rem; font-family:monospace; padding:1px 6px; border-radius:999px; background:rgba(56,189,248,0.12); color:#38bdf8; border:1px solid rgba(56,189,248,0.28); white-space:nowrap;">${toolCnt} ${toolCnt === 1 ? 'Tool' : 'Tools'} · ${formatSchemaTokensCompact(estTok)}</span>` : ''}
+                                                    ${ts.opt_in ? `<span style="font-size:0.62rem; padding:1px 5px; border-radius:999px; background:rgba(148,163,184,0.14); color:var(--text-secondary);">Opt-in</span>` : ''}
                                                 </div>
                                                 <div style="font-family:monospace; font-size:0.7rem; color:#64748b;">${esc(ts.id)}</div>
                                             </div>
@@ -1112,10 +1158,39 @@
             }
             const entry = state.toolsetsCatalog.find(t => t.id === id);
             if (entry) entry.enabled = !!enabled;
+            // Preset-Active-Marker aktualisieren
+            const enabledSet = new Set(state.toolsetsCatalog.filter(t => t.enabled !== false).map(t => t.id));
+            state.toolsetsPresets.forEach(p => {
+                const want = Array.isArray(p.enabled_toolsets) ? p.enabled_toolsets : [];
+                p.active = want.every(w => enabledSet.has(w))
+                    && state.toolsetsCatalog.every(t => t.is_alias || want.includes(t.id) === (t.enabled !== false));
+            });
             renderToolsetsView(mount);
             restoreScrollChain(scrollChain);
         } catch (e) {
             notice(`⚠️ Toolset-Toggle fehlgeschlagen: ${e.message || e}`);
+        }
+    }
+
+    async function applyToolsetPreset(presetId) {
+        const mount = state.toolsetsMount || document.getElementById('capabilities-body');
+        const scrollChain = captureScrollChain(mount);
+        try {
+            const res = await fetch(`${base()}/api/toolsets/preset`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ preset: presetId }),
+            });
+            const data = await res.json();
+            if (!res.ok || data.success === false) {
+                notice(`⚠️ Toolset-Preset fehlgeschlagen: ${data.error || res.status}`);
+                return;
+            }
+            notice(`✅ Preset „${data.label || presetId}“ aktiviert (${data.tool_count || 0} Tools · ${formatSchemaTokensCompact(data.estimated_tokens)})`);
+            await renderToolsetsTab(mount);
+            restoreScrollChain(scrollChain);
+        } catch (e) {
+            notice(`⚠️ Toolset-Preset fehlgeschlagen: ${e.message || e}`);
         }
     }
 
@@ -2319,6 +2394,7 @@
 
         renderToolsetsTab,
         toggleToolset,
+        applyToolsetPreset,
 
         renderMcpTab,
         switchMcpSubTab: (tab) => {

@@ -909,7 +909,7 @@ fn is_tool_explicitly_disabled(configs: &HashMap<String, String>, tool_name: &st
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0"))
 }
 
-fn tool_toggle_family(tool_name: &str) -> &'static str {
+pub fn tool_toggle_family(tool_name: &str) -> &'static str {
     match tool_name {
         "terminal_exec" => "terminal",
         "git_status" => "git",
@@ -977,6 +977,24 @@ fn tool_toggle_family(tool_name: &str) -> &'static str {
 }
 
 impl AgentLoop {
+    /// Schätzt Anzahl, JSON-Bytes und Schema-Tokens (`ceil(bytes / 4)`) pro Toolset-Familie
+    /// direkt aus den tatsächlich registrierten Funktions-Schemas (Single Source of Truth für
+    /// `/api/toolsets` & `/api/debug/prompt-budget`).
+    pub fn estimate_toolset_schema_stats() -> HashMap<&'static str, (usize, usize, usize)> {
+        let mut raw: HashMap<&'static str, (usize, usize)> = HashMap::new();
+        for schema in Self::get_tools_schema() {
+            let name = schema["function"]["name"].as_str().unwrap_or("");
+            let fam = tool_toggle_family(name);
+            let bytes = serde_json::to_string(&schema).map(|s| s.len()).unwrap_or(0);
+            let entry = raw.entry(fam).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 += bytes;
+        }
+        raw.into_iter()
+            .map(|(fam, (count, bytes))| (fam, (count, bytes, bytes.div_ceil(4))))
+            .collect()
+    }
+
     /// A-15a: Returns the tool schemas filtered for an optional runtime platform using
     /// `hermes_tools::toolsets::resolve_platform_toolset_filter`.
     pub fn get_tools_schema_for_platform(

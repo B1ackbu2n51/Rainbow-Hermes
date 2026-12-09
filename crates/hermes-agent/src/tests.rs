@@ -2165,7 +2165,7 @@ fn select_names(configs: &HashMap<String, String>) -> Vec<String> {
         .collect()
 }
 
-/// Gating default: no toolset configured → lean core list (34 tools); niche families opt-in.
+/// Gating default: no toolset configured → lean core list (30 tools); niche families (`desktop_ui`, `kanban`, …) opt-in.
 #[test]
 fn gating_default_no_toolset_keeps_full_list() {
     let owned = select_names(&HashMap::new());
@@ -2193,16 +2193,6 @@ fn gating_default_no_toolset_keeps_full_list() {
             "desktop_project",
             "manage_connections",
             "vision_analyze",
-            "desktop_preview",
-            "drive_preview",
-            "read_terminal",
-            "set_theme",
-            "annotate_preview",
-            "read_window_below",
-            "focus_pane",
-            "show_tip",
-            "gui_tour",
-            "close_terminal",
             "browser_exec",
             "browser_cdp",
             "browser_dialog",
@@ -2215,6 +2205,7 @@ fn gating_default_no_toolset_keeps_full_list() {
             "goal_manage",
         ]
     );
+    assert!(!names.contains(&"desktop_preview"));
     assert!(!names.contains(&"kanban_show"));
     assert!(!names.contains(&"feishu_doc_read"));
     assert!(!names.contains(&"yb_query_group_info"));
@@ -2229,8 +2220,14 @@ fn gating_full_profile_and_opt_in_toggles_restore_niche_tools() {
     let mut kanban_cfg = HashMap::new();
     kanban_cfg.insert("toolset.kanban".to_string(), "true".to_string());
     let with_kanban = select_names(&kanban_cfg);
-    assert_eq!(with_kanban.len(), 40 + 15);
+    assert_eq!(with_kanban.len(), 30 + 15);
     assert!(with_kanban.iter().any(|n| n == "kanban_show"));
+
+    let mut desktop_ui_cfg = HashMap::new();
+    desktop_ui_cfg.insert("toolset.desktop_ui".to_string(), "true".to_string());
+    let with_desktop_ui = select_names(&desktop_ui_cfg);
+    assert_eq!(with_desktop_ui.len(), 30 + 10);
+    assert!(with_desktop_ui.iter().any(|n| n == "desktop_preview"));
 }
 
 /// Gating default: existing toggles still drop disabled tools cleanly.
@@ -2240,7 +2237,7 @@ fn gating_default_toggles_only_unchanged() {
     configs.insert("toolset.terminal".to_string(), "false".to_string());
     let owned = select_names(&configs);
     let names: Vec<&str> = owned.iter().map(String::as_str).collect();
-    assert_eq!(names.len(), 39, "only terminal_exec must be dropped from core");
+    assert_eq!(names.len(), 29, "only terminal_exec must be dropped from core");
     assert!(!names.contains(&"terminal_exec"));
 }
 

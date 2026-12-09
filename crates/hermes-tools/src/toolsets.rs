@@ -1057,6 +1057,7 @@ pub const OPT_IN_TOOLSETS: &[&str] = &[
     "yuanbao",
     "discord",
     "kanban",
+    "desktop_ui",
     "video_gen",
     "image_gen",
     "tts",
@@ -1065,6 +1066,159 @@ pub const OPT_IN_TOOLSETS: &[&str] = &[
     "email",
     "sms",
 ];
+
+/// Alle über 1-Klick-Presets gesteuerten Toolset-IDs (jedes Preset schaltet genau seine
+/// `enabled`-Liste ein und alle übrigen IDs deterministisch aus).
+pub const MANAGED_PRESET_TOOLSET_IDS: &[&str] = &[
+    "filesystem",
+    "edit",
+    "search",
+    "terminal",
+    "process",
+    "code",
+    "git",
+    "web",
+    "browser",
+    "vision",
+    "image_gen",
+    "video_gen",
+    "tts",
+    "x_search",
+    "computer_use",
+    "desktop_ui",
+    "todos",
+    "session_search",
+    "memory",
+    "skills",
+    "delegation",
+    "clarify",
+    "kanban",
+    "project",
+    "connections",
+    "platform",
+    "discord",
+    "feishu",
+    "yuanbao",
+    "email",
+    "sms",
+];
+
+/// Ein kuratiertes 1-Klick-Toolset-Preset für schlankes Token-Budget pro Aufgabe/Profil.
+#[derive(Debug, Clone, Copy)]
+pub struct ToolsetPresetSpec {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub description: &'static str,
+    pub enabled: &'static [&'static str],
+}
+
+pub const TOOLSET_PRESETS: &[ToolsetPresetSpec] = &[
+    ToolsetPresetSpec {
+        id: "coding_lean",
+        label: "Coding / Lean",
+        description: "Schlankes Coding- & DB-Profil ohne Browser, Preview-UI oder Kanban (minimaler Turn-1-Token-Overhead).",
+        enabled: &[
+            "filesystem",
+            "edit",
+            "search",
+            "terminal",
+            "process",
+            "code",
+            "git",
+            "todos",
+            "session_search",
+            "memory",
+            "skills",
+            "delegation",
+            "clarify",
+            "project",
+        ],
+    },
+    ToolsetPresetSpec {
+        id: "research_web",
+        label: "Research & Web",
+        description: "Coding / Lean plus Web-Suche, Browser/CDP und Vision-Bildanalyse.",
+        enabled: &[
+            "filesystem",
+            "edit",
+            "search",
+            "terminal",
+            "process",
+            "code",
+            "git",
+            "web",
+            "browser",
+            "vision",
+            "todos",
+            "session_search",
+            "memory",
+            "skills",
+            "delegation",
+            "clarify",
+            "project",
+        ],
+    },
+    ToolsetPresetSpec {
+        id: "desktop_preview",
+        label: "Desktop & Preview",
+        description: "Research & Web plus Desktop GUI Bridge (Preview, Annotate, Theme & Tour).",
+        enabled: &[
+            "filesystem",
+            "edit",
+            "search",
+            "terminal",
+            "process",
+            "code",
+            "git",
+            "web",
+            "browser",
+            "vision",
+            "desktop_ui",
+            "todos",
+            "session_search",
+            "memory",
+            "skills",
+            "delegation",
+            "clarify",
+            "project",
+        ],
+    },
+    ToolsetPresetSpec {
+        id: "full_kanban",
+        label: "Full / Kanban",
+        description: "Komplettprofil inkl. Kanban-Board (15 Tools), Desktop GUI, Computer-Use, TTS & Connectors.",
+        enabled: &[
+            "filesystem",
+            "edit",
+            "search",
+            "terminal",
+            "process",
+            "code",
+            "git",
+            "web",
+            "browser",
+            "vision",
+            "tts",
+            "computer_use",
+            "desktop_ui",
+            "todos",
+            "session_search",
+            "memory",
+            "skills",
+            "delegation",
+            "clarify",
+            "kanban",
+            "project",
+            "connections",
+            "platform",
+        ],
+    },
+];
+
+pub fn find_toolset_preset(id: &str) -> Option<&'static ToolsetPresetSpec> {
+    let norm = id.trim().to_ascii_lowercase();
+    TOOLSET_PRESETS.iter().find(|p| p.id == norm)
+}
 
 /// Standard-Aktivierungszustand einer Toolset-Familie ohne expliziten Config-Override.
 pub fn default_toolset_enabled(id: &str) -> bool {
@@ -1332,5 +1486,42 @@ mod tests {
         assert!(resolved.contains(&"web_search".to_string()));
         assert!(resolved.contains(&"discord".to_string()));
         assert!(resolved.contains(&"yb_send_dm".to_string()));
+    }
+
+    #[test]
+    fn p1_desktop_ui_is_opt_in_and_toolset_presets_are_valid() {
+        assert!(OPT_IN_TOOLSETS.contains(&"desktop_ui"));
+        assert!(OPT_IN_TOOLSETS.contains(&"kanban"));
+        assert!(!default_toolset_enabled("desktop_ui"));
+        assert!(!default_toolset_enabled("kanban"));
+        assert!(default_toolset_enabled("filesystem"));
+        assert!(default_toolset_enabled("terminal"));
+
+        assert_eq!(TOOLSET_PRESETS.len(), 4);
+        for preset in TOOLSET_PRESETS {
+            assert!(
+                find_toolset_preset(preset.id).is_some(),
+                "preset {} must be discoverable",
+                preset.id
+            );
+            for tid in preset.enabled {
+                assert!(
+                    MANAGED_PRESET_TOOLSET_IDS.contains(tid),
+                    "preset {} references unmanaged toolset {tid}",
+                    preset.id
+                );
+            }
+        }
+        let lean = find_toolset_preset("coding_lean").expect("coding_lean preset");
+        assert!(!lean.enabled.contains(&"desktop_ui"));
+        assert!(!lean.enabled.contains(&"kanban"));
+        assert!(!lean.enabled.contains(&"browser"));
+        assert!(lean.enabled.contains(&"filesystem"));
+        assert!(lean.enabled.contains(&"terminal"));
+
+        let full = find_toolset_preset("full_kanban").expect("full_kanban preset");
+        assert!(full.enabled.contains(&"kanban"));
+        assert!(full.enabled.contains(&"desktop_ui"));
+        assert!(find_toolset_preset("unknown_preset").is_none());
     }
 }

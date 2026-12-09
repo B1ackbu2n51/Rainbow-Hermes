@@ -5,7 +5,7 @@
 ```powershell
 cargo check --workspace --all-targets          # 0 Fehler erwartet
 cargo clippy --workspace --all-targets -- -D warnings # 0 Warnings (Produktion + Tests)
-cargo test --workspace                         # 5.823 literale #[test]-Attribute (0 Makros)
+cargo test --workspace                         # 5.832 literale #[test]-Attribute (0 Makros)
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-release-v0.4.0.ps1 # Reproduzierbare 7-Gate-Gesamtprüfung
 cargo run -p hermes-dev-tools -- security-report --json reports/verification/security-regression-latest.json --markdown reports/verification/security-regression-latest.md
 cargo run -p hermes-dev-tools -- test-controller --verify-repro # 6 Domänen + Reproduzierbarkeit (+ --live)

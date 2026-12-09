@@ -3,6 +3,25 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.5.12] - 2026-12-09
+
+### Added & Improved (Toolset-Presets, Memory-Hygiene, Prompt-Budget-Inspector & Sandbox-/Approval-Ergonomie — 2-Runden-Audit PASS)
+- **P1 — Toolset-Diät, Seed-Fix, `desktop_ui` Opt-in, 1-Klick-Toolset-Presets & Token-Badges (`hermes-tools`, `hermes-state`, `hermes-agent`, `hermes-gateway`, `hermes-desktop`, `default-state/capability-seed.json`):**
+  - `desktop_ui` (10 Preview-/Tour-/Annotate-Tools) neu in `OPT_IN_TOOLSETS`; Seed-Korrektur in `default-state/capability-seed.json` (`kanban`, `computer_use`, `tts`, `video_gen`, `desktop_ui` bei Neuinstallationen nicht mehr zwangsweise `"true"`).
+  - 4 kuratierte 1-Klick-Toolset-Presets (`coding_lean`, `research_web`, `desktop_preview`, `full_kanban`) über `POST /api/toolsets/preset` (atomare `BEGIN IMMEDIATE`-Transaktion via `StateDb::set_configs_atomic`, `toolset.profile = "lean"` fail-closed für künftige Opt-in-Gruppen) + exakte Schema-Token-Schätzung pro Toolset (`AgentLoop::estimate_toolset_schema_stats`) und Token-Badges in *Capabilities → Toolsets*.
+- **P2 — Memory-Hygiene & verlustfreie Archivierung nach `MEMORY_ARCHIVE.md` (`hermes-tools`, `hermes-agent`, `hermes-gateway`, `hermes-cli`, `hermes-desktop`):**
+  - `memory`-Tool unterstützt optionales `kind: "fact" | "preference" | "state"` + `ttl_days` (`1..=90`, Default `14` Tage): `kind="state"` hängt automatisch `[expires:YYYY-MM-DD]` an; Hintergrund-Extraktor (`memory_extract.rs`) filtert flüchtige Arbeitszustände (`.dsd.pending`, `.pending`, `backup-pfad`, `temporärer zwischenstand`).
+  - Deterministische Hygiene-Analyse (`analyze_memory_hygiene`) erkennt abgelaufene TTLs, Duplikate (ohne bereits abgelaufene Einträge als Sieger zu werten), temporäre Zustände mit sauberer Wortgrenze (`"TimeLine 17"`, `"Pipeline 3"`, `"Baseline 2026"`, `"Online 24/7"` bleiben unberührt) und `> 45` Tage alte `[updated:]`-Einträge.
+  - Verlustfreie, atomare Archivierung (`apply_memory_hygiene`) nach `MEMORY_ARCHIVE.md` mit kanonischem Deadlock-Schutz (`k1 == k2`), Symlink-Sperre nach Lock-Erwerb, verpflichtendem SHA-256-Concurrency-Guard und fail-closed Schutz gegen Archiv-Lesefehler (nur `ErrorKind::NotFound` legt ein neues Archiv an).
+  - Neue Endpunkte `GET /api/memory/hygiene` & `POST /api/memory/hygiene/apply`, CLI `rusty_hermes memory curate [--apply] [--json] [--file memory|user]` (strikt profil-isoliert ohne CWD-/Default-Fallback) sowie `📦 Archiv`-Tab, Hygiene-Banner & interaktive Diff-/Auswahl-Vorschau in *Gedächtnis & Persona*.
+- **P3 — Turn-1 Prompt-Budget-Inspector (`hermes-agent`, `hermes-gateway`, `hermes-desktop`):**
+  - `AgentLoop::analyze_prompt_budget` + authentifizierter Endpunkt `GET /api/debug/prompt-budget` schlüsseln das Turn-1-Budget exakt nach `Tool-Schemas` (inkl. Top-5-Toolsets), `Aktive Skills (Index)`, `MEMORY.md`, `SOUL.md`, `AGENTS.md` (OS-gefiltert), `USER.md`, `MCP-Tools` und `Runtime/Sandbox/Matrix` auf.
+  - Klickbares Kontext-Widget in der Statusbar (`#sb-ctx-wrap`) & Button im Parameter-Popover öffnen `#popover-prompt-budget` mit gestapelter Balken-Visualisierung, strikter CSS-Farb-/XSS-Validierung, `Escape`/Outside-Click-Dismiss und 1-Klick-Sprüngen zu *Toolsets*, *Skills*, *Memory* & *MCP*.
+- **P4 — Gatekeeper-Modi (`P4.1-A+B`), aktionable Block-Karten (`P4.2`) & Windows-Host-Tool-Auto-Erkennung (`P4.3-D`) (`hermes-agent`, `hermes-desktop`):**
+  - Konfigurierbares Setting `permissions.prompt_gatekeeper_mode` (`auto` [Default], `delegate_to_ui`, `plan_then_execute`, `chat_first`) in *Einstellungen → Berechtigungen* (volle DE/EN-i18n): `auto` koppelt sauber an `approval_mode` + Session-Interaktivität (`_turn.interactive_ui=false` hält externe/Headless-Sessions bei `chat_first`).
+  - Aktionable HIL-Block-Karten (`turn_loop.rs`) bieten bei Sandbox-/Live-Host-Blockaden direkte 1-Klick-Optionen für *1-Shot Live-PC freischalten* sowie (strikt nur wenn `!strict` oder `security.allow_session_live_lease=true` über `SandboxLimits::from_configs`, und **niemals** für Subagenten) *Live-PC-Lease starten (15 / 60 Min.)* mit Audit-Eintrag (`dangerous`).
+  - Automatische Befehlspositions-Erkennung für eindeutige Windows-Host-Tools (`msbuild`, `dbisql`, PowerShell-Cmdlets, unquotierte Container-Laufwerkspfade inkl. `wsl-bwrap` und `& "C:\...\msbuild.exe"`, ohne False Positives auf Suchargumente wie `rg "msbuild"`) — läuft strikt **nach** `blocked_paths`, Destruktiv-/Credential-Guards und `subagent_deny_mutating`, nur auf lokalen Backends (`terminal.backend` / `TERMINAL_ENV`) und niemals für Subagenten.
+
 ## [0.5.11] - 2026-12-09
 
 ### Added & Hardened (Chat-Anhänge schreibgeschützt in der Sandbox `/attachments` & 3-Runden-Audit)

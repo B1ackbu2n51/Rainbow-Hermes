@@ -181,6 +181,9 @@
                             <span data-i18n="param_group_tools">Toolcalls als Bereich gruppieren</span>
                             <input type="checkbox" id="param-toggle-tool-group" checked data-on-change="updateParam('group_tool_calls', this.checked)">
                         </label>
+                        <div style="padding-top:0.45rem; margin-top:0.4rem; border-top:1px dashed var(--border);">
+                            <button type="button" class="btn-outline" id="btn-param-prompt-budget" style="width:100%; font-size:0.73rem; padding:0.3rem 0.55rem;" data-on-click="window.HermesStatusMetrics.togglePromptBudgetPopover(event)">📊 Turn-1 Prompt-Budget aufschlüsseln</button>
+                        </div>
                     </div>
                 </div>
 
@@ -816,7 +819,7 @@
                 </div>
             </div>
             <div class="statusbar-right">
-                <div class="statusbar-item" title="Kontextfenster-Auslastung" data-i18n-title="sb_ctx_tip">
+                <div class="statusbar-item" id="sb-ctx-wrap" data-on-click="window.HermesStatusMetrics.togglePromptBudgetPopover(event)" title="Kontextfenster-Auslastung (Klick: Turn-1 Prompt-Budget aufschlüsseln)" data-i18n-title="sb_ctx_tip" style="cursor:pointer; position:relative;">
                     <span>📊</span>
                     <span id="sb-ctx-tokens">0 / —</span>
                     <div class="statusbar-progress">
@@ -824,6 +827,7 @@
                     </div>
                     <button id="sb-compact-btn" class="sb-compact-pill" style="display:none;" data-on-click="event.stopPropagation(); triggerQuickCompact()" title="Kontext jetzt komprimieren (/compact)" data-i18n-title="sb_compact_tip">🗜️ Compact</button>
                 </div>
+                <div id="popover-prompt-budget" class="popover-card" style="display:none; position:fixed; bottom:34px; right:18px; width:410px; max-width:94vw; z-index:4200; padding:0.85rem 0.95rem;"></div>
                 <div class="statusbar-item" title="Generierungsgeschwindigkeit" data-i18n-title="sb_tps_tip">
                     <span>⚡</span>
                     <span id="sb-tps">— t/s</span>

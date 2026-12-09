@@ -1646,6 +1646,25 @@ impl GatewayServer {
         }
     }
 
+    /// P3: `GET /api/debug/prompt-budget` — Aufschlüsselung des Turn-1-Prompt-Budgets
+    /// (SOUL.md, AGENTS.md, MEMORY.md, USER.md, aktive Skills, Tool-Schemas nach Toolset & MCP).
+    pub(super) async fn debug_prompt_budget_handler(
+        State(state): State<AppState>,
+        Query(params): Query<std::collections::HashMap<String, String>>,
+    ) -> Json<serde_json::Value> {
+        let platform = params
+            .get("platform")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let db = state.db.current();
+        let agent = hermes_agent::AgentLoop::new(std::sync::Arc::clone(&db));
+        let breakdown = agent.analyze_prompt_budget(platform, &[]);
+        Json(json!({
+            "ok": true,
+            "budget": breakdown,
+        }))
+    }
+
 }
 
 #[cfg(test)]
@@ -1718,5 +1737,145 @@ mod tests {
         assert!(AppState::is_http_blocked_config_key(
             "SECURITY.INHERIT_PARENT_LIVE_LEASE_SESSION"
         ));
+    }
+
+    #[tokio::test]
+    async fn p1_p2_p3_gateway_endpoints_toolset_presets_memory_hygiene_and_prompt_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("hermes.db");
+        let db = std::sync::Arc::new(hermes_state::StateDb::open(&db_path).unwrap());
+        let tok = "p1p2p3-test-token-4455667788";
+        db.set_config("gateway.token", tok).unwrap();
+        db.set_config("gateway.require_loopback_token", "true").unwrap();
+
+        let agent = std::sync::Arc::new(hermes_agent::AgentLoop::new(std::sync::Arc::clone(&db)));
+        let remote = std::sync::Arc::new(crate::remote_support::RemoteSessionManager::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut state = AppState::new(agent, std::sync::Arc::clone(&db), remote, port);
+        state.api_token = Some(tok.to_string());
+        let router = GatewayServer::create_router(state);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+        let base = format!("http://127.0.0.1:{port}");
+        let client = reqwest::Client::new();
+
+        // P1: GET /api/toolsets returns presets + per-toolset estimated_tokens
+        let ts_resp = client
+            .get(format!("{base}/api/toolsets"))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ts_resp.status(), reqwest::StatusCode::OK);
+        let ts_body: serde_json::Value = ts_resp.json().await.unwrap();
+        assert!(ts_body["presets"].as_array().is_some_and(|a| a.len() == 4));
+        assert!(ts_body["active_schema_tokens"].as_u64().unwrap_or(0) > 0);
+
+        // P1: POST /api/toolsets/preset applies coding_lean and rejects unknown presets
+        let lean_resp = client
+            .post(format!("{base}/api/toolsets/preset"))
+            .bearer_auth(tok)
+            .json(&serde_json::json!({ "preset": "coding_lean" }))
+            .send()
+            .await
+            .unwrap();
+        let lean_body: serde_json::Value = lean_resp.json().await.unwrap();
+        assert_eq!(lean_body["success"], true);
+        assert_eq!(db.get_config("toolset.kanban").unwrap().as_deref(), Some("false"));
+        assert_eq!(db.get_config("toolset.desktop_ui").unwrap().as_deref(), Some("false"));
+        assert_eq!(db.get_config("toolset.filesystem").unwrap().as_deref(), Some("true"));
+
+        let bad_preset: serde_json::Value = client
+            .post(format!("{base}/api/toolsets/preset"))
+            .bearer_auth(tok)
+            .json(&serde_json::json!({ "preset": "does_not_exist" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bad_preset["success"], false);
+
+        // P3: GET /api/debug/prompt-budget requires auth and returns structured breakdown
+        let unauth_budget = client
+            .get(format!("{base}/api/debug/prompt-budget"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_budget.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let budget_body: serde_json::Value = client
+            .get(format!("{base}/api/debug/prompt-budget"))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(budget_body["ok"], true);
+        assert!(budget_body["budget"]["total_estimated_tokens"].as_u64().unwrap_or(0) > 0);
+        assert!(budget_body["budget"]["sections"].as_array().is_some_and(|a| a.len() >= 6));
+
+        // P2: GET /api/memory/hygiene rejects SOUL.md and succeeds for MEMORY.md
+        let bad_hygiene: serde_json::Value = client
+            .get(format!("{base}/api/memory/hygiene?file=SOUL.md"))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bad_hygiene["ok"], false);
+
+        let ok_hygiene: serde_json::Value = client
+            .get(format!("{base}/api/memory/hygiene?file=MEMORY.md"))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ok_hygiene["ok"], true);
+        assert!(ok_hygiene["report"]["content_sha256"].is_string());
+
+        // Audit #13: POST /api/memory/hygiene/apply without expected_sha256 must fail closed
+        let missing_sha: serde_json::Value = client
+            .post(format!("{base}/api/memory/hygiene/apply"))
+            .bearer_auth(tok)
+            .json(&serde_json::json!({ "file": "MEMORY.md", "line_indices": [0] }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(missing_sha["ok"], false);
+
+        // Audit #12: full_kanban preset still persists toolset.profile="lean" (fail-closed for future opt-in sets)
+        let full_resp: serde_json::Value = client
+            .post(format!("{base}/api/toolsets/preset"))
+            .bearer_auth(tok)
+            .json(&serde_json::json!({ "preset": "full_kanban" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(full_resp["success"], true);
+        assert_eq!(db.get_config("toolset.profile").unwrap().as_deref(), Some("lean"));
+        assert_eq!(db.get_config("toolset.kanban").unwrap().as_deref(), Some("true"));
+
+        handle.abort();
     }
 }

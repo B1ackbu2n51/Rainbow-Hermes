@@ -551,6 +551,171 @@
         filterAndSortModels,
     };
 
+    function escHtml(s) {
+        return String(s == null ? '' : s)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    function sanitizeBudgetColor(raw) {
+        const s = String(raw == null ? '' : raw).trim();
+        return /^(?:#[0-9a-fA-F]{3,8}|var\(--[a-zA-Z0-9-]+\))$/.test(s) ? s : 'var(--accent)';
+    }
+
+    function clampBudgetPct(raw) {
+        const n = Number(raw);
+        if (!Number.isFinite(n) || n < 0) return 0;
+        return Math.min(100, n);
+    }
+
+    function renderPromptBudgetHtml(budget) {
+        if (!budget || typeof budget !== 'object') {
+            return '<div style="font-size:0.78rem; color:var(--text-secondary);">Kein Prompt-Budget verfügbar.</div>';
+        }
+        const totalTok = Math.max(0, Math.round(Number(budget.total_estimated_tokens || 0)));
+        const sections = Array.isArray(budget.sections) ? budget.sections : [];
+        const nonZero = sections.filter(s => Number(s.estimated_tokens || 0) > 0);
+        const topTs = (Array.isArray(budget.top_toolsets) ? budget.top_toolsets : []).slice(0, 5);
+        const tabLabels = {
+            toolsets: 'Toolsets →',
+            skills: 'Skills →',
+            memory: 'Memory →',
+            mcp: 'MCP →',
+        };
+        return `
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; margin-bottom:0.55rem;">
+                <div>
+                    <div style="font-weight:700; font-size:0.86rem; color:var(--text-primary);">📊 Turn-1 Prompt-Budget</div>
+                    <div style="font-size:0.72rem; color:var(--text-secondary);">Profil <code>${escHtml(budget.profile || 'default')}</code> · ~<strong>${totalTok.toLocaleString()}</strong> Tokens (${formatTokensCompact(totalTok)})</div>
+                </div>
+                <div style="display:flex; gap:4px;">
+                    <button type="button" class="btn-outline" style="padding:2px 7px; font-size:0.7rem;" data-on-click="window.HermesStatusMetrics.refreshPromptBudgetPopover(event)" title="Neu berechnen">🔄</button>
+                    <button type="button" class="btn-outline" style="padding:2px 7px; font-size:0.7rem;" data-on-click="window.HermesStatusMetrics.closePromptBudgetPopover()" title="Schließen">✕</button>
+                </div>
+            </div>
+            <div style="display:flex; width:100%; height:10px; border-radius:999px; overflow:hidden; background:var(--bg-input); border:1px solid var(--border); margin-bottom:0.65rem;">
+                ${nonZero.map(s => {
+                    const pct = clampBudgetPct(s.pct);
+                    const color = sanitizeBudgetColor(s.color);
+                    return `<div title="${escHtml(s.label)}: ~${Number(s.estimated_tokens || 0).toLocaleString()} tok (${pct.toFixed(1)}%)" style="width:${Math.max(1.5, pct)}%; background:${color};"></div>`;
+                }).join('')}
+            </div>
+            <div style="display:flex; flex-direction:column; gap:0.32rem; margin-bottom:0.65rem;">
+                ${sections.map(s => {
+                    const tok = Number(s.estimated_tokens || 0);
+                    const pct = clampBudgetPct(s.pct).toFixed(1);
+                    const color = sanitizeBudgetColor(s.color);
+                    const jump = s.jump_tab && Object.prototype.hasOwnProperty.call(tabLabels, s.jump_tab)
+                        ? `<button type="button" class="btn-outline" data-cap-tab="${escHtml(s.jump_tab)}" data-on-click="window.HermesStatusMetrics.jumpToCapabilitiesTab(this.dataset.capTab)" style="padding:1px 6px; font-size:0.66rem; flex-shrink:0;">${tabLabels[s.jump_tab]}</button>`
+                        : '';
+                    return `
+                        <div style="display:flex; align-items:center; gap:0.45rem; font-size:0.75rem; opacity:${tok > 0 ? '1' : '0.55'};">
+                            <span style="width:9px; height:9px; border-radius:2px; flex-shrink:0; background:${color};"></span>
+                            <span style="min-width:0; flex:1; color:var(--text-primary);">${escHtml(s.label)} <span style="font-size:0.69rem; color:var(--text-secondary);">(${escHtml(s.detail || '')})</span></span>
+                            <span style="font-family:monospace; font-size:0.72rem; color:var(--text-primary); white-space:nowrap;">~${formatTokensCompact(tok)} <span style="color:var(--text-secondary);">(${pct}%)</span></span>
+                            ${jump}
+                        </div>
+                    `;
+                }).join('')}
+            </div>
+            ${topTs.length > 0 ? `
+                <div style="padding-top:0.5rem; border-top:1px dashed var(--border);">
+                    <div style="font-size:0.7rem; font-weight:700; color:var(--text-secondary); margin-bottom:0.35rem; text-transform:uppercase; letter-spacing:0.04em;">Größte aktive Toolsets (Schema-Tokens)</div>
+                    <div style="display:flex; flex-wrap:wrap; gap:4px;">
+                        ${topTs.map(ts => `<button type="button" class="btn-outline" data-cap-tab="toolsets" data-on-click="window.HermesStatusMetrics.jumpToCapabilitiesTab('toolsets')" style="font-size:0.68rem; padding:2px 6px; font-family:monospace;">${escHtml(ts.id)} (${Number(ts.tool_count || 0)} · ~${formatTokensCompact(ts.estimated_tokens)})</button>`).join('')}
+                    </div>
+                </div>
+            ` : ''}
+        `;
+    }
+
+    let promptBudgetDismissBound = false;
+    function ensurePromptBudgetDismissListeners(doc) {
+        const d = doc || global.document;
+        if (!d || promptBudgetDismissBound || typeof d.addEventListener !== 'function') return;
+        promptBudgetDismissBound = true;
+        d.addEventListener('keydown', (ev) => {
+            if (ev && ev.key === 'Escape') closePromptBudgetPopover(d);
+        });
+        d.addEventListener('click', (ev) => {
+            const pop = d.getElementById('popover-prompt-budget');
+            if (!pop || pop.style.display !== 'block') return;
+            const target = ev && ev.target;
+            const trigger = d.getElementById('sb-ctx-wrap');
+            const paramBtn = d.getElementById('btn-param-prompt-budget');
+            if (
+                (pop.contains && pop.contains(target)) ||
+                (trigger && trigger.contains && trigger.contains(target)) ||
+                (paramBtn && paramBtn.contains && paramBtn.contains(target))
+            ) {
+                return;
+            }
+            closePromptBudgetPopover(d);
+        });
+    }
+
+    function closePromptBudgetPopover(doc) {
+        const d = doc || global.document;
+        if (!d) return;
+        const pop = d.getElementById('popover-prompt-budget');
+        if (pop) pop.style.display = 'none';
+    }
+
+    async function refreshPromptBudgetPopover(e, doc) {
+        if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+        const d = doc || global.document;
+        if (!d) return null;
+        ensurePromptBudgetDismissListeners(d);
+        const pop = d.getElementById('popover-prompt-budget');
+        if (!pop) return null;
+        pop.style.display = 'block';
+        pop.innerHTML = '<div style="font-size:0.78rem; color:var(--text-secondary);">Berechne Turn-1 Prompt-Budget…</div>';
+        const f = global.fetch;
+        if (typeof f !== 'function') return null;
+        try {
+            const res = await f(apiBase() + '/api/debug/prompt-budget', { cache: 'no-store' });
+            const data = await res.json();
+            if (!res.ok || !data.ok || !data.budget) {
+                pop.innerHTML = `<div style="font-size:0.78rem; color:#f87171;">Fehler beim Laden des Prompt-Budgets: ${escHtml((data && data.error) || res.status)}</div>`;
+                return null;
+            }
+            pop.innerHTML = renderPromptBudgetHtml(data.budget);
+            return data.budget;
+        } catch (err) {
+            pop.innerHTML = `<div style="font-size:0.78rem; color:#f87171;">Fehler: ${escHtml(err && err.message ? err.message : String(err))}</div>`;
+            return null;
+        }
+    }
+
+    async function togglePromptBudgetPopover(e, doc) {
+        if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+        const d = doc || global.document;
+        if (!d) return;
+        const pop = d.getElementById('popover-prompt-budget');
+        if (!pop) return;
+        const isOpen = pop.style.display === 'block';
+        const paramsPop = d.getElementById('popover-params');
+        if (paramsPop) paramsPop.classList.remove('open');
+        if (isOpen) {
+            pop.style.display = 'none';
+            return;
+        }
+        await refreshPromptBudgetPopover(null, d);
+    }
+
+    function jumpToCapabilitiesTab(tab) {
+        closePromptBudgetPopover();
+        if (typeof global.switchNav === 'function') {
+            global.switchNav('capabilities');
+        }
+        if (typeof global.switchCapTab === 'function' && tab) {
+            global.switchCapTab(tab);
+        }
+    }
+
     global.HermesStatusMetrics = {
         APPROVAL_MODES,
         APPROVAL_LABELS,
@@ -574,6 +739,11 @@
         setModelContextMap,
         getModelContextInfo,
         refreshContextMeter,
+        renderPromptBudgetHtml,
+        togglePromptBudgetPopover,
+        refreshPromptBudgetPopover,
+        closePromptBudgetPopover,
+        jumpToCapabilitiesTab,
         applySystemMetrics,
         pollSystemMetrics,
         start,

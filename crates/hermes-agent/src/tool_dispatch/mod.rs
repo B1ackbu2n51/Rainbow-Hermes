@@ -589,8 +589,43 @@ async fn execute_tool_guarded_inner(
     };
     let live_lease_host_open =
         live_host_state.lease_active && is_local_host_tool && !is_external_boundary;
-    let requires_one_shot_modal = is_live_host_request && !live_lease_host_open;
-    let use_live_host_backend = is_live_host_request || live_lease_host_open;
+    let mut requires_one_shot_modal = is_live_host_request && !live_lease_host_open;
+    let mut use_live_host_backend = is_live_host_request || live_lease_host_open;
+    // Audit #6: P4.3-D nur bei lokalem Terminal-Backend (nie SSH/Modal/Daytona/Vercel) und
+    // nicht für Subagenten (schützt `sandbox_only` & `subagent_deny_mutating`).
+    let term_backend_is_local = {
+        let cfg_b = all_configs
+            .get("terminal.backend")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let env_b = std::env::var("TERMINAL_ENV")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let eff = cfg_b.or(env_b).unwrap_or_default();
+        eff.is_empty() || eff == "local"
+    };
+    let is_subagent_dispatch = session_id.starts_with("subagent_")
+        || crate::delegation::resolve_root_session(session_id) != session_id
+        || crate::delegation::get_child_session_overrides(session_id).is_some()
+        || is_config_truthy(&all_configs, "security.subagent_deny_mutating")
+        || db
+            .get_session_meta(session_id)
+            .is_some_and(|m| m.source.eq_ignore_ascii_case("delegation"));
+    let auto_host_tool_match = if name == "terminal_exec"
+        && !use_live_host_backend
+        && !is_external_boundary
+        && term_backend_is_local
+        && !is_subagent_dispatch
+    {
+        let raw_sb = all_configs
+            .get("permissions.sandbox_backend")
+            .map(String::as_str)
+            .unwrap_or("os");
+        detect_windows_host_only_command(&input_summary, raw_sb, std::env::consts::OS)
+    } else {
+        None
+    };
 
     // v0.5.11: Profil- & Session-isoliertes Read-Only-Anhangsverzeichnis auflösen (für Subagenten
     // optional auch authentisches Eltern-Anhangsverzeichnis innerhalb desselben Profils, niemals
@@ -662,7 +697,7 @@ async fn execute_tool_guarded_inner(
     // auf `"unrestricted"` geöffnet; `blocked_paths` (inkl. Symlink-Kanonisierung),
     // Chat-Anhang-Isolation (Read-Only & Session-Scope), `prevent_destructive`, `redact_secrets`
     // und `validate_windows_unsafe_path` bleiben vollständig unverändert aktiv!
-    let eff_guardrails_owned = {
+    let mut eff_guardrails_owned = {
         let mut g = guardrails
             .clone()
             .with_session_attachments_dir(Some(&own_att_str))
@@ -674,7 +709,6 @@ async fn execute_tool_guarded_inner(
         }
         g
     };
-    let eff_guardrails: &hermes_tools::GuardrailConfig = &eff_guardrails_owned;
 
     // Wave 2A + Phase 4 + v0.5.5: Elevated Manual Approval Floor für mutierendes computer_use,
     // Remote-Backends (ssh/modal/daytona/vercel), Cloud-Browser und Windows-OS-Shell im Sandbox-Modus.
@@ -744,34 +778,37 @@ async fn execute_tool_guarded_inner(
     // destruktive Sandbox-Befehle interaktiv per `approval::request_approval` beim Nutzer angefragt.
     // Audit-02 (Zero-Trust): OS-Credential-Store-Dumps sowie `execution_target: "live_host"` werden
     // IMMER hart vorab blockiert (niemals durch Smart-Mode-Freigabe umgehbar!).
+    {
+    let eff_guardrails: &hermes_tools::GuardrailConfig = &eff_guardrails_owned;
     if name == "terminal_exec" {
         let hard_enforce_destructive = is_live_host_request
             || live_lease_host_open
+            || auto_host_tool_match.is_some()
             || hermes_tools::guardrails::is_credential_store_command(&input_summary).is_some()
             || !(is_smart_mode && !effective_yolo && has_live_ui_hook);
         if hard_enforce_destructive
-            && let Some(reason) = eff_guardrails.destructive_block_reason(&input_summary)
+            && let Some(reason) = eff_guardrails_owned.destructive_block_reason(&input_summary)
         {
             audit_guardrail_block(db, session_id, name, "dangerous", &reason);
             return (name.to_string(), reason);
         }
-        if let Some(reason) = eff_guardrails.command_blocked_path_reason(&input_summary) {
+        if let Some(reason) = eff_guardrails_owned.command_blocked_path_reason(&input_summary) {
             audit_guardrail_block(db, session_id, name, "dangerous", &reason);
             return (name.to_string(), reason);
         }
         if let Some(dir) = args["dir"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            if eff_guardrails.is_path_in_attachments_area(dir) {
+            if eff_guardrails_owned.is_path_in_attachments_area(dir) {
                 let msg = "Arbeitsverzeichnis (dir) darf nicht im schreibgeschützten Chat-Anhangsverzeichnis (/attachments) liegen — arbeite im Workspace und referenziere Dateien über /attachments/<dateiname>.".to_string();
                 audit_guardrail_block(db, session_id, name, "mutating", &msg);
                 return (name.to_string(), msg);
             }
-            if eff_guardrails.path_blocked(dir) {
+            if eff_guardrails_owned.path_blocked(dir) {
                 let msg = format!("Pfad ist gesperrt (permissions.blocked_paths): {}", dir);
                 audit_guardrail_block(db, session_id, name, "dangerous", &msg);
                 return (name.to_string(), msg);
             }
             if !AgentLoop::check_read_only(&input_summary)
-                && let Err(e) = eff_guardrails.write_allowed(dir)
+                && let Err(e) = eff_guardrails_owned.write_allowed(dir)
             {
                 audit_guardrail_block(db, session_id, name, "mutating", &e);
                 return (name.to_string(), e);
@@ -779,7 +816,7 @@ async fn execute_tool_guarded_inner(
         }
     } else if name == "execute_code" {
         let code = args["code"].as_str().unwrap_or("");
-        if let Some(reason) = eff_guardrails.command_blocked_path_reason(code) {
+        if let Some(reason) = eff_guardrails_owned.command_blocked_path_reason(code) {
             audit_guardrail_block(db, session_id, name, "dangerous", &reason);
             return (name.to_string(), reason);
         }
@@ -955,13 +992,83 @@ async fn execute_tool_guarded_inner(
             }
         }
     }
+    }
+
+    // v0.5.9 (Review-Fix #1): Subagent-Policy `deny_mutating` blockiert JEDES als mutierend/gefährlich
+    // klassifizierte Tool fail-closed — läuft VOR Live-Host-1-Shot und P4.3-D Auto-Erkennung.
+    if is_config_truthy(&all_configs, "security.subagent_deny_mutating") {
+        let risk = approval::classify_risk(name, &args, AgentLoop::check_read_only);
+        if risk != approval::RiskLevel::Safe {
+            let msg = format!(
+                "Aktion blockiert (Subagent-Policy 'deny_mutating'): Mutierendes Tool '{}' ist für diesen Subagenten gesperrt.",
+                name
+            );
+            audit_guardrail_block(db, session_id, name, "mutating", &msg);
+            return (name.to_string(), msg);
+        }
+    }
+
+    // P4.3-D: Automatische Windows-Host-Tool-Erkennung vor absehbarem Fehlschlag in Linux-Sandbox
+    // (`wsl_bwrap`/`docker`/`podman`). Läuft strikt NACH `destructive_block_reason`,
+    // `command_blocked_path_reason`, `is_credential_store_command` und `subagent_deny_mutating`.
+    if let Some(ref host_match) = auto_host_tool_match {
+        let sb_name = all_configs
+            .get("permissions.sandbox_backend")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("docker");
+        if live_host_state.allow_live_requests && has_live_ui_hook {
+            if args["background"].as_bool() == Some(true) {
+                let msg = format!(
+                    "Aktion blockiert (Windows-Host-Tool in Linux-Sandbox erkannt: '{}'): 1-Shot Live-PC-Befehle dürfen nicht im Hintergrund (`background: true`) gestartet werden.",
+                    host_match.matched_signature
+                );
+                audit_guardrail_block(db, session_id, name, "dangerous", &msg);
+                return (name.to_string(), msg);
+            }
+            let cwd_hint = args["dir"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(guardrails.project_dir.as_deref());
+            let annotated_summary = format!(
+                "[Auto-Erkennung Host-Tool `{}` statt Fehlschlag in `{}`] {}",
+                host_match.matched_signature, sb_name, input_summary
+            );
+            if let Err(msg) = request_live_host_one_shot_approval(
+                db,
+                session_id,
+                name,
+                &annotated_summary,
+                &args,
+                cwd_hint,
+                approval_timeout_secs,
+            )
+            .await
+            {
+                return (name.to_string(), msg);
+            }
+            // Erst nach expliziter roter 1-Shot-Zustimmung durch den Menschen für genau diesen
+            // einen Aufruf auf den Windows-Host umschalten (`blocked_paths` & Destruktiv-Guards aktiv!).
+            requires_one_shot_modal = true;
+            use_live_host_backend = true;
+            eff_guardrails_owned.sandbox_mode = "unrestricted".to_string();
+        } else {
+            let msg = format!(
+                "Aktion blockiert (Windows-Host-Tool in Linux-Sandbox erkannt: '{}'): {}. Statt eines absehbaren Fehlschlags in '{}' wird eine Live-PC-Freigabe (`execution_target: \"live_host\"` oder Live-PC-Lease) benötigt.",
+                host_match.matched_signature, host_match.reason, sb_name
+            );
+            audit_guardrail_block(db, session_id, name, "mutating", &msg);
+            return (name.to_string(), msg);
+        }
+    }
 
     // Phase 4 (Mechanismus A): Explizite 1-Shot Live-PC-Anfrage (`execution_target: "live_host"`)
     // im Sandbox-Modus (ohne aktiven Live-PC-Lease). Erfordert zwingend vorherige UI-Freischaltung
     // für diese Session + einmalige rote Bestätigung (niemals durch yolo/auto/allowlist umgehbar;
     // blocked_paths & prevent_destructive gelten!). Bei bereits aktivem Live-PC-Lease greift
     // stattdessen der reguläre Freigabemodus weiter unten.
-    if requires_one_shot_modal {
+    if requires_one_shot_modal && auto_host_tool_match.is_none() {
         if !live_host_state.allow_live_requests {
             let msg = "Aktion blockiert: Live-PC-Anfragen (`execution_target: \"live_host\"`) sind in dieser Session nicht aktiviert. Versuche KEINE Umgehungen oder Workarounds in der Sandbox — halte jetzt an und bitte den Nutzer knapp, „⚡ Live-PC“ in der Chat-Leiste für diese Session freizuschalten.".to_string();
             audit_guardrail_block(db, session_id, name, "dangerous", &msg);
@@ -992,19 +1099,7 @@ async fn execute_tool_guarded_inner(
         }
     }
 
-    // v0.5.9 (Review-Fix #1): Subagent-Policy `deny_mutating` blockiert JEDES als mutierend/gefährlich
-    // klassifizierte Tool fail-closed (nicht nur edit/terminal/code, sondern auch fs_write, browser, mcp, etc.).
-    if is_config_truthy(&all_configs, "security.subagent_deny_mutating") {
-        let risk = approval::classify_risk(name, &args, AgentLoop::check_read_only);
-        if risk != approval::RiskLevel::Safe {
-            let msg = format!(
-                "Aktion blockiert (Subagent-Policy 'deny_mutating'): Mutierendes Tool '{}' ist für diesen Subagenten gesperrt.",
-                name
-            );
-            audit_guardrail_block(db, session_id, name, "mutating", &msg);
-            return (name.to_string(), msg);
-        }
-    }
+    let eff_guardrails: &hermes_tools::GuardrailConfig = &eff_guardrails_owned;
 
     // M-07 / Phase 2.6: Freigabemodus — bei "immer"/"manual" (Strict Approval):
     // Wenn die Desktop-UI verbunden ist (`has_live_ui_hook`), wird der Nutzer interaktiv per

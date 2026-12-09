@@ -161,7 +161,7 @@ async fn capabilities_and_artifacts_new_routes_roundtrip() {
         .await
         .unwrap();
     assert!(ts_json["toolsets"]["edit"].as_bool().unwrap());
-    assert!(ts_json["toolsets"]["desktop_ui"].as_bool().unwrap());
+    assert!(!ts_json["toolsets"]["desktop_ui"].as_bool().unwrap());
     let catalog = ts_json["catalog"].as_array().unwrap();
     assert!(catalog.len() >= 25);
     let kanban_item = catalog.iter().find(|c| c["id"] == "kanban").expect("kanban in catalog");
