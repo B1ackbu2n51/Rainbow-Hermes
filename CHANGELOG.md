@@ -3,6 +3,23 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.5.17] - 2026-12-10
+
+### Added & Hardened (Web-Subagenten-Standardregel, `Terminal-Backend`-UX & Terminal-Deck-Kopplung A–E — 4-Runden-Audit `PASS`)
+- **Built-in `web`-Standardregel in der Subagenten-Matrix (`crates/hermes-desktop/ui/js/app-extras.js`):**
+  - Neue 5. Standardregel `web` (`Web-Recherche & Internet`, `toolset: "web"`, `workspace_scope: "readonly_parent"`, `sandbox_policy: "strict_sandbox"`, `approval_policy: "deny_mutating"`) vor `lesen` einsortiert (`lesen`-Keyword von generischem `suche` auf `dateisuche,codebase` präzisiert, sodass „Websuche“ deterministisch `web` trifft).
+  - Nutzt die nativen Rust-Tools `web_search` / `web_extract` ohne Shell-/Docker-Zugriff, während die Docker-Sandbox weiterhin luftdicht offline (`--network=none`) bleibt.
+- **`Einstellungen → Erweitert → Terminal-Backend` UX-Aufräumung (`settings-panel.js`, `i18n-settings.js`, `app-composer.js`, `app-panels.js`):**
+  - Kontextabhängiges Ein-/Ausblenden der Parameter je nach gewähltem `terminal.backend` (`local` blendet die 5 Docker-Exec-/SSH-Felder aus und zeigt eine Statuskarte; `docker` zeigt Ziel-Container/Workdir; `ssh` zeigt Host/Port/Key; `modal`/`daytona`/`vercel` verlinken direkt in den Passwort-Tresor) mit sofortigem Live-Re-Render.
+  - Prominenter Wegweiser-Banner mit Direkt-Sprung zu **`Berechtigungen & Regeln → Dateisystem & Sandboxing`** sowie geschärfte DE/EN-Feldlabels zur klaren Abgrenzung zwischen `docker exec` und lokaler Hermes-Sandbox.
+- **Terminal-Deck-Kopplung A–E (`crates/hermes-tools/src/sandbox.rs`, `crates/hermes-gateway/src/{pty_api.rs, lib.rs}`, `index.html`, `app-composer.js`, `backend-hub.js`, `chat-stream.js`, `i18n.js`):**
+  - **A — CWD-Sync mit aktivem Chat:** `WS /api/pty/ws` akzeptiert `chat_session_id` / `cwd` und startet neue Host-PTY-Sessions direkt im aktiven Chat-Arbeitsverzeichnis (`lpCurrentDirectory` / `Command::current_dir`); zusätzlicher Button `📂 Chat-Ordner` (mit sicherem Fallback auf OS-`cwd`-Spawn bei Quotes/Unicode-Smart-Quotes/Metazeichen).
+  - **B — Interaktive `🐳 Sandbox-Shell (Chat)` (`profile=sandbox`):** `build_interactive_sandbox_shell_command` + `resolve_sandbox_shell_spec` starten eine gehärtete interaktive Shell (`sh -i`) im selben Container-/bwrap-Backend mit identischen Mounts (`/sandbox`, `/workspace:ro`, `/workspaces/N`, `/parent-sandbox:ro`, `/shared`, `/attachments:ro`, `/skills:ro`, `--network=none`, `--read-only`, `--cap-drop=ALL`, `--user=65534:65534`), Windows-Pipe-Mode-Zeilenpuffer (`\r`→`\n`, lokales Echo, Backspace, Ctrl+C/D, 64-KiB-Cap, `convertEol: true`) und deterministischem Container-Cleanup (`docker/podman rm -f` bei Kill, Early-Kill-Retry & bounded Shutdown).
+  - **C — Terminal → Chat (`📎 An Chat`):** Übernimmt die aktuelle xterm-Auswahl oder die letzten 55 Ausgabezeilen (mit dynamischer Markdown-Fence-Länge) direkt in den Chat-Composer.
+  - **D — Zero-Trust CLI-Staging (`▶ Terminal` neben `📋 CLI kopieren`):** Sichtbare Prüf-Leiste `#pty-cli-stage-bar` oberhalb des lokalen Terminals (`rusty_hermes `-Allowlist, C0/C1/BiDi-/Metazeichen-Filter, kanonische CLI-Werte, niemals blindes Pipe-Tippen, niemals automatisches Enter, niemals Sandbox/Remote).
+  - **E — Read-Only-Tab `🤖 Agent-Live`:** Spiegelt live `terminal_exec`- & `execute_code`-Aufrufe inkl. Unread-Badge (dedupliziert per `callId`, 100 % `escapeHtml`, strikt getrennt von der Host-PTY).
+- **Unabhängiges 4-Runden-Adversarial-Security-Audit (`VERDICT: PASS`):** Alle Findings aus Runde 1–3 behoben (u. a. PowerShell-Unicode-Smart-Quote-Schutz, Fail-Closed `start_dir` & Pre-Syscall-Mixed-Slash-UNC-Abwehr in `sandbox.rs`, `pty_api.rs` & `hermes-gateway/src/lib.rs`, Default-`blocked_paths`-Erhalt, `resolveActiveProfileName`-Korrektur und Deadlock-/Race-freier PTY-Restore).
+
 ## [0.5.16] - 2026-12-10
 
 ### Added & Hardened (Offline-Container-Prompt, `/skills:ro` Mount, Container-`TZ` + `tzdata`, `execute_code` `linecache` & 8-Runden-Security-Audit `PASS`)

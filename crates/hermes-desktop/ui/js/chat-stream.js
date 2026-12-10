@@ -357,6 +357,17 @@
                     placeholder.toolCalls.push(card);
                     appendTimelineToolCard(placeholder, card);
                 }
+                if (evName !== 'tool.generating'
+                    && global.HermesAgentLiveTerm
+                    && typeof global.HermesAgentLiveTerm.appendStart === 'function'
+                    && (data.name === 'terminal_exec' || data.name === 'execute_code')) {
+                    global.HermesAgentLiveTerm.appendStart({
+                        sessionId,
+                        callId,
+                        name: data.name,
+                        argsSummary,
+                    });
+                }
                 if (!placeholder._petWorkingLast || placeholder._petWorkingLast !== (data.name || 'tool')) {
                     placeholder._petWorkingLast = data.name || 'tool';
                     setMood('working', 'Führe ' + (data.name || 'Tool') + ' aus… ⚙️');
@@ -400,6 +411,16 @@
                               ? data.summary
                               : data.result_text || '';
                     tc.progress = null;
+                    if (global.HermesAgentLiveTerm
+                        && typeof global.HermesAgentLiveTerm.appendResult === 'function'
+                        && (tc.name === 'terminal_exec' || tc.name === 'execute_code')) {
+                        global.HermesAgentLiveTerm.appendResult({
+                            sessionId,
+                            callId: tc.call_id || data.call_id || data.tool_id || null,
+                            name: tc.name,
+                            output: tc.output,
+                        });
+                    }
                     schedule();
                 }
                 break;

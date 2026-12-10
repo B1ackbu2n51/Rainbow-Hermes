@@ -4722,11 +4722,16 @@ function loadController(ctx, filename) {
     assert.match(matrixMount.innerHTML, /Freigabe: Immer im Hauptchat fragen/);
     assert.match(matrixMount.innerHTML, /Freigabe: Mutierend blockieren/);
 
-    // Verify reset defaults & DOM collection round-trip for all 3 new fields
+    // Verify reset defaults & DOM collection round-trip for all 3 new fields (incl. v0.5.17 built-in web rule)
     await mCtx.sandbox.resetSubagentMatrixDefault('agents-subagent-matrix-mount');
     const savedReset = JSON.parse(mCtx.savedConfigs.at(-1).v);
-    assert.equal(savedReset.length, 4);
-    for (const r of savedReset) {
+    assert.equal(savedReset.length, 5);
+    assert.equal(savedReset[0].id, 'web');
+    assert.equal(savedReset[0].toolset, 'web');
+    assert.equal(savedReset[0].workspace_scope, 'readonly_parent');
+    assert.equal(savedReset[0].sandbox_policy, 'strict_sandbox');
+    assert.equal(savedReset[0].approval_policy, 'deny_mutating');
+    for (const r of savedReset.slice(1)) {
         assert.equal(r.workspace_scope, 'inherit');
         assert.equal(r.sandbox_policy, 'ask');
         assert.equal(r.approval_policy, 'inherit');

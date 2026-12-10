@@ -4,21 +4,21 @@
   "desktop_csp_gates": {
     "csp_ast_validator_present": true,
     "csp_eval_or_function_found": false,
-    "delegated_data_on_handlers": 845,
+    "delegated_data_on_handlers": 861,
     "dompurify_missing_allow_data_attr_false": 0,
     "inline_event_attrs_found": 0,
     "with_global_tauri_false": true
   },
-  "git_commit": "0b4836054762de8c2240da10558195714b128257",
+  "git_commit": "4b34a7b7ed56cc128a4c8a90815067a6ce23ba6d",
   "git_dirty": true,
-  "git_sha": "0b48360547",
-  "git_tree_sha": "a12710c8a23100d671384f6ae6bced7103d2d68f",
+  "git_sha": "4b34a7b7ed",
+  "git_tree_sha": "e01206679e195c0123eba7de353655e9f901f1ee",
   "hygiene": {
     "agents_md_ceiling": 12000,
     "agents_md_chars": 11702,
     "agents_md_under_ceiling": true,
     "checked_files": 285,
-    "hardcoded_paths_prod_src": 72,
+    "hardcoded_paths_prod_src": 74,
     "mixed_line_endings": 0
   },
   "prompt_guard_2": {
@@ -43,7 +43,7 @@
       "hermes-cli": 268,
       "hermes-desktop": 82,
       "hermes-dev-tools": 92,
-      "hermes-gateway": 1068,
+      "hermes-gateway": 1073,
       "hermes-installer": 106,
       "hermes-platforms": 574,
       "hermes-plugins": 180,
@@ -52,7 +52,7 @@
       "hermes-skills": 131,
       "hermes-state": 252,
       "hermes-testkit": 51,
-      "hermes-tools": 1090,
+      "hermes-tools": 1091,
       "hermes-tui": 158,
       "hermes-types": 60
     },
@@ -67,7 +67,7 @@
       "untrusted_shield_unit": 6
     },
     "test_macro_definitions": 0,
-    "total_literal_rust_tests": 5842
+    "total_literal_rust_tests": 5848
   },
   "unsafe_inventory": {
     "per_crate": {
@@ -76,19 +76,19 @@
       "hermes-cli": 6,
       "hermes-desktop": 34,
       "hermes-dev-tools": 5,
-      "hermes-gateway": 143,
+      "hermes-gateway": 144,
       "hermes-installer": 152,
       "hermes-pm": 6,
       "hermes-state": 39,
       "hermes-testkit": 9,
       "hermes-tools": 153
     },
-    "prod_unsafe_blocks": 381,
+    "prod_unsafe_blocks": 382,
     "test_unsafe_blocks": 135,
-    "total": 565,
+    "total": 566,
     "unsafe_extern": 25,
     "unsafe_fn": 16,
     "unsafe_impl": 8
   },
-  "workspace_version": "0.5.16"
+  "workspace_version": "0.5.17"
 }

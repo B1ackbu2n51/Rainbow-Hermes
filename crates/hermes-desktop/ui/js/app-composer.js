@@ -1740,20 +1740,54 @@
            Tabs pro Session, Scrollback-Replay). Remote-Modus = eingebetteter Befehlsrunner
            (unverändert).
            ========================================================================== */
-        let currentTermMode = 'local'; // 'local' | 'remote'
+        let currentTermMode = 'local'; // 'local' | 'agent' | 'remote'
         let activeRemoteSession = null;
 
         /* ── WP-8.2b: PTY-Session-Manager (xterm.js + WS) ─────────────────────── */
-        const ptySessions = new Map(); // sessionId -> { term, fit, ws, el, profile, alive }
+        const ptySessions = new Map(); // sessionId -> { term, fit, ws, el, profile, alive, cwd, chatSessionId }
         let ptyActiveId = null;
         let ptyResizeTimer = null;
-        let ptyPlatformMeta = { os: 'windows', backend: 'ConPTY', default_profile: 'powershell', profiles: null };
+        let ptyRestorePromise = null;
+        let ptyMetaLoaded = false;
+        let ptyPlatformMeta = { os: 'windows', backend: 'ConPTY', pipe_mode: true, default_profile: 'powershell', profiles: null, sandbox_available: false, sandbox_backend: 'os' };
+
+        function ptyGetActiveChatSessionId() {
+            if (typeof _resolveCurrentActiveSessionId === 'function') {
+                return _resolveCurrentActiveSessionId();
+            }
+            if (typeof activeSessionId !== 'undefined' && activeSessionId) return activeSessionId;
+            if (window.__activeSessionId) return window.__activeSessionId;
+            if (typeof chatTabs !== 'undefined' && Array.isArray(chatTabs) && typeof activeChatTabIndex === 'number' && chatTabs[activeChatTabIndex]) {
+                return chatTabs[activeChatTabIndex].sessionId || null;
+            }
+            return null;
+        }
+
+        function ptyGetActiveChatCwd() {
+            const activeSid = ptyGetActiveChatSessionId();
+            const sessState = window.__activeSessionCwdState;
+            if (sessState && (!activeSid || !sessState.session_id || sessState.session_id === activeSid)) {
+                const isOverride = !!(sessState.session_cwd && !sessState.inherited);
+                const eff = (isOverride ? sessState.session_cwd : (sessState.effective_cwd || '')).trim();
+                if (eff) return eff;
+            }
+            const globState = window.__globalCwdState;
+            if (globState && typeof globState.cwd === 'string' && globState.cwd.trim()) {
+                return globState.cwd.trim();
+            }
+            const cfgCwd = window.__configCache && window.__configCache['terminal.cwd'];
+            return typeof cfgCwd === 'string' ? cfgCwd.trim() : '';
+        }
 
         function ptyApplyPlatformMeta(data) {
             if (!data || typeof data !== 'object') return;
+            ptyMetaLoaded = true;
             if (data.os) ptyPlatformMeta.os = String(data.os);
             if (data.backend) ptyPlatformMeta.backend = String(data.backend);
+            if (typeof data.pipe_mode === 'boolean') ptyPlatformMeta.pipe_mode = data.pipe_mode;
             if (data.default_profile) ptyPlatformMeta.default_profile = String(data.default_profile);
+            if (typeof data.sandbox_available === 'boolean') ptyPlatformMeta.sandbox_available = data.sandbox_available;
+            if (data.sandbox_backend) ptyPlatformMeta.sandbox_backend = String(data.sandbox_backend);
             if (Array.isArray(data.profiles) && data.profiles.length > 0) {
                 ptyPlatformMeta.profiles = data.profiles;
                 const sel = document.getElementById("pty-profile-select");
@@ -1774,12 +1808,41 @@
                     }
                 }
             }
+            const isEn = typeof window.getUiLang === 'function' && window.getUiLang() === 'en';
+            const sbBtn = document.getElementById("btn-pty-sandbox-shell");
+            if (sbBtn) {
+                sbBtn.title = ptyPlatformMeta.sandbox_available
+                    ? (isEn
+                        ? `Interactive Sandbox Shell (${ptyPlatformMeta.sandbox_backend}) with this chat's mounts (/sandbox, /workspace:ro, --network=none)`
+                        : `Interaktive Sandbox-Shell (${ptyPlatformMeta.sandbox_backend}) mit den Mounts dieses Chats (/sandbox, /workspace:ro, --network=none)`)
+                    : (isEn
+                        ? `Sandbox Shell requires Docker/Podman or WSL2 bwrap (current: ${ptyPlatformMeta.sandbox_backend})`
+                        : `Sandbox-Shell erfordert Docker/Podman oder WSL2-bwrap (aktuell: ${ptyPlatformMeta.sandbox_backend})`);
+            }
             const tabLocal = document.getElementById("tab-term-local");
-            if (tabLocal) tabLocal.textContent = `💻 Lokal (${ptyPlatformMeta.backend || 'PTY'})`;
+            if (tabLocal) {
+                tabLocal.textContent = isEn
+                    ? `💻 Local (${ptyPlatformMeta.backend || 'PTY'})`
+                    : `💻 Lokal (${ptyPlatformMeta.backend || 'PTY'})`;
+            }
             const promptLabel = document.getElementById("term-prompt-label");
             if (promptLabel && currentTermMode === 'local') {
                 promptLabel.innerText = ptyPlatformMeta.os === 'windows' ? "PS >" : "$ ";
             }
+        }
+
+        async function ptyEnsureMetaLoaded() {
+            if (ptyRestorePromise) {
+                try { await ptyRestorePromise; } catch (e) {}
+                if (ptyMetaLoaded) return;
+            }
+            if (ptyMetaLoaded) return;
+            try {
+                const res = await fetch(`${API_BASE}/api/pty/sessions`);
+                if (!res.ok) return;
+                const data = await res.json();
+                ptyApplyPlatformMeta(data);
+            } catch (e) {}
         }
 
         function ptyEnsureLocalSession() {
@@ -1788,11 +1851,20 @@
             }
         }
 
-        function ptyWsUrl(profile, sessionId) {
+        function ptyWsUrl(profile, sessionId, opts) {
             const base = API_BASE.replace(/^http/, 'ws');
             const fallback = ptyPlatformMeta.default_profile || 'powershell';
-            let url = `${base}/api/pty/ws?profile=${encodeURIComponent(profile || fallback)}`;
-            if (sessionId) url += `&session_id=${encodeURIComponent(sessionId)}`;
+            const effProfile = profile || fallback;
+            let url = `${base}/api/pty/ws?profile=${encodeURIComponent(effProfile)}`;
+            if (sessionId) {
+                url += `&session_id=${encodeURIComponent(sessionId)}`;
+            } else {
+                const chatSid = (opts && opts.chatSessionId) || ptyGetActiveChatSessionId();
+                if (chatSid) url += `&chat_session_id=${encodeURIComponent(chatSid)}`;
+                if (opts && opts.cwd && effProfile !== 'sandbox') {
+                    url += `&cwd=${encodeURIComponent(opts.cwd)}`;
+                }
+            }
             return url;
         }
 
@@ -1805,11 +1877,23 @@
                 idx++;
                 const tab = document.createElement("button");
                 tab.className = "btn-outline";
-                tab.style.cssText = `padding:2px 8px; font-size:0.7rem; ${id === ptyActiveId ? 'border-color:var(--accent); color:var(--accent);' : ''}`;
-                const icons = { powershell: '🟢', cmd: '⚫', pwsh: '🔵', bash: '🐧', zsh: '⚡', sh: '🐚' };
-                tab.innerHTML = `${icons[s.profile] || '💻'} ${escapeHtml(s.profile)} #${idx}${s.alive ? '' : ' (beendet)'}`;
-                tab.title = `PTY-Session ${id} (${s.profile})`;
-                tab.onclick = () => ptyActivate(id);
+                const isSandbox = s.profile === 'sandbox';
+                const activeCss = id === ptyActiveId
+                    ? (isSandbox ? 'border-color:#22d3ee; color:#22d3ee;' : 'border-color:var(--accent); color:var(--accent);')
+                    : (isSandbox ? 'border-color:rgba(34,211,238,0.45);' : '');
+                tab.style.cssText = `padding:2px 8px; font-size:0.7rem; ${activeCss}`;
+                const icons = { powershell: '🟢', cmd: '⚫', pwsh: '🔵', bash: '🐧', zsh: '⚡', sh: '🐚', sandbox: '🐳' };
+                const labelName = isSandbox ? 'sandbox' : s.profile;
+                tab.innerHTML = `${icons[s.profile] || '💻'} ${escapeHtml(labelName)} #${idx}${s.alive ? '' : ' (beendet)'}`;
+                const metaParts = [`PTY-Session ${id} (${s.profile})`];
+                if (isSandbox) metaParts.push('Isolierter Container (/sandbox, --network=none)');
+                if (s.cwd) metaParts.push(`Ordner: ${s.cwd}`);
+                if (s.chatSessionId) metaParts.push(`Chat: ${s.chatSessionId}`);
+                tab.title = metaParts.join(' · ');
+                tab.onclick = () => {
+                    if (currentTermMode !== 'local') switchTermMode('local');
+                    ptyActivate(id);
+                };
                 strip.appendChild(tab);
                 const x = document.createElement("span");
                 x.style.cssText = "cursor:pointer; color:var(--text-secondary); margin-left:4px;";
@@ -1852,17 +1936,25 @@
             ptySessions.delete(id);
         }
 
-        async function ptyNewSession(profile, sessionId) {
+        async function ptyNewSession(profile, sessionId, opts) {
             const container = document.getElementById("pty-container");
-            if (!container || !window.Terminal) return;
+            if (!container || !window.Terminal) return null;
+            // Audit Round-2 Finding 3 + Round-3 Issue #1: Plattform-Metadaten (Standard-Profil
+            // bash vs powershell) vor dem ersten Host-Spawn sicherstellen — niemals rekursiv
+            // aus `ptyRestoreFromServer()` selbst heraus auf sich selbst warten.
+            if (!profile && !sessionId && !ptyMetaLoaded && !(opts && opts.skipMetaWait)) {
+                await ptyEnsureMetaLoaded();
+            }
             profile = profile || (document.getElementById("pty-profile-select") ? document.getElementById("pty-profile-select").value : (ptyPlatformMeta.default_profile || "powershell"));
+            if (currentTermMode !== 'local') switchTermMode('local', { skipAutoCreate: true });
 
             const term = new Terminal({
                 cursorBlink: true,
+                convertEol: true,
                 fontSize: 12.5,
                 fontFamily: "'JetBrains Mono', Consolas, 'Cascadia Code', monospace",
                 scrollback: 5000,
-                theme: { background: "#0a0e1a", foreground: "#d7e0ee", cursor: "#38bdf8" }
+                theme: { background: "#0a0e1a", foreground: "#d7e0ee", cursor: profile === 'sandbox' ? "#22d3ee" : "#38bdf8" }
             });
             const fit = (window.FitAddon && window.FitAddon.FitAddon) ? new window.FitAddon.FitAddon() : null;
             if (fit) term.loadAddon(fit);
@@ -1871,11 +1963,24 @@
             el.style.cssText = "position:absolute; inset:0; display:none;";
             container.appendChild(el);
             term.open(el);
+            if (profile === 'sandbox') {
+                term.write("\x1b[36m🐳 Starte isolierte Sandbox-Shell (/sandbox · /workspace:ro · --network=none)…\x1b[0m\r\n");
+            }
 
-            const ws = new WebSocket(ptyWsUrl(profile, sessionId));
+            const ws = new WebSocket(ptyWsUrl(profile, sessionId, opts));
             ws.binaryType = "arraybuffer";
-            const sess = { term, fit, ws, el, profile, alive: false };
+            const sess = {
+                term,
+                fit,
+                ws,
+                el,
+                profile,
+                alive: false,
+                cwd: (opts && opts.cwd) || null,
+                chatSessionId: (opts && opts.chatSessionId) || ptyGetActiveChatSessionId(),
+            };
             let tempId = `tmp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+            sess.id = tempId;
             ptySessions.set(tempId, sess);
 
             // xterm → Server: Tastatureingabe als JSON-Input (Text-Frames).
@@ -1890,19 +1995,25 @@
                 if (typeof ev.data === "string") {
                     let v; try { v = JSON.parse(ev.data); } catch (e) { return; }
                     if (v.type === "ready" && v.session_id) {
+                        const wasActive = (ptyActiveId === tempId);
                         // Temp-ID durch echte Session-ID ersetzen (Registry-Key).
                         ptySessions.delete(tempId);
                         sess.alive = true;
+                        sess.id = v.session_id;
+                        if (v.cwd) sess.cwd = v.cwd;
+                        if (v.chat_session_id) sess.chatSessionId = v.chat_session_id;
+                        if (typeof v.pipe_mode === 'boolean') ptyPlatformMeta.pipe_mode = v.pipe_mode;
                         tempId = v.session_id;
                         ptySessions.set(v.session_id, sess);
-                        if (!ptyActiveId || !ptySessions.has(ptyActiveId)) ptyActivate(v.session_id); else ptyRenderTabs();
+                        if (wasActive || !ptyActiveId || !ptySessions.has(ptyActiveId)) ptyActivate(v.session_id); else ptyRenderTabs();
                     } else if (v.type === "exit") {
                         sess.alive = false;
-                        term.write("\n\x1b[90m[Session beendet — Exit-Code " + (v.code ?? "?") + "]\x1b[0m\n");
+                        term.write("\r\n\x1b[90m[Session beendet — Exit-Code " + (v.code ?? "?") + "]\x1b[0m\r\n");
                         ptyRenderTabs();
                     } else if (v.type === "error") {
                         sess.alive = false;
-                        term.write("\n\x1b[31mFehler: " + escapeHtml(String(v.message || "")) + "\x1b[0m\n");
+                        const safeMsg = String(v.message || "").replace(/[\x00-\x1f\x7f]/g, ' ');
+                        term.write("\r\n\x1b[31mFehler: " + safeMsg + "\x1b[0m\r\n");
                         ptyRenderTabs();
                     }
                 } else if (ev.data instanceof ArrayBuffer) {
@@ -1914,7 +2025,7 @@
             ws.onclose = () => {
                 if (sess.alive) {
                     // Server-Seite lebt weiter (Registry) — Tab bleibt anhängbar.
-                    term.write("\n\x1b[90m[Verbindung getrennt — Session läuft im Gateway weiter]\x1b[0m\n");
+                    term.write("\r\n\x1b[90m[Verbindung getrennt — Session läuft im Gateway weiter]\x1b[0m\r\n");
                 }
                 sess.alive = false;
                 ptyRenderTabs();
@@ -1940,7 +2051,14 @@
             }
 
             requestAnimationFrame(() => { doFit(); term.focus(); });
-            if (!ptyActiveId || !ptySessions.has(ptyActiveId)) ptyActivate(tempId); else ptyRenderTabs();
+            if (opts && opts.activate) {
+                ptyActivate(tempId);
+            } else if (!ptyActiveId || !ptySessions.has(ptyActiveId)) {
+                ptyActivate(tempId);
+            } else {
+                ptyRenderTabs();
+            }
+            return sess;
         }
 
         let ptyResizeObserverGlobal = null;
@@ -1950,22 +2068,451 @@
             if (s && s._doFit) s._doFit();
         }
 
-        /* WP-8.2b: Nach SPA-Reload an laufende Gateway-Sessions anhängen (Registry überlebt), sonst frische Session starten. */
-        async function ptyRestoreFromServer() {
-            try {
-                const res = await fetch(`${API_BASE}/api/pty/sessions`);
-                const data = await res.json();
-                ptyApplyPlatformMeta(data);
-                for (const s of (data.sessions || [])) {
-                    if (!s.exited) await ptyNewSession(s.profile, s.id);
+        function ensureTerminalPaneVisible() {
+            const term = document.getElementById("pane-terminal");
+            if (term && term.style.display === "none") {
+                term.style.display = "flex";
+            }
+            const tr = document.getElementById("resizer-terminal");
+            if (tr && term && term.style.display !== "none") tr.style.display = "block";
+        }
+
+        async function ptyOpenSandboxShell() {
+            ensureTerminalPaneVisible();
+            switchTermMode('local', { skipAutoCreate: true });
+            await ptyEnsureMetaLoaded();
+            await ptyNewSession('sandbox', null, { activate: true, chatSessionId: ptyGetActiveChatSessionId() });
+        }
+
+        async function ptySyncToChatCwd() {
+            const cwd = ptyGetActiveChatCwd();
+            if (!cwd) {
+                if (typeof showButterbarNotice === 'function') showButterbarNotice('⚠ Kein Chat-Arbeitsverzeichnis gesetzt.');
+                return;
+            }
+            // Audit HIGH-1: Alle C0/C1-Steuerzeichen sowie Unicode-Zeilenumbrüche strikt ablehnen.
+            if (/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(cwd)) {
+                if (typeof showButterbarNotice === 'function') showButterbarNotice('⚠ Ungültige Steuerzeichen im Verzeichnispfad.');
+                return;
+            }
+            ensureTerminalPaneVisible();
+            switchTermMode('local', { skipAutoCreate: true });
+            await ptyEnsureMetaLoaded();
+
+            // Audit HIGH-1: Bei Anführungszeichen (inkl. PowerShell Unicode Smart-Quotes \u2018-\u201b)
+            // oder Shell-Metazeichen niemals via stdin `cd`/`Set-Location` injizieren, sondern eine
+            // frische Host-PTY direkt mit `lpCurrentDirectory`/`current_dir` (0 Shell-Parsing) öffnen.
+            const hasShellMetaOrQuotes = /['"\u2018\u2019\u201a\u201b%&|^<>!;`$()]/.test(cwd);
+            const active = ptySessions.get(ptyActiveId);
+            if (!hasShellMetaOrQuotes && active && active.alive && active.profile !== 'sandbox' && active.ws && active.ws.readyState === WebSocket.OPEN) {
+                if (active.profile === 'powershell' || active.profile === 'pwsh') {
+                    const escaped = cwd.replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&');
+                    active.ws.send(JSON.stringify({ type: "input", data: `Set-Location -LiteralPath '${escaped}'\r` }));
+                } else if (active.profile === 'cmd') {
+                    active.ws.send(JSON.stringify({ type: "input", data: `cd /d "${cwd}"\r\n` }));
+                } else {
+                    const escaped = cwd.replace(/'/g, "'\\''");
+                    active.ws.send(JSON.stringify({ type: "input", data: `cd -- '${escaped}'\n` }));
                 }
-            } catch (e) { /* Gateway nicht erreichbar → leer starten */ }
-            if (ptySessions.size === 0) {
-                await ptyNewSession();
+                active.cwd = cwd;
+                ptyRenderTabs();
+                try { active.term.focus(); } catch (e) {}
+                if (typeof showButterbarNotice === 'function') showButterbarNotice(`📂 Terminal gewechselt nach: ${cwd}`);
+                return;
+            }
+            const hostProfile = (active && active.profile && active.profile !== 'sandbox')
+                ? active.profile
+                : (ptyPlatformMeta.default_profile || 'powershell');
+            await ptyNewSession(hostProfile, null, { activate: true, cwd });
+            if (typeof showButterbarNotice === 'function') showButterbarNotice(`📂 Lokales Terminal gestartet in: ${cwd}`);
+        }
+
+        function ptyReadRecentBufferText(term, maxLines) {
+            if (!term) return '';
+            try {
+                const sel = typeof term.getSelection === 'function' ? String(term.getSelection() || '').trim() : '';
+                if (sel) return sel;
+                const buf = term.buffer && term.buffer.active;
+                if (!buf) return '';
+                const total = buf.length || 0;
+                const lines = [];
+                for (let i = total - 1; i >= 0 && lines.length < (maxLines || 55); i--) {
+                    const line = buf.getLine(i);
+                    if (!line) continue;
+                    const txt = line.translateToString(true);
+                    if (lines.length === 0 && !txt.trim()) continue;
+                    lines.push(txt);
+                }
+                return lines.reverse().join('\n').trim();
+            } catch (e) {
+                return '';
+            }
+        }
+
+        function ptyComputeMarkdownFence(text) {
+            const matches = String(text || '').match(/`+/g);
+            let maxRun = 2;
+            if (matches) {
+                for (const m of matches) {
+                    if (m.length > maxRun) maxRun = m.length;
+                }
+            }
+            return '`'.repeat(maxRun + 1);
+        }
+
+        function ptySendOutputToChat() {
+            let text = '';
+            let label = 'terminal';
+            if (currentTermMode === 'agent') {
+                text = (window.HermesAgentLiveTerm && typeof window.HermesAgentLiveTerm.getText === 'function')
+                    ? window.HermesAgentLiveTerm.getText()
+                    : '';
+                label = 'agent-terminal';
+            } else if (currentTermMode === 'remote') {
+                const out = document.getElementById("term-output");
+                text = out ? String(out.innerText || '').trim() : '';
+                label = 'remote-terminal';
+            } else {
+                const s = ptySessions.get(ptyActiveId);
+                if (s && s.term) {
+                    text = ptyReadRecentBufferText(s.term, 55);
+                    label = s.profile === 'sandbox' ? 'sandbox-shell' : `terminal (${s.profile})`;
+                }
+            }
+            if (!text) {
+                if (typeof showButterbarNotice === 'function') showButterbarNotice('ℹ Keine Terminal-Ausgabe zum Einfügen vorhanden.');
+                return;
+            }
+            const MAX_CHARS = 6000;
+            if (text.length > MAX_CHARS) {
+                text = '… [gekürzt]\n' + text.slice(text.length - MAX_CHARS);
+            }
+            const lineCount = text.split('\n').length;
+            const input = document.getElementById("chat-input");
+            if (!input) return;
+            if (typeof switchNav === 'function') switchNav('chat');
+            const fence = ptyComputeMarkdownFence(text);
+            const snippet = `${fence}${label}\n${text}\n${fence}`;
+            const cur = String(input.value || '');
+            input.value = cur.trim() ? `${cur.trimEnd()}\n\n${snippet}\n` : `${snippet}\n`;
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            input.focus();
+            if (typeof showButterbarNotice === 'function') {
+                showButterbarNotice(`📎 Terminal-Ausgabe (${lineCount} Zeilen) in den Chat eingefügt`);
+            }
+        }
+
+        // Audit HIGH-4 + Round-2 Finding 5: Striktes Zero-Trust-Sanitizing & Allowlist-Check:
+        // Entfernt C0, DEL, C1 (\u0080-\u009f), Unicode-Line-Separators & BiDi Overrides (inkl. \u061c),
+        // erlaubt ausschließlich `rusty_hermes ...` ohne Shell-Verkettung/Redirection/Subshells/Env-Expansion/Quotes.
+        function sanitizeStagedCliCommand(rawCmd) {
+            const stripped = String(rawCmd || '')
+                .replace(/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g, ' ')
+                .replace(/\s+/g, ' ')
+                .trim();
+            if (!stripped) return { ok: false, error: 'Leerer CLI-Befehl.' };
+            if (!/^rusty_hermes\s+/.test(stripped)) {
+                return { ok: false, error: 'Nur rusty_hermes-CLI-Befehle dürfen ins Terminal übergeben werden.' };
+            }
+            if (/[;&|`$<>()%^'"\u2018-\u201e]/.test(stripped)) {
+                return { ok: false, error: 'CLI-Befehl enthält blockierte Shell-Metazeichen.' };
+            }
+            return { ok: true, cmd: stripped };
+        }
+
+        // Zero-Trust-sichere CLI-Übergabe: zeigt den bereinigten `rusty_hermes`-Befehl sichtbar
+        // in der Prüf-Leiste oberhalb des lokalen Terminals an (kein blindes Pipe-Tippen, niemals
+        // automatische Ausführung — erst ein bewusster Klick/Enter des Nutzers führt ihn aus).
+        async function ptyStageCliCommand(rawCmd) {
+            const checked = sanitizeStagedCliCommand(rawCmd);
+            if (!checked.ok) {
+                if (typeof showButterbarNotice === 'function') showButterbarNotice(`⚠ ${checked.error}`);
+                return;
+            }
+            if (typeof switchNav === 'function') switchNav('chat');
+            ensureTerminalPaneVisible();
+            switchTermMode('local', { skipAutoCreate: true });
+            await ptyEnsureMetaLoaded();
+
+            const bar = document.getElementById("pty-cli-stage-bar");
+            const inp = document.getElementById("pty-cli-stage-input");
+            if (bar && inp) {
+                inp.value = checked.cmd;
+                bar.style.display = "flex";
+                inp.focus();
+                inp.setSelectionRange(inp.value.length, inp.value.length);
+                if (typeof showButterbarNotice === 'function') {
+                    showButterbarNotice('🔒 CLI-Befehl im Terminal vorbereitet — bitte prüfen und mit „▶ Ausführen“ oder Enter bestätigen.');
+                }
+                return;
+            }
+            if (typeof copyToClipboard === 'function') copyToClipboard(checked.cmd);
+            if (typeof showButterbarNotice === 'function') {
+                showButterbarNotice('📋 CLI-Befehl kopiert.');
+            }
+        }
+
+        function ptyDismissCliStageBar() {
+            const bar = document.getElementById("pty-cli-stage-bar");
+            const inp = document.getElementById("pty-cli-stage-input");
+            if (inp) inp.value = "";
+            if (bar) bar.style.display = "none";
+        }
+
+        function ptyCopyStagedCli() {
+            const inp = document.getElementById("pty-cli-stage-input");
+            const val = inp ? String(inp.value || '').trim() : '';
+            if (!val) return;
+            if (typeof copyToClipboard === 'function') copyToClipboard(val);
+            else if (navigator && navigator.clipboard) navigator.clipboard.writeText(val).catch(() => {});
+            if (typeof showButterbarNotice === 'function') showButterbarNotice('📋 CLI-Befehl kopiert');
+        }
+
+        async function ptyExecuteStagedCli() {
+            const inp = document.getElementById("pty-cli-stage-input");
+            const raw = inp ? inp.value : '';
+            const checked = sanitizeStagedCliCommand(raw);
+            if (!checked.ok) {
+                if (typeof showButterbarNotice === 'function') showButterbarNotice(`⚠ ${checked.error}`);
+                return;
+            }
+            ensureTerminalPaneVisible();
+            switchTermMode('local', { skipAutoCreate: true });
+            await ptyEnsureMetaLoaded();
+
+            let target = null;
+            const active = ptySessions.get(ptyActiveId);
+            if (active && active.alive && active.profile !== 'sandbox' && active.ws && active.ws.readyState === WebSocket.OPEN) {
+                target = active;
+            } else {
+                for (const s of ptySessions.values()) {
+                    if (s.alive && s.profile !== 'sandbox' && s.ws && s.ws.readyState === WebSocket.OPEN) {
+                        target = s;
+                        break;
+                    }
+                }
+            }
+            if (!target) {
+                const hostProfile = ptyPlatformMeta.default_profile || 'powershell';
+                target = await ptyNewSession(hostProfile, null, { activate: true });
+                if (target) {
+                    const deadline = Date.now() + 2500;
+                    while (Date.now() < deadline && !(target.alive && target.ws && target.ws.readyState === WebSocket.OPEN)) {
+                        await new Promise(r => setTimeout(r, 50));
+                    }
+                }
+            }
+            if (!target || !target.alive || !target.ws || target.ws.readyState !== WebSocket.OPEN) {
+                if (typeof copyToClipboard === 'function') copyToClipboard(checked.cmd);
+                if (typeof showButterbarNotice === 'function') {
+                    showButterbarNotice('📋 Terminal noch nicht bereit — CLI-Befehl stattdessen kopiert.');
+                }
+                return;
+            }
+            if (target.id && ptySessions.has(target.id)) ptyActivate(target.id);
+            const eol = target.profile === 'cmd' ? '\r\n' : (ptyPlatformMeta.os === 'windows' ? '\r' : '\n');
+            target.ws.send(JSON.stringify({ type: "input", data: checked.cmd + eol }));
+            ptyDismissCliStageBar();
+            try { target.term.focus(); } catch (e) {}
+            if (typeof showButterbarNotice === 'function') {
+                showButterbarNotice(`▶ Ausgeführt im lokalen Terminal: ${checked.cmd}`);
+            }
+        }
+        window.ptyStageCliCommand = ptyStageCliCommand;
+        window.ptyExecuteStagedCli = ptyExecuteStagedCli;
+        window.ptyCopyStagedCli = ptyCopyStagedCli;
+        window.ptyDismissCliStageBar = ptyDismissCliStageBar;
+
+        /* ── Option E: Read-Only Agent-Live-Output (nur lesend, 0 Schreibzugriff auf Host-PTY) ── */
+        const agentLiveEntries = [];
+        let agentLiveUnread = 0;
+
+        function extractAgentLiveCommand(name, argsSummary) {
+            const raw = String(argsSummary || '').trim();
+            if (!raw) return name || 'terminal_exec';
+            if (raw.startsWith('{')) {
+                try {
+                    const obj = JSON.parse(raw);
+                    if (name === 'terminal_exec') {
+                        const c = obj.cmd || obj.command;
+                        if (typeof c === 'string' && c.trim()) return c.trim().slice(0, 500);
+                    } else if (name === 'execute_code') {
+                        const code = obj.code || obj.script;
+                        if (typeof code === 'string' && code.trim()) {
+                            const firstLine = code.trim().split('\n')[0];
+                            return `[python] ${firstLine.slice(0, 300)}`;
+                        }
+                    }
+                } catch (e) {}
+            }
+            return raw.slice(0, 500);
+        }
+
+        function updateAgentLiveBadge() {
+            const badge = document.getElementById("term-agent-badge");
+            if (!badge) return;
+            if (agentLiveUnread > 0 && currentTermMode !== 'agent') {
+                badge.textContent = agentLiveUnread > 99 ? '99+' : String(agentLiveUnread);
+                badge.style.display = 'inline-block';
+            } else {
+                badge.style.display = 'none';
+            }
+        }
+
+        function renderAgentLiveTerminal() {
+            const box = document.getElementById("term-agent-output");
+            if (!box) return;
+            const isEn = typeof window.getUiLang === 'function' && window.getUiLang() === 'en';
+            if (agentLiveEntries.length === 0) {
+                box.innerHTML = isEn
+                    ? `<div style="color:#94a3b8;">[Agent Live · Read-Only] Shows commands &amp; output executed by the agent/subagent via <code>terminal_exec</code> or <code>execute_code</code>. Completely isolated from your local host shell.</div>`
+                    : `<div style="color:#94a3b8;">[Agent-Live · Nur Lesen] Zeigt Befehle &amp; Ausgaben an, die der Agent/Subagent über <code>terminal_exec</code> oder <code>execute_code</code> ausführt. Komplett getrennt von deiner lokalen Host-Shell.</div>`;
+                return;
+            }
+            const html = agentLiveEntries.map((e) => {
+                const statusBadge = e.done
+                    ? `<span style="color:#22c55e;">✔</span>`
+                    : `<span style="color:#38bdf8;">⏳</span>`;
+                const sessTag = e.sessionId ? `<span style="color:#64748b; font-size:0.7rem;">[${escapeHtml(String(e.sessionId).slice(0, 14))}]</span> ` : '';
+                const outBlock = e.output
+                    ? `<pre style="margin:0.2rem 0 0; white-space:pre-wrap; word-break:break-word; color:#e2e8f0; font-family:inherit; font-size:0.76rem;">${escapeHtml(e.output)}</pre>`
+                    : (!e.done ? `<div style="color:#94a3b8; font-size:0.72rem; font-style:italic;">${isEn ? 'Running…' : 'Läuft…'}</div>` : '');
+                return `<div style="padding:0.4rem 0; border-bottom:1px dashed rgba(148,163,184,0.2);">`
+                    + `<div>${statusBadge} <span style="color:#94a3b8; font-size:0.7rem;">${escapeHtml(e.ts)}</span> ${sessTag}<span style="color:#38bdf8; font-weight:600;">${escapeHtml(e.name)}</span> <code style="color:#f8fafc;">${escapeHtml(e.cmd)}</code></div>`
+                    + outBlock
+                    + `</div>`;
+            }).join('');
+            box.innerHTML = html;
+            box.scrollTop = box.scrollHeight;
+        }
+
+        window.HermesAgentLiveTerm = {
+            appendStart(meta) {
+                if (!meta) return;
+                const cmd = extractAgentLiveCommand(meta.name, meta.argsSummary);
+                // Audit LOW-1: Doppelte Start-Events (tool_call + tool.start) per callId deduplizieren.
+                if (meta.callId) {
+                    for (let i = agentLiveEntries.length - 1; i >= 0; i--) {
+                        if (agentLiveEntries[i].callId === meta.callId && !agentLiveEntries[i].done) {
+                            if (cmd && cmd !== (meta.name || 'terminal_exec')) agentLiveEntries[i].cmd = cmd;
+                            renderAgentLiveTerminal();
+                            return;
+                        }
+                    }
+                }
+                const ts = new Date().toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+                const entry = {
+                    callId: meta.callId || null,
+                    ts,
+                    sessionId: meta.sessionId || null,
+                    name: meta.name || 'terminal_exec',
+                    cmd,
+                    output: '',
+                    done: false,
+                };
+                agentLiveEntries.push(entry);
+                if (agentLiveEntries.length > 80) agentLiveEntries.splice(0, agentLiveEntries.length - 80);
+                if (currentTermMode !== 'agent') agentLiveUnread++;
+                updateAgentLiveBadge();
+                renderAgentLiveTerminal();
+            },
+            appendResult(meta) {
+                if (!meta) return;
+                const rawOut = String(meta.output ?? '');
+                const clipped = rawOut.length > 4000 ? rawOut.slice(0, 4000) + '\n… [gekürzt]' : rawOut;
+                let target = null;
+                if (meta.callId) {
+                    for (let i = agentLiveEntries.length - 1; i >= 0; i--) {
+                        if (agentLiveEntries[i].callId === meta.callId) {
+                            target = agentLiveEntries[i];
+                            break;
+                        }
+                    }
+                } else {
+                    // Audit LOW-1: Fallback bei fehlender callId — jüngsten offenen Eintrag mit gleichem Tool matchen.
+                    for (let i = agentLiveEntries.length - 1; i >= 0; i--) {
+                        const e = agentLiveEntries[i];
+                        if (!e.done && e.name === (meta.name || 'terminal_exec') && (!meta.sessionId || e.sessionId === meta.sessionId)) {
+                            target = e;
+                            break;
+                        }
+                    }
+                }
+                if (!target) {
+                    const ts = new Date().toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+                    target = {
+                        callId: meta.callId || null,
+                        ts,
+                        sessionId: meta.sessionId || null,
+                        name: meta.name || 'terminal_exec',
+                        cmd: meta.name || 'terminal_exec',
+                        output: clipped,
+                        done: true,
+                    };
+                    agentLiveEntries.push(target);
+                    if (agentLiveEntries.length > 80) agentLiveEntries.splice(0, agentLiveEntries.length - 80);
+                } else {
+                    target.output = clipped;
+                    target.done = true;
+                }
+                if (currentTermMode !== 'agent') agentLiveUnread++;
+                updateAgentLiveBadge();
+                renderAgentLiveTerminal();
+            },
+            clear() {
+                agentLiveEntries.length = 0;
+                agentLiveUnread = 0;
+                updateAgentLiveBadge();
+                renderAgentLiveTerminal();
+            },
+            getText() {
+                return agentLiveEntries.slice(-10).map(e => {
+                    const hdr = `[${e.ts}] ${e.name}: ${e.cmd}`;
+                    return e.output ? `${hdr}\n${e.output}` : hdr;
+                }).join('\n\n').trim();
+            },
+        };
+
+        /* WP-8.2b + Audit Round-3 Issue #1: Nach SPA-Reload an laufende Gateway-Sessions anhängen
+         * (Registry überlebt); `ptyRestorePromise` kapselt ausschließlich Fetch + Attach (kein
+         * selbst-rekursives `ptyNewSession()` mit `ptyEnsureMetaLoaded()` -> kein Deadlock),
+         * respektiert `opts.skipAutoCreate` (keine Doppel-Tabs beim Kaltstart) und setzt bei
+         * Netzwerkfehler `__ptyRestoreTried` zurück. */
+        async function ptyRestoreFromServer(opts) {
+            const skipAuto = !!(opts && opts.skipAutoCreate);
+            if (!ptyRestorePromise) {
+                ptyRestorePromise = (async () => {
+                    try {
+                        const res = await fetch(`${API_BASE}/api/pty/sessions`);
+                        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                        const data = await res.json();
+                        ptyApplyPlatformMeta(data);
+                        for (const s of (data.sessions || [])) {
+                            if (!s.exited) await ptyNewSession(s.profile, s.id, { skipMetaWait: true });
+                        }
+                    } catch (e) {
+                        // Gateway noch nicht bereit → späteren Restore erlauben.
+                        window.__ptyRestoreTried = false;
+                    }
+                })();
+                try {
+                    await ptyRestorePromise;
+                } finally {
+                    ptyRestorePromise = null;
+                }
+            } else {
+                try { await ptyRestorePromise; } catch (e) {}
+            }
+            if (!skipAuto && ptySessions.size === 0) {
+                await ptyNewSession(null, null, { skipMetaWait: true });
             }
         }
 
         function clearTerminal() {
+            if (currentTermMode === 'agent') {
+                if (window.HermesAgentLiveTerm) window.HermesAgentLiveTerm.clear();
+                return;
+            }
             if (currentTermMode === 'local') {
                 const s = ptySessions.get(ptyActiveId);
                 if (s) { try { s.term.clear(); } catch (e) {} return; }
@@ -1973,49 +2520,64 @@
             document.getElementById("term-output").innerHTML = "[Terminal bereinigt]";
         }
 
-        function switchTermMode(mode) {
+        function switchTermMode(mode, opts) {
             currentTermMode = mode;
             const tabLocal = document.getElementById("tab-term-local");
+            const tabAgent = document.getElementById("tab-term-agent");
             const tabRemote = document.getElementById("tab-term-remote");
             const promptLabel = document.getElementById("term-prompt-label");
             const out = document.getElementById("term-output");
+            const agentOut = document.getElementById("term-agent-output");
             const ptyContainer = document.getElementById("pty-container");
+            const promptRow = document.querySelector("#pane-terminal .terminal-prompt-row");
+
+            tabLocal?.classList.toggle("active", mode === 'local');
+            tabAgent?.classList.toggle("active", mode === 'agent');
+            tabRemote?.classList.toggle("active", mode === 'remote');
 
             if (mode === 'remote') {
-                tabLocal?.classList.remove("active");
-                tabRemote?.classList.add("active");
                 if (ptyContainer) ptyContainer.style.display = "none";
-                out.style.display = "";
-                const promptRow = document.querySelector("#pane-terminal .terminal-prompt-row");
+                if (agentOut) agentOut.style.display = "none";
+                if (out) out.style.display = "";
                 if (promptRow) promptRow.style.display = "";
                 const hostName = (activeRemoteSession && activeRemoteSession.target_hostname) ? activeRemoteSession.target_hostname : 'Fremd-PC';
                 if (promptLabel) {
                     promptLabel.innerText = `REMOTE (${hostName}) >`;
                     promptLabel.style.color = "#10b981";
                 }
-                out.innerHTML += `<div style="color:#10b981; font-weight:600; margin-top:0.5rem; border-top:1px dashed #334155; padding-top:0.4rem;">🌐 Remote Terminal aktiv: Verbunden mit ${escapeHtml(hostName)}. Befehle werden direkt auf dem Ziel-PC ausgeführt.</div>`;
+                if (out) {
+                    out.innerHTML += `<div style="color:#10b981; font-weight:600; margin-top:0.5rem; border-top:1px dashed #334155; padding-top:0.4rem;">🌐 Remote Terminal aktiv: Verbunden mit ${escapeHtml(hostName)}. Befehle werden direkt auf dem Ziel-PC ausgeführt.</div>`;
+                    out.scrollTop = out.scrollHeight;
+                }
+            } else if (mode === 'agent') {
+                if (ptyContainer) ptyContainer.style.display = "none";
+                if (out) out.style.display = "none";
+                if (promptRow) promptRow.style.display = "none";
+                if (agentOut) agentOut.style.display = "";
+                agentLiveUnread = 0;
+                updateAgentLiveBadge();
+                renderAgentLiveTerminal();
             } else {
-                tabLocal?.classList.add("active");
-                tabRemote?.classList.remove("active");
-                out.style.display = "none";
-                const promptRow = document.querySelector("#pane-terminal .terminal-prompt-row");
+                if (out) out.style.display = "none";
+                if (agentOut) agentOut.style.display = "none";
                 if (promptRow) promptRow.style.display = "none";
                 if (ptyContainer) ptyContainer.style.display = "";
                 if (promptLabel) {
                     promptLabel.innerText = ptyPlatformMeta.os === 'windows' ? "PS >" : "$ ";
                     promptLabel.style.color = "var(--accent)";
                 }
-                // WP-8.2b: Beim ersten Öffnen laufende Gateway-Sessions wiederherstellen, sonst frische Session.
-                if (ptySessions.size === 0 && !window.__ptyRestoreTried) {
+                // WP-8.2b + Audit Round-2 Finding 3 + Round-3 Issue #1: Laufende Gateway-Sessions
+                // wiederherstellen, `opts` durchreichen (kein Doppel-Tab bei `skipAutoCreate`) und
+                // niemals während einer laufenden Restore-Abfrage doppelt spawnen.
+                if (ptySessions.size === 0 && !window.__ptyRestoreTried && !ptyRestorePromise) {
                     window.__ptyRestoreTried = true;
-                    ptyRestoreFromServer().then(() => requestAnimationFrame(ptyFitActive));
-                } else if (ptySessions.size === 0) {
+                    ptyRestoreFromServer(opts).then(() => requestAnimationFrame(ptyFitActive));
+                } else if (ptySessions.size === 0 && !ptyRestorePromise && !(opts && opts.skipAutoCreate)) {
                     ptyNewSession();
                 } else {
                     requestAnimationFrame(ptyFitActive);
                 }
             }
-            out.scrollTop = out.scrollHeight;
         }
 
         async function handleTermKeydown(e) {
@@ -3679,8 +4241,53 @@
             }
 
             let fieldsHtml = '';
+            let terminalBackendBannerHtml = '';
+            let terminalBackendExtraHtml = '';
+            const activeTermBackend = (secId === 'advanced' && subId === 'terminal')
+                ? String((window.__configCache && window.__configCache['terminal.backend']) || (sub && sub.fields && sub.fields.find(fld => fld.key === 'terminal.backend')?.def) || 'local').trim().toLowerCase() || 'local'
+                : '';
+            if (secId === 'advanced' && subId === 'terminal') {
+                terminalBackendBannerHtml = `
+                    <div class="card" style="border-left:4px solid var(--accent); margin-bottom:0.85rem;">
+                        <div class="card-row" style="flex-wrap:wrap; gap:0.75rem; align-items:center;">
+                            <div class="card-info" style="flex:1; min-width:240px;">
+                                <div class="card-label">${escapeHtml(stx('term_backend_sb_title', '🛡️ Hinweis: Lokale Hermes-Sandbox vs. Terminal-Backend'))}</div>
+                                <div class="card-hint">${escapeHtml(stx('term_backend_sb_hint', 'Für die lokale Hermes-Sandbox (hermes-sandbox:dev, /sandbox, schreibgeschützter Workspace) bleibt das Ausführungs-Backend hier auf „local“. Konfiguriert wird die Sandbox unter Berechtigungen & Regeln → Dateisystem & Sandboxing.'))}</div>
+                            </div>
+                            <button type="button" class="btn-outline" style="white-space:nowrap; font-size:0.76rem;" data-on-click="selectSettingsSubpage('permissions', 'sandbox')">${escapeHtml(stx('term_backend_sb_btn', '🛡️ Zu Dateisystem & Sandboxing'))}</button>
+                        </div>
+                    </div>
+                `;
+                if (activeTermBackend === 'local') {
+                    terminalBackendExtraHtml = `
+                        <div class="card" style="border-left:3px solid #22c55e;">
+                            <div class="card-row">
+                                <div class="card-info">
+                                    <div class="card-label">${escapeHtml(stx('term_backend_local_title', '✔ Lokaler Modus aktiv'))}</div>
+                                    <div class="card-hint">${escapeHtml(stx('term_backend_local_hint', 'Shell-Befehle nutzen deine lokale Umgebung bzw. die konfigurierte Hermes-Sandbox. Zusätzliche docker-exec- oder SSH-Parameter werden bei „local“ nicht benötigt.'))}</div>
+                                </div>
+                            </div>
+                        </div>
+                    `;
+                } else if (['modal', 'daytona', 'vercel'].includes(activeTermBackend)) {
+                    terminalBackendExtraHtml = `
+                        <div class="card" style="border-left:3px solid #38bdf8;">
+                            <div class="card-row" style="flex-wrap:wrap; gap:0.75rem; align-items:center;">
+                                <div class="card-info" style="flex:1; min-width:240px;">
+                                    <div class="card-label">${escapeHtml(stx('term_backend_cloud_title', `☁️ Cloud-Sandbox (${activeTermBackend}) Konfiguration`, { backend: activeTermBackend }))}</div>
+                                    <div class="card-hint">${escapeHtml(stx('term_backend_cloud_hint', 'Cloud-Backends (modal / daytona / vercel) werden über API-Keys & Endpunkte im lokalen Passwort-Tresor bzw. als Umgebungsvariablen konfiguriert.'))}</div>
+                                </div>
+                                <button type="button" class="btn-outline" style="white-space:nowrap; font-size:0.76rem;" data-on-click="selectSettingsSubpage('vault', 'credentials')">${escapeHtml(stx('term_backend_cloud_btn', '🔑 Passwörter & Logins öffnen'))}</button>
+                            </div>
+                        </div>
+                    `;
+                }
+            }
             if (sub && sub.fields) {
                 sub.fields.forEach(f => {
+                    if (secId === 'advanced' && subId === 'terminal' && f.showWhenBackend && f.showWhenBackend !== activeTermBackend) {
+                        return;
+                    }
                     let control = '';
                     let chips = '';
 
@@ -3720,7 +4327,29 @@
                         const rawDisplayVal = f.type === 'boolean'
                             ? (f.def ? stx('bool_active', 'aktiv (true)') : stx('bool_inactive', 'inaktiv (false)'))
                             : ((f.optionLabels && f.optionLabels[String(f.def ?? '')]) || String(f.def ?? ''));
-                        const cliCmd = `rusty_hermes config set ${f.key} ${f.type === 'boolean' ? (f.def ? 'false' : 'true') : (String(f.def || '<wert>'))}`;
+                        // Audit HIGH-4: Kanonische CLI-Werte statt lokalisierter Anzeige-Labels (`&`, `(`),
+                        // und für reine Anzeige-Felder (`gateway.ws_status`) keinen unsicheren CLI-Set-Befehl erzeugen.
+                        let cliValueToken = '';
+                        if (f.type === 'boolean') {
+                            cliValueToken = f.def ? 'false' : 'true';
+                        } else if (f.key === 'permissions.sandbox_mode') {
+                            const low = String(f.def || '').toLowerCase();
+                            cliValueToken = low.includes('unrestricted') || low.includes('uneingeschränkt')
+                                ? 'unrestricted'
+                                : (low.includes('home') || low.includes('benutzerprofil') || low.includes('user profile')
+                                    ? 'home'
+                                    : 'project');
+                        } else if (f.key === 'gateway.ws_status') {
+                            cliValueToken = '';
+                        } else {
+                            const cand = String(f.def ?? '').trim();
+                            cliValueToken = (cand && /^[A-Za-z0-9._:@\/-]+$/.test(cand)) ? cand : '';
+                        }
+                        const cliCmd = cliValueToken ? `rusty_hermes config set ${f.key} ${cliValueToken}` : '';
+                        const cliButtonsHtml = cliCmd
+                            ? `<button type="button" class="btn-outline" style="font-size:0.74rem; padding:4px 9px;" data-cli-cmd="${escComposerAttr(cliCmd)}" data-on-click="window.HermesBackendHub && window.HermesBackendHub.copyCli(this.dataset.cliCmd)">${escapeHtml(stx('cli_copy', '📋 CLI kopieren'))}</button>`
+                              + `<button type="button" class="btn-outline" style="font-size:0.74rem; padding:4px 9px;" data-cli-cmd="${escComposerAttr(cliCmd)}" data-on-click="window.HermesBackendHub && window.HermesBackendHub.sendCliToTerminal(this.dataset.cliCmd)" title="${escapeHtml(stx('cli_send_term_tip', 'Befehl in die lokale Terminal-Prüfleiste einfügen (ohne automatische Ausführung)'))}">${escapeHtml(stx('cli_send_term', '▶ Terminal'))}</button>`
+                            : '';
                         if (f.key === 'security.prompt_guard.fail_closed' && window.HermesSecuritySettings) {
                             const cfgSnapshot = Object.assign({}, window.__configCache || {}, {
                                 'security.prompt_guard.fail_closed': (window.__configCache && window.__configCache['security.prompt_guard.fail_closed'] !== undefined)
@@ -3731,14 +4360,14 @@
                             control = `
                                 <div style="display:flex; align-items:center; gap:0.45rem; flex-wrap:wrap;">
                                     <span class="badge-status" id="settings-effective-fail-closed-badge" data-cli-only="true" style="background:${badge.bg}; color:${badge.color}; font-size:0.74rem;">${escapeHtml(badge.text)}</span>
-                                    <button type="button" class="btn-outline" style="font-size:0.74rem; padding:4px 9px;" data-cli-cmd="${escComposerAttr(cliCmd)}" data-on-click="window.HermesBackendHub && window.HermesBackendHub.copyCli(this.dataset.cliCmd)">${escapeHtml(stx('cli_copy', '📋 CLI kopieren'))}</button>
+                                    ${cliButtonsHtml}
                                 </div>
                             `;
                         } else {
                             control = `
                                 <div style="display:flex; align-items:center; gap:0.45rem; flex-wrap:wrap;">
                                     <span class="badge-status" data-cli-only="true" style="background:rgba(245,158,11,0.14); color:#fbbf24; font-size:0.74rem;">${escapeHtml(stx('cli_protected', `🔒 CLI-geschützt (${rawDisplayVal})`, { val: rawDisplayVal }))}</span>
-                                    <button type="button" class="btn-outline" style="font-size:0.74rem; padding:4px 9px;" data-cli-cmd="${escComposerAttr(cliCmd)}" data-on-click="window.HermesBackendHub && window.HermesBackendHub.copyCli(this.dataset.cliCmd)">${escapeHtml(stx('cli_copy', '📋 CLI kopieren'))}</button>
+                                    ${cliButtonsHtml}
                                 </div>
                             `;
                         }
@@ -3920,7 +4549,9 @@
                         <span>💾</span> ${escapeHtml(stx('save_all_btn', 'Einstellungen speichern'))}
                     </button>
                 </div>
+                ${terminalBackendBannerHtml}
                 ${fieldsHtml}
+                ${terminalBackendExtraHtml}
                 ${extraPetHtml}
                 ${extraSectionHtml}
             `;

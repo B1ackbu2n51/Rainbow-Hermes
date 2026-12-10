@@ -496,6 +496,7 @@
                     <div class="dock-pane" id="pane-terminal" style="display:none;">
                         <div class="dock-tabstrip" id="term-tabstrip">
                             <div class="dock-tab active" id="tab-term-local" data-on-click="switchTermMode('local')" data-i18n="term_local_tab">💻 Lokal (PTY)</div>
+                            <div class="dock-tab" id="tab-term-agent" data-on-click="switchTermMode('agent')" title="Nur-Lesen Live-Protokoll der Agenten-Terminalbefehle (komplett getrennt von deiner Host-Shell)"><span data-i18n="term_agent_tab">🤖 Agent-Live</span><span id="term-agent-badge" style="display:none; margin-left:4px; padding:0 5px; border-radius:999px; font-size:0.64rem; background:var(--accent); color:#041019; font-weight:700;">0</span></div>
                             <div class="dock-tab" id="tab-term-remote" style="display:none;" data-on-click="switchTermMode('remote')" data-i18n="term_remote_tab">🌐 Remote Terminal</div>
                             <!-- WP-8.2b: PTY-Session-Tabs + Profil-Wahl -->
                             <span id="pty-session-tabs" style="display:flex; gap:0.35rem; align-items:center;"></span>
@@ -503,8 +504,12 @@
                                 <option value="powershell">PowerShell</option>
                                 <option value="cmd">CMD</option>
                                 <option value="pwsh">PowerShell 7</option>
+                                <option value="sandbox">🐳 Sandbox-Shell (Chat)</option>
                             </select>
-                            <button class="btn-outline" style="padding:2px 6px; font-size:0.7rem;" data-on-click="ptyNewSession()" title="Neue PTY-Session über WebSocket" data-i18n="term_new_session">＋ Session</button>
+                            <button class="btn-outline" style="padding:2px 6px; font-size:0.7rem;" data-on-click="ptyNewSession()" title="Neue PTY-Session im aktiven Chat-Arbeitsverzeichnis starten" data-i18n="term_new_session">＋ Session</button>
+                            <button class="btn-outline" id="btn-pty-sandbox-shell" style="padding:2px 7px; font-size:0.7rem; border-color:#22d3ee; color:#22d3ee;" data-on-click="ptyOpenSandboxShell()" title="Interaktive Sandbox-Shell im isolierten Chat-Container (/sandbox, /workspace:ro, --network=none) starten" data-i18n="term_sandbox_btn">🐳 Sandbox</button>
+                            <button class="btn-outline" id="btn-pty-sync-cwd" style="padding:2px 7px; font-size:0.7rem;" data-on-click="ptySyncToChatCwd()" title="Aktives lokales Terminal in den Projektordner des aktuellen Chats wechseln" data-i18n="term_sync_cwd_btn">📂 Chat-Ordner</button>
+                            <button class="btn-outline" id="btn-pty-send-chat" style="padding:2px 7px; font-size:0.7rem;" data-on-click="ptySendOutputToChat()" title="Auswahl oder letzte Terminal-Zeilen als Kontext in den Chat-Composer übernehmen" data-i18n="term_send_chat_btn">📎 An Chat</button>
                             <button class="btn-outline" style="padding:2px 7px; font-size:0.7rem; border-color:var(--accent); color:var(--accent);" data-on-click="window.HermesCapabilities && window.HermesCapabilities.installPythonForConsole()" title="Python 3.12 für diese Konsole installieren & im PATH registrieren" data-i18n="term_install_python">🐍 Python installieren</button>
                             <div style="margin-left:auto; display:flex; gap:0.35rem; align-items:center;">
                                 <span id="remote-term-indicator" style="display:none; font-size:0.72rem; color:#10b981; font-weight:600; padding:2px 8px; background:rgba(16,185,129,0.12); border-radius:4px; border:1px solid #10b981;" data-i18n="term_remote_connected">🟢 Remote Verbunden</span>
@@ -513,8 +518,20 @@
                                 <button class="btn-outline" style="padding:2px 6px; font-size:0.7rem;" data-on-click="closeTerminalPane()">✕</button>
                             </div>
                         </div>
+                        <!-- Zero-Trust CLI Staging Bar: sichtbare Prüfung vor manueller Ausführung (auch im Windows Pipe-Modus) -->
+                        <div id="pty-cli-stage-bar" style="display:none; align-items:center; gap:0.4rem; padding:0.35rem 0.55rem; background:rgba(56,189,248,0.1); border-bottom:1px solid rgba(56,189,248,0.35); flex-wrap:wrap;">
+                            <span style="font-size:0.72rem; font-weight:600; color:var(--accent); white-space:nowrap;" data-i18n="term_cli_stage_label">🔒 CLI bereit (Enter prüfen):</span>
+                            <input type="text" id="pty-cli-stage-input" class="input-text" style="flex:1; min-width:220px; font-family:'JetBrains Mono', Consolas, monospace; font-size:0.74rem; padding:3px 8px;" data-on-keydown="if(event.key==='Enter'){event.preventDefault();ptyExecuteStagedCli();}else if(event.key==='Escape'){ptyDismissCliStageBar();}">
+                            <button type="button" class="btn-send" style="padding:3px 9px; font-size:0.72rem;" data-on-click="ptyExecuteStagedCli()" data-i18n="term_cli_stage_run">▶ Ausführen</button>
+                            <button type="button" class="btn-outline" style="padding:3px 8px; font-size:0.72rem;" data-on-click="ptyCopyStagedCli()" data-i18n="term_cli_stage_copy">📋 Kopieren</button>
+                            <button type="button" class="btn-outline" style="padding:3px 7px; font-size:0.72rem;" data-on-click="ptyDismissCliStageBar()" data-i18n-title="term_cli_stage_close" title="Vorschau schließen">✕</button>
+                        </div>
                         <!-- WP-8.2b: xterm.js PTY-Pane (Lokal-Modus) — echte ConPTY-Sessions via WS -->
                         <div id="pty-container" style="flex:1; min-height:0; position:relative; background:#0a0e1a;"></div>
+                        <!-- Read-Only Agent-Live-Output (nur lesend — kein Schreibzugriff des Agenten auf Host-PTY) -->
+                        <div class="terminal-output" id="term-agent-output" style="display:none; font-family:'JetBrains Mono', Consolas, monospace; font-size:0.78rem; line-height:1.45;">
+                            <div style="color:#94a3b8;">[Agent-Live · Nur Lesen] Zeigt Befehle &amp; Ausgaben an, die der Agent/Subagent über <code>terminal_exec</code> oder <code>execute_code</code> ausführt. Komplett getrennt von deiner lokalen Host-Shell.</div>
+                        </div>
                         <!-- Remote-Terminal-UI (eingebetteter Befehlsrunner, bleibt unverändert) — initial hidden (Lokal-Modus aktiv) -->
                         <div class="terminal-output" id="term-output" style="display:none;">
                             [Terminal] Shell Runner bereit.<br>

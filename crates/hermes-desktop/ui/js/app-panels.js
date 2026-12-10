@@ -215,6 +215,9 @@
                                 <button type="button" class="btn-outline" style="font-size:0.75rem;" data-cli-cmd="rusty_hermes config set security.profile ${targetProfile}" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">
                                     ${escapeHtml(pnlSt('pg_profile_cli_btn', `📋 CLI: auf ${targetProfile} stellen`, { target: targetProfile }))}
                                 </button>
+                                <button type="button" class="btn-outline" style="font-size:0.75rem;" data-cli-cmd="rusty_hermes config set security.profile ${targetProfile}" data-on-click="window.HermesBackendHub.sendCliToTerminal(this.dataset.cliCmd)" title="${escapeHtml(pnlSt('cli_send_term_tip', 'Befehl in die lokale Terminal-Eingabezeile einfügen (ohne automatisches Enter)'))}">
+                                    ${escapeHtml(pnlSt('cli_send_term', '▶ Terminal'))}
+                                </button>
                             </div>
                         </div>
                     </div>
@@ -829,6 +832,14 @@
                         ? '🔒 Sicherheitsprofil "strict" aktiv — Prompt Guard Fail-Closed ist eingeschaltet.'
                         : '🛡️ Sicherheitsprofil "standard" aktiv.');
                 }
+            } else if (key === 'terminal.backend') {
+                window.__configCache = window.__configCache || {};
+                window.__configCache['terminal.backend'] = String(val || 'local').trim() || 'local';
+                if (typeof activeSettingsSection !== 'undefined' && activeSettingsSection === 'advanced'
+                    && typeof activeSettingsSubpage !== 'undefined' && activeSettingsSubpage === 'terminal'
+                    && typeof renderSettingsContent === 'function') {
+                    renderSettingsContent('advanced', 'terminal');
+                }
             }
         }
 
@@ -1275,6 +1286,7 @@
                             <div style="display:flex; align-items:center; gap:0.45rem;">
                                 <label class="switch" style="opacity:0.55;"><input type="checkbox" id="gr-yolo-mode" disabled data-cli-only="true"><span class="slider"></span></label>
                                 <button type="button" class="btn-outline" style="font-size:0.72rem; padding:3px 8px;" data-cli-cmd="rusty_hermes config set security.yolo_mode true" data-on-click="window.HermesBackendHub && window.HermesBackendHub.copyCli(this.dataset.cliCmd)">📋 CLI</button>
+                                <button type="button" class="btn-outline" style="font-size:0.72rem; padding:3px 8px;" data-cli-cmd="rusty_hermes config set security.yolo_mode true" data-on-click="window.HermesBackendHub && window.HermesBackendHub.sendCliToTerminal(this.dataset.cliCmd)" title="Befehl in die lokale Terminal-Eingabezeile einfügen (ohne automatisches Enter)">▶ Terminal</button>
                             </div>
                         </div>
                     </div>

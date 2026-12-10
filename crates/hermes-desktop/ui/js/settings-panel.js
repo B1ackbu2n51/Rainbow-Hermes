@@ -240,12 +240,12 @@
                         { key: 'skills.auto_preload_max', label: 'Max. vorgeladene Skills pro Turn', hint: 'Obergrenze automatisch vorgeladener Skills pro Nachricht (0–8, Standard: 3).', type: 'number', min: '0', max: '8', def: '3' }
                     ]},
                     { id: 'terminal', title: 'Terminal-Backend', fields: [
-                        { key: 'terminal.backend', label: 'Ausführungs-Backend', hint: 'Ausführungsumgebung für Befehle (kein stiller lokaler Fallback bei docker/ssh/modal/daytona/vercel).', type: 'select', options: ['local', 'docker', 'ssh', 'modal', 'daytona', 'vercel'], def: 'local' },
-                        { key: 'terminal.docker_container', label: 'Docker Container-Name / ID', hint: 'Pflichtfeld bei Backend "docker" (ausgeführt via docker exec -i).', type: 'text', def: '' },
-                        { key: 'terminal.docker_workdir', label: 'Docker Arbeitsverzeichnis', hint: 'Optionaler Container-Pfad für docker exec -w.', type: 'text', def: '' },
-                        { key: 'terminal.ssh_host', label: 'SSH Zielhost (user@host)', hint: 'Pflichtfeld bei Backend "ssh" (nicht-interaktives BatchMode=yes).', type: 'text', def: '' },
-                        { key: 'terminal.ssh_port', label: 'SSH Port', hint: 'Optionaler TCP-Port für SSH-Verbindungen.', type: 'number', def: '22' },
-                        { key: 'terminal.ssh_identity_file', label: 'SSH Key-Datei (-i)', hint: 'Optionaler Pfad zum privaten SSH-Schlüssel.', type: 'text', def: '' }
+                        { key: 'terminal.backend', label: 'Ausführungs-Backend (Host / Fremd-Container / SSH)', hint: 'Standard: „local“ (nutzt automatisch die lokale Hermes-Sandbox aus Berechtigungen & Regeln). Nur auf docker/ssh/modal/daytona/vercel umstellen, wenn Befehle in einem bestehenden Fremd-Container oder Remote-System laufen sollen (kein stiller lokaler Fallback).', type: 'select', options: ['local', 'docker', 'ssh', 'modal', 'daytona', 'vercel'], def: 'local' },
+                        { key: 'terminal.docker_container', label: 'Bestehender Docker-Container für docker exec (nicht Hermes-Sandbox)', hint: 'Pflichtfeld bei Backend „docker“ — Name oder ID eines bereits laufenden Containers (ausgeführt via docker exec -i).', type: 'text', def: '', showWhenBackend: 'docker' },
+                        { key: 'terminal.docker_workdir', label: 'Arbeitsverzeichnis im Ziel-Container (docker exec -w)', hint: 'Optionaler Container-Pfad für docker exec -w.', type: 'text', def: '', showWhenBackend: 'docker' },
+                        { key: 'terminal.ssh_host', label: 'SSH Zielhost (user@host)', hint: 'Pflichtfeld bei Backend „ssh“ (nicht-interaktives BatchMode=yes).', type: 'text', def: '', showWhenBackend: 'ssh' },
+                        { key: 'terminal.ssh_port', label: 'SSH Port', hint: 'Optionaler TCP-Port für SSH-Verbindungen.', type: 'number', def: '22', showWhenBackend: 'ssh' },
+                        { key: 'terminal.ssh_identity_file', label: 'SSH Key-Datei (-i)', hint: 'Optionaler Pfad zum privaten SSH-Schlüssel.', type: 'text', def: '', showWhenBackend: 'ssh' }
                     ]},
                     { id: 'output', title: 'Ausgabelimits', fields: [
                         { key: 'tool_output.max_bytes', label: 'Terminal-Ausgabelimit (Bytes)', hint: 'Puffergröße für Terminal-Ausgaben.', type: 'number', def: '100000' }

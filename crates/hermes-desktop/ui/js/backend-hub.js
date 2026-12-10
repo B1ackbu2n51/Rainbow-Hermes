@@ -51,9 +51,28 @@
         notify('📋 In Zwischenablage kopiert');
     }
 
-    function copyProfileScopedCli(rawCmd) {
+    function resolveActiveProfileName() {
+        // Audit Round-2 Finding 2: Sobald eine autoritative Profil-Quelle (inkl. 'default')
+        // bekannt ist, sofort zurückgeben — niemals über 'default' hinweg in lokalisierte
+        // Anzeige-Labels ("Standard") oder ein veraltetes `activeSecurityProfile` fallen.
+        const authoritative = [
+            global.__activeProfileName,
+            global.currentActiveProfile,
+            (global.document && global.document.getElementById('settings-active-profile-pill')?.textContent),
+            activeSecurityProfile,
+        ];
+        for (const c of authoritative) {
+            const p = String(c || '').trim();
+            if (!p) continue;
+            if (p.toLowerCase() === 'default') return 'default';
+            if (/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(p)) return p;
+        }
+        return 'default';
+    }
+
+    function formatProfileScopedCli(rawCmd) {
         let cmd = String(rawCmd || '');
-        const prof = String(activeSecurityProfile || '').trim();
+        const prof = resolveActiveProfileName();
         if (prof && prof.toLowerCase() !== 'default' && !cmd.includes('--profile ')) {
             if (cmd.startsWith('rusty_hermes config set ')) {
                 cmd = cmd.replace('rusty_hermes config set ', `rusty_hermes config --profile ${prof} set `);
@@ -61,7 +80,21 @@
                 cmd = cmd.replace('rusty_hermes sandbox ', `rusty_hermes sandbox --profile ${prof} `);
             }
         }
+        return cmd;
+    }
+
+    function copyProfileScopedCli(rawCmd) {
+        copyText(formatProfileScopedCli(rawCmd));
+    }
+
+    function sendProfileScopedCliToTerminal(rawCmd) {
+        const cmd = formatProfileScopedCli(rawCmd);
+        if (typeof global.ptyStageCliCommand === 'function') {
+            global.ptyStageCliCommand(cmd);
+            return;
+        }
         copyText(cmd);
+        notify('📋 CLI-Befehl kopiert (Terminal nicht bereit)');
     }
 
     async function fetchJson(path, opts) {
@@ -118,7 +151,7 @@
             const checksHtml = checks.map((c) => {
                 const clr = lvlColor(c.level);
                 const cliBtn = c.cli_only && c.cli_cmd
-                    ? `<button type="button" class="btn-outline" style="font-size:0.72rem; padding:3px 8px;" data-cli-cmd="${escAttr(c.cli_cmd)}" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">📋 CLI</button>`
+                    ? `<button type="button" class="btn-outline" style="font-size:0.72rem; padding:3px 8px;" data-cli-cmd="${escAttr(c.cli_cmd)}" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">📋 CLI</button><button type="button" class="btn-outline" style="font-size:0.72rem; padding:3px 8px;" data-cli-cmd="${escAttr(c.cli_cmd)}" data-on-click="window.HermesBackendHub.sendCliToTerminal(this.dataset.cliCmd)" title="Befehl in die lokale Terminal-Eingabezeile einfügen (ohne automatisches Enter)">▶ Terminal</button>`
                     : '';
                 const cliTag = c.cli_only
                     ? `<span style="font-size:0.68rem; padding:2px 6px; border-radius:999px; background:rgba(148,163,184,0.15); color:var(--text-secondary);">${escHtml(hubSt('eff_sec_cli_tag', 'CLI-geschützt'))}</span>`
@@ -277,6 +310,9 @@
                                 <button type="button" class="btn-outline" style="font-size:0.74rem;" data-cli-cmd="rusty_hermes config set security.prompt_guard.variant ${escAttr(id)}" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">
                                     📋 CLI aktivieren
                                 </button>
+                                <button type="button" class="btn-outline" style="font-size:0.74rem;" data-cli-cmd="rusty_hermes config set security.prompt_guard.variant ${escAttr(id)}" data-on-click="window.HermesBackendHub.sendCliToTerminal(this.dataset.cliCmd)" title="Befehl in die lokale Terminal-Eingabezeile einfügen (ohne automatisches Enter)">
+                                    ▶ Terminal
+                                </button>
                             </div>
                         </div>
                     </div>
@@ -334,9 +370,10 @@
                         <div style="display:flex; gap:0.4rem; flex-wrap:wrap;">
                             <button type="button" class="btn-outline" data-cli-cmd="rusty_hermes config set permissions.sandbox_backend wsl_bwrap" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">📋 wsl_bwrap CLI</button>
                             <button type="button" class="btn-outline" data-cli-cmd="${escAttr(sbCliBuildCmd)}" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">🐳 Dev-Image bauen CLI</button>
+                            <button type="button" class="btn-outline" data-cli-cmd="${escAttr(sbCliBuildCmd)}" data-on-click="window.HermesBackendHub.sendCliToTerminal(this.dataset.cliCmd)" title="Befehl in die lokale Terminal-Eingabezeile einfügen (ohne automatisches Enter)">▶ Dev-Image im Terminal</button>
                             <button type="button" class="btn-outline" data-cli-cmd="rusty_hermes config set permissions.sandbox_backend docker" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">🐳 docker CLI</button>
                             <button type="button" class="btn-outline" data-cli-cmd="rusty_hermes config set security.profile strict" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">🛡 Strict-Profil CLI</button>
-                            <button type="button" class="btn-outline" data-cli-cmd="rusty_hermes security audit" data-on-click="window.HermesBackendHub.copyCli(this.dataset.cliCmd)">🩺 Audit CLI</button>
+                            <button type="button" class="btn-outline" data-cli-cmd="rusty_hermes security audit" data-on-click="window.HermesBackendHub.sendCliToTerminal(this.dataset.cliCmd)" title="Befehl in die lokale Terminal-Eingabezeile einfügen (ohne automatisches Enter)">🩺 Audit im Terminal</button>
                         </div>
                     </div>
                 </div>
@@ -1494,6 +1531,7 @@
 
     const api = {
         copyCli: copyProfileScopedCli,
+        sendCliToTerminal: sendProfileScopedCliToTerminal,
         renderEffectiveSecurityPanel,
         refreshEffectiveSecurityPanel,
         renderPromptGuardPanel,

@@ -1149,7 +1149,11 @@ fn resolve_absolute_sandbox_dir(project_dir: Option<&str>) -> Option<String> {
     let raw = project_dir.map(str::trim).filter(|s| !s.is_empty());
     let candidate: PathBuf = match raw {
         Some(s) if s != "." => {
-            if s.contains('\0') || s.contains('\n') || s.contains('\r') {
+            if s.contains('\0')
+                || s.contains('\n')
+                || s.contains('\r')
+                || crate::guardrails::GuardrailConfig::is_unc_or_nt_device_path(s)
+            {
                 return None;
             }
             let p = PathBuf::from(s);
@@ -1161,9 +1165,18 @@ fn resolve_absolute_sandbox_dir(project_dir: Option<&str>) -> Option<String> {
         }
         _ => std::env::current_dir().ok()?,
     };
+    let cand_str = candidate.to_string_lossy();
+    if crate::guardrails::GuardrailConfig::is_unc_or_nt_device_path(&cand_str) {
+        return None;
+    }
     let resolved = std::fs::canonicalize(&candidate).unwrap_or(candidate);
     let text = strip_verbatim_prefix(&resolved);
-    if text.is_empty() || text == "." || text.contains('\0') || text.contains('\n') {
+    if text.is_empty()
+        || text == "."
+        || text.contains('\0')
+        || text.contains('\n')
+        || crate::guardrails::GuardrailConfig::is_unc_or_nt_device_path(&text)
+    {
         return None;
     }
     Some(text)
@@ -1719,24 +1732,65 @@ pub fn wrap_command_for_backend_with_limits(
     wrap_command_for_backend_inner(backend, cmd, project_dir, limits)
 }
 
-fn wrap_command_for_backend_inner(
-    backend: &SandboxBackend,
-    cmd: &str,
+struct ResolvedSandboxMounts {
+    abs_dir: String,
+    mount_root: String,
+    workdir_rel: Option<String>,
+    resolved_extras: Vec<String>,
+    primary_rw: bool,
+    att_mount: Option<String>,
+    sandbox_mount: Option<String>,
+    parent_sandbox_mount: Option<String>,
+    shared_mount: Option<(String, &'static str)>,
+    skills_mount: Option<String>,
+    safe_tz: Option<String>,
+}
+
+fn has_forbidden_mount_colon(abs_path: &str) -> bool {
+    if cfg!(windows) {
+        let bytes = abs_path.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            abs_path[2..].contains(':')
+        } else {
+            abs_path.contains(':')
+        }
+    } else {
+        abs_path.contains(':')
+    }
+}
+
+fn resolve_sandbox_mounts_inner(
     project_dir: Option<&str>,
     limits: &SandboxLimits,
-) -> Option<(String, Vec<String>)> {
-    if matches!(backend, SandboxBackend::Os) {
-        return None;
-    }
+) -> Option<ResolvedSandboxMounts> {
     let abs_dir = resolve_absolute_sandbox_dir(project_dir)?;
-    // Audit M3 + Round 2 #1 (Fail-Closed): Chat-Anhangsverzeichnisse sowie deren Überordner
-    // (z. B. `<hermes_data>`, `$HOME`) dürfen NIEMALS als RW-Workspace (`project_dir` oder
-    // `extra_dirs`) in Container/bwrap gemountet werden — ausschließlich schreibgeschützt via `/attachments:ro`.
-    // Analog dürfen fremde Session-Sandboxes oder `<hermes_data>/sandboxes` nicht als Workspace gemountet werden.
-    if crate::guardrails::GuardrailConfig::path_overlaps_any_attachments_root(&abs_dir)
-        || crate::guardrails::GuardrailConfig::path_overlaps_any_sandboxes_root(&abs_dir)
-        || limits.path_overlaps_skills(&abs_dir)
-    {
+    // Audit Round-2 Finding 4: Standard-`blocked_paths` (`~/.ssh`, `~/.aws`, `C:\Windows`, ...)
+    // stets beibehalten und um explizite `limits.blocked_paths` ergänzen (analog `resolve_safe_shared_mount_dir`).
+    let mut blocked_guard = crate::guardrails::GuardrailConfig::default();
+    for bp in &limits.blocked_paths {
+        let trimmed = bp.trim();
+        if !trimmed.is_empty()
+            && !blocked_guard
+                .blocked_paths
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(trimmed))
+        {
+            blocked_guard.blocked_paths.push(trimmed.to_string());
+        }
+    }
+    let is_disallowed_workspace_mount = |p: &str| -> bool {
+        crate::guardrails::GuardrailConfig::is_unc_or_nt_device_path(p)
+            || has_forbidden_mount_colon(p)
+            || is_broad_forbidden_extra_mount(p)
+            || blocked_guard.path_blocked(p)
+            || crate::guardrails::GuardrailConfig::path_overlaps_any_attachments_root(p)
+            || crate::guardrails::GuardrailConfig::path_overlaps_any_sandboxes_root(p)
+            || limits.path_overlaps_skills(p)
+    };
+    // Audit M3 + Round 2 #1 + v0.5.17 HIGH-2 (Fail-Closed): Chat-Anhangsverzeichnisse,
+    // fremde Session-Sandboxes, Skills, `blocked_paths`, breite Host-Wurzeln sowie `:` im Pfad
+    // dürfen NIEMALS als Workspace (`project_dir` oder `extra_dirs`) gemountet werden.
+    if is_disallowed_workspace_mount(&abs_dir) {
         return None;
     }
     let att_mount = resolve_safe_attachment_mount_dir(limits.session_attachments_dir.as_deref());
@@ -1765,10 +1819,7 @@ fn wrap_command_for_backend_inner(
         let Some(abs_ex) = resolve_absolute_sandbox_dir(Some(raw)) else {
             continue;
         };
-        if is_broad_forbidden_extra_mount(&abs_ex)
-            || crate::guardrails::GuardrailConfig::path_overlaps_any_attachments_root(&abs_ex)
-            || crate::guardrails::GuardrailConfig::path_overlaps_any_sandboxes_root(&abs_ex)
-            || limits.path_overlaps_skills(&abs_ex)
+        if is_disallowed_workspace_mount(&abs_ex)
             || candidate_extras.iter().any(|e| e.eq_ignore_ascii_case(&abs_ex))
         {
             continue;
@@ -1790,10 +1841,7 @@ fn wrap_command_for_backend_inner(
             workdir_rel = Some(rel);
         }
     }
-    if crate::guardrails::GuardrailConfig::path_overlaps_any_attachments_root(&mount_root)
-        || crate::guardrails::GuardrailConfig::path_overlaps_any_sandboxes_root(&mount_root)
-        || limits.path_overlaps_skills(&mount_root)
-    {
+    if is_disallowed_workspace_mount(&mount_root) {
         return None;
     }
     let mut resolved_extras: Vec<String> = Vec::new();
@@ -1807,6 +1855,66 @@ fn wrap_command_for_backend_inner(
         resolved_extras.push(ex);
     }
     let primary_rw = is_mount_dir_writable(&mount_root, limits);
+    Some(ResolvedSandboxMounts {
+        abs_dir,
+        mount_root,
+        workdir_rel,
+        resolved_extras,
+        primary_rw,
+        att_mount,
+        sandbox_mount,
+        parent_sandbox_mount,
+        shared_mount,
+        skills_mount,
+        safe_tz,
+    })
+}
+
+fn resolve_effective_docker_tz(safe_image: &str, tz: &str) -> String {
+    if is_bare_alpine_image_without_tzdata(safe_image) && tz.contains('/') {
+        let lower_tz = tz.to_ascii_lowercase();
+        if matches!(
+            lower_tz.as_str(),
+            "etc/utc"
+                | "etc/gmt"
+                | "etc/gmt+0"
+                | "etc/gmt-0"
+                | "etc/gmt0"
+                | "etc/uct"
+                | "etc/universal"
+                | "etc/zulu"
+        ) {
+            "UTC0".to_string()
+        } else {
+            format_posix_tz_from_offset_secs(chrono::Local::now().offset().local_minus_utc())
+        }
+    } else {
+        tz.to_string()
+    }
+}
+
+fn wrap_command_for_backend_inner(
+    backend: &SandboxBackend,
+    cmd: &str,
+    project_dir: Option<&str>,
+    limits: &SandboxLimits,
+) -> Option<(String, Vec<String>)> {
+    if matches!(backend, SandboxBackend::Os) {
+        return None;
+    }
+    let ResolvedSandboxMounts {
+        abs_dir,
+        mount_root,
+        workdir_rel,
+        resolved_extras,
+        primary_rw,
+        att_mount,
+        sandbox_mount,
+        parent_sandbox_mount,
+        shared_mount,
+        skills_mount,
+        safe_tz,
+    } = resolve_sandbox_mounts_inner(project_dir, limits)?;
     match backend {
         SandboxBackend::Os => None,
         SandboxBackend::WslBwrap => {
@@ -2120,28 +2228,7 @@ fn wrap_command_for_backend_inner(
                 // Audit H3 + F6: Nackte `alpine:*`/`alpine@*`-Basisimages ohne `tzdata` ignorieren
                 // IANA-Pfade (`Europe/Berlin`) und fallen still auf UTC zurück — dafür greift für
                 // explizite `Etc/UTC`/`Etc/GMT*`-Angaben direkt `UTC0`, sonst der POSIX-Host-Offset (`LOC-1`).
-                let eff_tz = if is_bare_alpine_image_without_tzdata(&safe_image) && tz.contains('/') {
-                    let lower_tz = tz.to_ascii_lowercase();
-                    if matches!(
-                        lower_tz.as_str(),
-                        "etc/utc"
-                            | "etc/gmt"
-                            | "etc/gmt+0"
-                            | "etc/gmt-0"
-                            | "etc/gmt0"
-                            | "etc/uct"
-                            | "etc/universal"
-                            | "etc/zulu"
-                    ) {
-                        "UTC0".to_string()
-                    } else {
-                        format_posix_tz_from_offset_secs(
-                            chrono::Local::now().offset().local_minus_utc(),
-                        )
-                    }
-                } else {
-                    tz.clone()
-                };
+                let eff_tz = resolve_effective_docker_tz(&safe_image, tz);
                 args.push("-e".to_string());
                 args.push(format!("TZ={eff_tz}"));
             }
@@ -2160,6 +2247,438 @@ fn wrap_command_for_backend_inner(
                 cmd.to_string(),
             ]);
             Some((bin.to_string(), args))
+        }
+    }
+}
+
+/// Spezifikation zum Start einer gehärteten interaktiven Sandbox-Shell (z. B. aus dem Terminal-Deck).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InteractiveSandboxShellSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    /// Optionales `(engine, container_name)`-Paar für sauberes `docker/podman rm -f` beim Beenden.
+    pub container_cleanup: Option<(String, String)>,
+}
+
+fn validate_ephemeral_container_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let ok = !trimmed.is_empty()
+        && trimmed.len() <= 63
+        && trimmed.as_bytes()[0].is_ascii_alphanumeric()
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+    if ok {
+        Ok(trimmed.to_string())
+    } else {
+        Err(format!("Ungültiger Container-Name für Sandbox-Shell: '{trimmed}'"))
+    }
+}
+
+/// Baut einen gehärteten interaktiven Shell-Aufruf (`sh -i`) für das aktive Sandbox-Backend
+/// (`docker`, `podman`, `bwrap`, `wsl_bwrap`) mit exakt denselben Mounts und Isolations-Flags
+/// (`--rm`, `--network=none`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`,
+/// `--user=65534:65534`, `/workspace[:ro]`, `/workspaces/N[:ro]`, `/sandbox`, `/parent-sandbox:ro`,
+/// `/shared[:ro]`, `/attachments:ro`, `/skills:ro`, `TZ`) wie `terminal_exec`.
+pub fn build_interactive_sandbox_shell_command(
+    backend: &SandboxBackend,
+    project_dir: Option<&str>,
+    limits: &SandboxLimits,
+    allocate_tty: bool,
+    container_name: Option<&str>,
+) -> Result<InteractiveSandboxShellSpec, String> {
+    limits.validate()?;
+    if matches!(backend, SandboxBackend::Os) {
+        return Err(
+            "Sandbox-Shell erfordert ein isoliertes Sandbox-Backend (docker, podman, bwrap oder wsl_bwrap). Aktuell ist 'os' aktiv — aktiviere z. B. Docker via `rusty_hermes sandbox build-image --activate`."
+                .to_string(),
+        );
+    }
+    let ResolvedSandboxMounts {
+        abs_dir,
+        mount_root,
+        workdir_rel,
+        resolved_extras,
+        primary_rw,
+        att_mount,
+        sandbox_mount,
+        parent_sandbox_mount,
+        shared_mount,
+        skills_mount,
+        safe_tz,
+    } = resolve_sandbox_mounts_inner(project_dir, limits).ok_or_else(|| {
+        "Sandbox-Shell konnte das Arbeitsverzeichnis nicht sicher auflösen (Fail-Closed: bitte gültiges Projektverzeichnis wählen)."
+            .to_string()
+    })?;
+
+    match backend {
+        SandboxBackend::Os => unreachable!(),
+        SandboxBackend::WslBwrap => {
+            let wsl_mount = windows_path_to_wsl(&mount_root)
+                .ok_or_else(|| "Windows-Pfad konnte nicht nach WSL konvertiert werden.".to_string())?;
+            let wsl_chdir = windows_path_to_wsl(&abs_dir)
+                .ok_or_else(|| "Windows-Arbeitsverzeichnis konnte nicht nach WSL konvertiert werden.".to_string())?;
+            let mut args = vec!["--exec".to_string(), "bwrap".to_string()];
+            append_minimal_bwrap_fs_args(&mut args, false);
+            args.extend([
+                "--dir".to_string(),
+                wsl_mount.clone(),
+                if primary_rw { "--bind" } else { "--ro-bind" }.to_string(),
+                wsl_mount.clone(),
+                wsl_mount.clone(),
+            ]);
+            for ex in &resolved_extras {
+                if let Some(wsl_ex) = windows_path_to_wsl(ex)
+                    && wsl_ex != wsl_mount
+                    && !is_broad_forbidden_extra_mount(&wsl_ex)
+                {
+                    let ex_rw = is_mount_dir_writable(ex, limits);
+                    args.extend([
+                        "--dir".to_string(),
+                        wsl_ex.clone(),
+                        if ex_rw { "--bind" } else { "--ro-bind" }.to_string(),
+                        wsl_ex.clone(),
+                        wsl_ex,
+                    ]);
+                }
+            }
+            let mut has_sandbox = false;
+            if let Some(ref sb_host) = sandbox_mount
+                && let Some(wsl_sb) = windows_path_to_wsl(sb_host)
+                && !is_broad_forbidden_extra_mount(&wsl_sb)
+            {
+                has_sandbox = true;
+                args.extend([
+                    "--dir".to_string(),
+                    "/sandbox".to_string(),
+                    "--bind".to_string(),
+                    wsl_sb,
+                    "/sandbox".to_string(),
+                    "--setenv".to_string(),
+                    "HERMES_SANDBOX_DIR".to_string(),
+                    "/sandbox".to_string(),
+                ]);
+            }
+            if let Some(ref psb_host) = parent_sandbox_mount
+                && let Some(wsl_psb) = windows_path_to_wsl(psb_host)
+                && !is_broad_forbidden_extra_mount(&wsl_psb)
+            {
+                args.extend([
+                    "--dir".to_string(),
+                    "/parent-sandbox".to_string(),
+                    "--ro-bind".to_string(),
+                    wsl_psb,
+                    "/parent-sandbox".to_string(),
+                    "--setenv".to_string(),
+                    "HERMES_PARENT_SANDBOX_DIR".to_string(),
+                    "/parent-sandbox".to_string(),
+                ]);
+            }
+            if let Some((ref sh_host, sh_mode)) = shared_mount
+                && let Some(wsl_sh) = windows_path_to_wsl(sh_host)
+                && !is_broad_forbidden_extra_mount(&wsl_sh)
+            {
+                args.extend([
+                    "--dir".to_string(),
+                    "/shared".to_string(),
+                    if sh_mode == "rw" { "--bind" } else { "--ro-bind" }.to_string(),
+                    wsl_sh,
+                    "/shared".to_string(),
+                    "--setenv".to_string(),
+                    "HERMES_SHARED_DIR".to_string(),
+                    "/shared".to_string(),
+                ]);
+            }
+            if let Some(ref att_host) = att_mount
+                && let Some(wsl_att) = windows_path_to_wsl(att_host)
+                && !is_broad_forbidden_extra_mount(&wsl_att)
+            {
+                args.extend([
+                    "--dir".to_string(),
+                    "/attachments".to_string(),
+                    "--ro-bind".to_string(),
+                    wsl_att,
+                    "/attachments".to_string(),
+                    "--setenv".to_string(),
+                    "HERMES_ATTACHMENTS_DIR".to_string(),
+                    "/attachments".to_string(),
+                ]);
+            }
+            if let Some(ref sk_host) = skills_mount
+                && let Some(wsl_sk) = windows_path_to_wsl(sk_host)
+                && !is_broad_forbidden_extra_mount(&wsl_sk)
+            {
+                args.extend([
+                    "--dir".to_string(),
+                    "/skills".to_string(),
+                    "--ro-bind".to_string(),
+                    wsl_sk,
+                    "/skills".to_string(),
+                    "--setenv".to_string(),
+                    "HERMES_SKILLS_DIR".to_string(),
+                    "/skills".to_string(),
+                ]);
+            }
+            if let Some(ref tz) = safe_tz {
+                args.extend(["--setenv".to_string(), "TZ".to_string(), tz.clone()]);
+            }
+            args.extend([
+                "--setenv".to_string(),
+                "TERM".to_string(),
+                "xterm-256color".to_string(),
+                "--setenv".to_string(),
+                "PS1".to_string(),
+                "hermes-sandbox:$ ".to_string(),
+                "--chdir".to_string(),
+                if has_sandbox { "/sandbox".to_string() } else { wsl_chdir },
+                "--".to_string(),
+                "sh".to_string(),
+                "-i".to_string(),
+            ]);
+            Ok(InteractiveSandboxShellSpec {
+                program: "wsl.exe".to_string(),
+                args,
+                container_cleanup: None,
+            })
+        }
+        SandboxBackend::Bwrap => {
+            let mut args = Vec::new();
+            append_minimal_bwrap_fs_args(&mut args, false);
+            args.extend([
+                "--dir".to_string(),
+                mount_root.clone(),
+                if primary_rw { "--bind" } else { "--ro-bind" }.to_string(),
+                mount_root.clone(),
+                mount_root.clone(),
+            ]);
+            for ex in &resolved_extras {
+                if !is_broad_forbidden_extra_mount(ex) {
+                    let ex_rw = is_mount_dir_writable(ex, limits);
+                    args.extend([
+                        "--dir".to_string(),
+                        ex.clone(),
+                        if ex_rw { "--bind" } else { "--ro-bind" }.to_string(),
+                        ex.clone(),
+                        ex.clone(),
+                    ]);
+                }
+            }
+            let mut has_sandbox = false;
+            if let Some(ref sb_host) = sandbox_mount
+                && !is_broad_forbidden_extra_mount(sb_host)
+            {
+                has_sandbox = true;
+                args.extend([
+                    "--dir".to_string(),
+                    "/sandbox".to_string(),
+                    "--bind".to_string(),
+                    sb_host.clone(),
+                    "/sandbox".to_string(),
+                    "--setenv".to_string(),
+                    "HERMES_SANDBOX_DIR".to_string(),
+                    "/sandbox".to_string(),
+                ]);
+            }
+            if let Some(ref psb_host) = parent_sandbox_mount
+                && !is_broad_forbidden_extra_mount(psb_host)
+            {
+                args.extend([
+                    "--dir".to_string(),
+                    "/parent-sandbox".to_string(),
+                    "--ro-bind".to_string(),
+                    psb_host.clone(),
+                    "/parent-sandbox".to_string(),
+                    "--setenv".to_string(),
+                    "HERMES_PARENT_SANDBOX_DIR".to_string(),
+                    "/parent-sandbox".to_string(),
+                ]);
+            }
+            if let Some((ref sh_host, sh_mode)) = shared_mount
+                && !is_broad_forbidden_extra_mount(sh_host)
+            {
+                args.extend([
+                    "--dir".to_string(),
+                    "/shared".to_string(),
+                    if sh_mode == "rw" { "--bind" } else { "--ro-bind" }.to_string(),
+                    sh_host.clone(),
+                    "/shared".to_string(),
+                    "--setenv".to_string(),
+                    "HERMES_SHARED_DIR".to_string(),
+                    "/shared".to_string(),
+                ]);
+            }
+            if let Some(ref att_host) = att_mount
+                && !is_broad_forbidden_extra_mount(att_host)
+            {
+                args.extend([
+                    "--dir".to_string(),
+                    "/attachments".to_string(),
+                    "--ro-bind".to_string(),
+                    att_host.clone(),
+                    "/attachments".to_string(),
+                    "--setenv".to_string(),
+                    "HERMES_ATTACHMENTS_DIR".to_string(),
+                    "/attachments".to_string(),
+                ]);
+            }
+            if let Some(ref sk_host) = skills_mount
+                && !is_broad_forbidden_extra_mount(sk_host)
+            {
+                args.extend([
+                    "--dir".to_string(),
+                    "/skills".to_string(),
+                    "--ro-bind".to_string(),
+                    sk_host.clone(),
+                    "/skills".to_string(),
+                    "--setenv".to_string(),
+                    "HERMES_SKILLS_DIR".to_string(),
+                    "/skills".to_string(),
+                ]);
+            }
+            if limits.container_tz_explicit
+                && let Some(ref tz) = safe_tz
+            {
+                args.extend(["--setenv".to_string(), "TZ".to_string(), tz.clone()]);
+            }
+            args.extend([
+                "--setenv".to_string(),
+                "TERM".to_string(),
+                "xterm-256color".to_string(),
+                "--setenv".to_string(),
+                "PS1".to_string(),
+                "hermes-sandbox:$ ".to_string(),
+                "--chdir".to_string(),
+                if has_sandbox { "/sandbox".to_string() } else { abs_dir },
+                "--".to_string(),
+                "sh".to_string(),
+                "-i".to_string(),
+            ]);
+            Ok(InteractiveSandboxShellSpec {
+                program: "bwrap".to_string(),
+                args,
+                container_cleanup: None,
+            })
+        }
+        SandboxBackend::Docker(image) | SandboxBackend::Podman(image) => {
+            let bin = if matches!(backend, SandboxBackend::Docker(_)) {
+                "docker"
+            } else {
+                "podman"
+            };
+            let safe_image = validate_container_image(image)?;
+            let validated_name = match container_name {
+                Some(raw) if !raw.trim().is_empty() => Some(validate_ephemeral_container_name(raw)?),
+                _ => None,
+            };
+            let pids_limit = limits
+                .max_processes
+                .filter(|&p| p > 0)
+                .map(|p| p.clamp(4, 4096))
+                .unwrap_or(64);
+            let mem_limit = match limits.max_memory_mb.filter(|&m| m > 0) {
+                Some(mb) => format!("{}m", mb.clamp(64, 65536)),
+                None => "1g".to_string(),
+            };
+            let primary_vol = if primary_rw {
+                format!("{mount_root}:/workspace")
+            } else {
+                format!("{mount_root}:/workspace:ro")
+            };
+            let mut args = vec!["run".to_string(), "--rm".to_string()];
+            if let Some(ref cname) = validated_name {
+                args.push("--name".to_string());
+                args.push(cname.clone());
+            }
+            args.push(if allocate_tty { "-it" } else { "-i" }.to_string());
+            args.extend([
+                "--network=none".to_string(),
+                "--read-only".to_string(),
+                "--cap-drop=ALL".to_string(),
+                "--security-opt=no-new-privileges".to_string(),
+                "--user=65534:65534".to_string(),
+                "--tmpfs".to_string(),
+                "/tmp:rw,noexec,nosuid,size=64m".to_string(),
+                format!("--pids-limit={pids_limit}"),
+                format!("--memory={mem_limit}"),
+                "-e".to_string(),
+                "HOME=/tmp".to_string(),
+                "-e".to_string(),
+                "PYTHONDONTWRITEBYTECODE=1".to_string(),
+                "-e".to_string(),
+                "TERM=xterm-256color".to_string(),
+                "-e".to_string(),
+                "PS1=hermes-sandbox:$ ".to_string(),
+                "-v".to_string(),
+                primary_vol,
+            ]);
+            for (idx, ex) in resolved_extras.iter().enumerate() {
+                let ex_rw = is_mount_dir_writable(ex, limits);
+                args.push("-v".to_string());
+                if ex_rw {
+                    args.push(format!("{ex}:/workspaces/{}", idx + 1));
+                } else {
+                    args.push(format!("{ex}:/workspaces/{}:ro", idx + 1));
+                }
+            }
+            if let Some(ref sb_host) = sandbox_mount {
+                args.push("-v".to_string());
+                args.push(format!("{sb_host}:/sandbox"));
+                args.push("-e".to_string());
+                args.push("HERMES_SANDBOX_DIR=/sandbox".to_string());
+            }
+            if let Some(ref psb_host) = parent_sandbox_mount {
+                args.push("-v".to_string());
+                args.push(format!("{psb_host}:/parent-sandbox:ro"));
+                args.push("-e".to_string());
+                args.push("HERMES_PARENT_SANDBOX_DIR=/parent-sandbox".to_string());
+            }
+            if let Some((ref sh_host, sh_mode)) = shared_mount {
+                args.push("-v".to_string());
+                if sh_mode == "rw" {
+                    args.push(format!("{sh_host}:/shared"));
+                } else {
+                    args.push(format!("{sh_host}:/shared:ro"));
+                }
+                args.push("-e".to_string());
+                args.push("HERMES_SHARED_DIR=/shared".to_string());
+            }
+            if let Some(ref att_host) = att_mount {
+                args.push("-v".to_string());
+                args.push(format!("{att_host}:/attachments:ro"));
+                args.push("-e".to_string());
+                args.push("HERMES_ATTACHMENTS_DIR=/attachments".to_string());
+            }
+            if let Some(ref sk_host) = skills_mount {
+                args.push("-v".to_string());
+                args.push(format!("{sk_host}:/skills:ro"));
+                args.push("-e".to_string());
+                args.push("HERMES_SKILLS_DIR=/skills".to_string());
+            }
+            if let Some(ref tz) = safe_tz {
+                let eff_tz = resolve_effective_docker_tz(&safe_image, tz);
+                args.push("-e".to_string());
+                args.push(format!("TZ={eff_tz}"));
+            }
+            let container_wd = if sandbox_mount.is_some() {
+                "/sandbox".to_string()
+            } else {
+                match workdir_rel {
+                    Some(rel) => format!("/workspace/{rel}"),
+                    None => "/workspace".to_string(),
+                }
+            };
+            args.extend([
+                "-w".to_string(),
+                container_wd,
+                safe_image,
+                "sh".to_string(),
+                "-i".to_string(),
+            ]);
+            Ok(InteractiveSandboxShellSpec {
+                program: bin.to_string(),
+                args,
+                container_cleanup: validated_name.map(|n| (bin.to_string(), n)),
+            })
         }
     }
 }
@@ -5135,6 +5654,9 @@ mod tests {
         .expect_err("execute_sandboxed_command MUST fail closed on Os backend in strict profile");
         assert!(exec_err.to_string().contains("RH-007"), "{exec_err}");
 
+        let proj = std::env::temp_dir().join(format!("hermes-sec701-proj-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&proj).unwrap();
+
         // 3. Namespace-isolated backends (bwrap / wsl_bwrap / docker / podman) pass validation
         //    and generate explicit network-isolation flags (`--unshare-all` / `--network=none`)
         for (backend, expected_flag) in [
@@ -5146,7 +5668,7 @@ mod tests {
             strict_limits
                 .validate_for_backend(&backend)
                 .unwrap_or_else(|e| panic!("namespace backend {backend:?} must pass: {e}"));
-            let (_, args) = wrap_command_for_backend(&backend, "echo ok", Some(if cfg!(windows) { r"C:\Windows\Temp" } else { "/tmp" }))
+            let (_, args) = wrap_command_for_backend(&backend, "echo ok", proj.to_str())
                 .expect("wrapper args");
             assert!(
                 args.iter().any(|a| a == expected_flag),
@@ -5155,8 +5677,6 @@ mod tests {
         }
 
         // 4. SEC-701: GuardrailConfig + SandboxLimits project mode rejects paths outside project dir
-        let proj = std::env::temp_dir().join(format!("hermes-sec701-proj-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&proj).unwrap();
         let outside_path = if cfg!(windows) {
             std::env::var("USERPROFILE")
                 .map(|h| format!(r"{h}\sec701_outside_host_secret.txt"))
@@ -6456,6 +6976,139 @@ if touch /attachments/mutated.txt 2>/dev/null; then echo "ATT_WRITABLE_ERR"; exi
             )
             .is_none(),
             "skills_dir must never be mounted as /workspace"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn interactive_sandbox_shell_docker_hardening_and_mounts() {
+        let base = std::env::temp_dir().join(format!("hermes-ishell-{}", std::process::id()));
+        let proj = base.join("proj");
+        let sb = base.join("sb");
+        let att = base.join("att");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&sb).unwrap();
+        std::fs::create_dir_all(&att).unwrap();
+
+        let limits = SandboxLimits::from_configs(&HashMap::new())
+            .with_working_dir(proj.to_str())
+            .with_session_sandbox_dir(Some(sb.clone()))
+            .with_session_attachments_dir(Some(att.clone()));
+
+        let spec = build_interactive_sandbox_shell_command(
+            &SandboxBackend::Docker(DEFAULT_BUILT_SANDBOX_IMAGE.to_string()),
+            proj.to_str(),
+            &limits,
+            false,
+            Some("hermes-pty-abc123"),
+        )
+        .expect("docker interactive shell");
+        assert_eq!(spec.program, "docker");
+        assert_eq!(
+            spec.container_cleanup,
+            Some(("docker".to_string(), "hermes-pty-abc123".to_string()))
+        );
+        for req in [
+            "run",
+            "--rm",
+            "--name",
+            "hermes-pty-abc123",
+            "-i",
+            "--network=none",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--user=65534:65534",
+            "-w",
+            "/sandbox",
+            "sh",
+        ] {
+            assert!(spec.args.iter().any(|a| a == req), "missing {req} in {:?}", spec.args);
+        }
+        assert!(!spec.args.iter().any(|a| a == "-it"), "pipe mode must pass -i not -it");
+        assert!(spec.args.iter().any(|a| a.ends_with(":/workspace:ro")));
+        assert!(spec.args.iter().any(|a| a.ends_with(":/sandbox")));
+        assert!(spec.args.iter().any(|a| a.ends_with(":/attachments:ro")));
+
+        let spec_tty = build_interactive_sandbox_shell_command(
+            &SandboxBackend::Docker(DEFAULT_BUILT_SANDBOX_IMAGE.to_string()),
+            proj.to_str(),
+            &limits,
+            true,
+            None,
+        )
+        .expect("docker tty shell");
+        assert!(spec_tty.args.iter().any(|a| a == "-it"));
+        assert!(spec_tty.container_cleanup.is_none());
+
+        assert!(
+            build_interactive_sandbox_shell_command(&SandboxBackend::Os, proj.to_str(), &limits, false, None).is_err(),
+            "OS backend must fail-closed for interactive sandbox shell"
+        );
+        assert!(
+            build_interactive_sandbox_shell_command(
+                &SandboxBackend::Docker("--privileged".to_string()),
+                proj.to_str(),
+                &limits,
+                false,
+                None,
+            )
+            .is_err(),
+            "invalid image must fail-closed"
+        );
+        assert!(
+            build_interactive_sandbox_shell_command(
+                &SandboxBackend::Docker(DEFAULT_BUILT_SANDBOX_IMAGE.to_string()),
+                proj.to_str(),
+                &limits,
+                false,
+                Some("-bad;name"),
+            )
+            .is_err(),
+            "invalid container name must fail-closed"
+        );
+
+        // v0.5.17 Audit HIGH-2: blocked_paths und breite Host-Wurzeln dürfen niemals als Workspace gemountet werden
+        let mut blocked_limits = limits.clone();
+        blocked_limits
+            .blocked_paths
+            .push(proj.to_string_lossy().into_owned());
+        assert!(
+            build_interactive_sandbox_shell_command(
+                &SandboxBackend::Docker(DEFAULT_BUILT_SANDBOX_IMAGE.to_string()),
+                proj.to_str(),
+                &blocked_limits,
+                false,
+                None,
+            )
+            .is_err(),
+            "blocked_paths workspace must fail-closed"
+        );
+        let broad_root = if cfg!(windows) { r"C:\" } else { "/" };
+        assert!(
+            build_interactive_sandbox_shell_command(
+                &SandboxBackend::Docker(DEFAULT_BUILT_SANDBOX_IMAGE.to_string()),
+                Some(broad_root),
+                &limits,
+                false,
+                None,
+            )
+            .is_err(),
+            "broad root workspace must fail-closed"
+        );
+        // Audit Round-2 Finding 1: Windows UNC / NT device paths must fail-closed before canonicalize
+        assert!(
+            build_interactive_sandbox_shell_command(
+                &SandboxBackend::Docker(DEFAULT_BUILT_SANDBOX_IMAGE.to_string()),
+                Some(r"\\evil-server\share\proj"),
+                &limits,
+                false,
+                None,
+            )
+            .is_err(),
+            "UNC workspace must fail-closed"
         );
 
         let _ = std::fs::remove_dir_all(&base);

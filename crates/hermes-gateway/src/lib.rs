@@ -174,6 +174,7 @@ pub fn is_unsafe_unc_or_device_path(path: &std::path::Path) -> bool {
         || trimmed.starts_with(r"\\")
         || trimmed.starts_with("//")
         || trimmed.starts_with(r"\??\")
+        || hermes_tools::GuardrailConfig::is_unc_or_nt_device_path(trimmed)
 }
 
 pub fn canonical_path_within(candidate: &std::path::Path, allowed_roots: &[std::path::PathBuf]) -> bool {
