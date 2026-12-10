@@ -241,8 +241,10 @@ impl GatewayDesktopBridge {
                 .filter(|s| !s.is_empty())
                 .and_then(|sid| db_cur.get_session_cwd(sid).ok().flatten())
                 .filter(|p| std::path::Path::new(p).is_dir());
+            let primary_sk = hermes_tools::GuardrailConfig::primary_skills_dir();
             let mut g = hermes_tools::GuardrailConfig::from_configs(&configs)
-                .with_session_workspace(sess_cwd.as_deref());
+                .with_session_workspace(sess_cwd.as_deref())
+                .with_skills_dir(primary_sk.as_deref().and_then(|p| p.to_str()));
             if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
                 let prof = db_cur.profile_name();
                 let att = hermes_tools::GuardrailConfig::session_attachment_dir(&prof, sid);
@@ -284,9 +286,9 @@ impl GatewayDesktopBridge {
         if guardrails.path_blocked(&resolved_str) || guardrails.path_blocked(&resolved_real) {
             return None;
         }
-        // Audit C1: `read_allowed` wird IMMER erzwungen (nicht nur für /attachments & /sandboxes!),
-        // sodass `desktop_preview(open|read)` niemals beliebige Host-Dateien außerhalb der Sandbox liest.
-        if guardrails.read_allowed(&resolved_str).is_err() {
+        // Audit C1 + F4: Nach `resolve_virtual_path` strikt als Host-Pfad via `read_allowed_host` prüfen,
+        // damit `desktop_preview(open|read)` niemals beliebige Host-Dateien liest oder virtuell re-interpretiert.
+        if guardrails.read_allowed_host(&resolved_str).is_err() {
             return None;
         }
         for root in [
@@ -294,6 +296,7 @@ impl GatewayDesktopBridge {
             guardrails.parent_sandbox_dir.as_deref(),
             guardrails.session_attachments_dir.as_deref(),
             guardrails.parent_attachments_dir.as_deref(),
+            guardrails.skills_dir.as_deref(),
             guardrails.always_mount_dir.as_deref(),
             guardrails.project_dir.as_deref(),
         ]

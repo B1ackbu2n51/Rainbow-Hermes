@@ -16,7 +16,7 @@ use tokio::time::Duration;
 pub const CODE_TIMEOUT_SECS: u64 = 300;
 
 /// Eingebettetes Python-Bridge-Skript (liest JSON-Zeilen von stdin, antwortet mit JSON-Zeilen).
-const BRIDGE_SCRIPT: &str = r#"import sys, json, io, contextlib, traceback
+const BRIDGE_SCRIPT: &str = r#"import sys, json, io, contextlib, traceback, linecache
 
 for _stream in (sys.stdin, sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
@@ -26,6 +26,7 @@ for _stream in (sys.stdin, sys.stdout, sys.stderr):
             pass
 
 g = {}
+_cell_id = 0
 for line in sys.stdin:
     line = line.strip()
     if not line:
@@ -35,16 +36,31 @@ for line in sys.stdin:
     except Exception as e:
         print(json.dumps({"error": "bad request: %s" % e}), flush=True)
         continue
-    code = req.get("code", "")
     out, err = io.StringIO(), io.StringIO()
     error = None
     try:
+        if not isinstance(req, dict):
+            raise TypeError("bad request: expected JSON object")
+        code = req.get("code", "")
+        if not isinstance(code, str):
+            raise TypeError("bad request: 'code' must be a string")
+        _cell_id += 1
+        _fname = "<kernel:%d>" % _cell_id
+        _lines = io.StringIO(code, newline=None).readlines()
+        linecache.cache[_fname] = (len(code), None, _lines, _fname)
+        if _cell_id > 32:
+            linecache.cache.pop("<kernel:%d>" % (_cell_id - 32), None)
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            exec(compile(code, "<kernel>", "exec"), g)
+            exec(compile(code, _fname, "exec"), g)
     except SystemExit:
         pass
     except BaseException:
-        error = traceback.format_exc()
+        exc_type, exc_val, tb = sys.exc_info()
+        if isinstance(exc_val, SyntaxError) and (tb is None or tb.tb_next is None):
+            inner_tb = None
+        else:
+            inner_tb = tb.tb_next if (tb is not None and tb.tb_next is not None) else tb
+        error = "".join(traceback.format_exception(exc_type, exc_val, inner_tb))
     print(json.dumps({"stdout": out.getvalue(), "stderr": err.getvalue(), "error": error}, ensure_ascii=False), flush=True)
 "#;
 
@@ -56,6 +72,7 @@ struct KernelLimitsFingerprint {
     sandbox_dir: Option<std::path::PathBuf>,
     parent_sandbox_dir: Option<std::path::PathBuf>,
     shared_dir: Option<std::path::PathBuf>,
+    skills_dir: Option<std::path::PathBuf>,
     always_mount_mode: String,
     workspace_readonly: bool,
     writable_workspace_dirs: Vec<std::path::PathBuf>,
@@ -77,12 +94,14 @@ impl KernelLimitsFingerprint {
         sandbox_dir: Option<std::path::PathBuf>,
         parent_sandbox_dir: Option<std::path::PathBuf>,
         shared_dir: Option<std::path::PathBuf>,
+        skills_dir: Option<std::path::PathBuf>,
     ) -> Self {
         Self {
             attachments_dir,
             sandbox_dir,
             parent_sandbox_dir,
             shared_dir,
+            skills_dir,
             always_mount_mode: limits.always_mount_mode.clone(),
             workspace_readonly: limits.workspace_readonly,
             writable_workspace_dirs: limits.writable_workspace_dirs.clone(),
@@ -246,7 +265,12 @@ fn start_kernel_with_limits(
             &limits.always_mount_mode,
             &limits.blocked_paths,
         )
+        .filter(|(sh, _)| !limits.path_overlaps_skills(sh))
         .map(|(p, _)| p);
+        let sk_host = crate::sandbox::resolve_safe_skills_mount_dir(
+            limits.skills_dir.as_deref(),
+            &limits.blocked_paths,
+        );
         if let Some((_, sandbox_vars)) = crate::sandbox::prepare_windows_sandbox_env_vars(limits) {
             env_overrides.extend(sandbox_vars);
         }
@@ -261,6 +285,9 @@ fn start_kernel_with_limits(
         }
         if let Some(ref sh) = sh_host {
             env_overrides.push(("HERMES_SHARED_DIR".to_string(), sh.clone()));
+        }
+        if let Some(ref sk) = sk_host {
+            env_overrides.push(("HERMES_SKILLS_DIR".to_string(), sk.clone()));
         }
         let cwd = limits
             .project_dir
@@ -304,6 +331,7 @@ fn start_kernel_with_limits(
                 sb_host.map(std::path::PathBuf::from),
                 psb_host.map(std::path::PathBuf::from),
                 sh_host.map(std::path::PathBuf::from),
+                sk_host.map(std::path::PathBuf::from),
             ),
         })
     }
@@ -325,13 +353,19 @@ fn start_kernel_with_limits(
             &limits.always_mount_mode,
             &limits.blocked_paths,
         )
+        .filter(|(sh, _)| !limits.path_overlaps_skills(sh))
         .map(|(p, _)| p);
+        let sk_host = crate::sandbox::resolve_safe_skills_mount_dir(
+            limits.skills_dir.as_deref(),
+            &limits.blocked_paths,
+        );
         cmd.env("PYTHONUTF8", "1")
             .env("PYTHONIOENCODING", "utf-8")
             .env_remove("HERMES_ATTACHMENTS_DIR")
             .env_remove("HERMES_SANDBOX_DIR")
             .env_remove("HERMES_PARENT_SANDBOX_DIR")
-            .env_remove("HERMES_SHARED_DIR");
+            .env_remove("HERMES_SHARED_DIR")
+            .env_remove("HERMES_SKILLS_DIR");
         if let Some(ref att) = att_host {
             cmd.env("HERMES_ATTACHMENTS_DIR", att);
         }
@@ -343,6 +377,9 @@ fn start_kernel_with_limits(
         }
         if let Some(ref sh) = sh_host {
             cmd.env("HERMES_SHARED_DIR", sh);
+        }
+        if let Some(ref sk) = sk_host {
+            cmd.env("HERMES_SKILLS_DIR", sk);
         }
         crate::sanitize_child_env(&mut cmd);
         crate::sandbox::configure_unix_process_group(&mut cmd, limits);
@@ -391,6 +428,7 @@ fn start_kernel_with_limits(
                 sb_host.map(std::path::PathBuf::from),
                 psb_host.map(std::path::PathBuf::from),
                 sh_host.map(std::path::PathBuf::from),
+                sk_host.map(std::path::PathBuf::from),
             ),
             _job_guard: job_guard,
         })
@@ -436,13 +474,20 @@ async fn ensure_kernel_for_session_with_limits(
         &limits.always_mount_mode,
         &limits.blocked_paths,
     )
+    .filter(|(sh, _)| !limits.path_overlaps_skills(sh))
     .map(|(p, _)| std::path::PathBuf::from(p));
+    let desired_sk = crate::sandbox::resolve_safe_skills_mount_dir(
+        limits.skills_dir.as_deref(),
+        &limits.blocked_paths,
+    )
+    .map(std::path::PathBuf::from);
     let desired_fp = KernelLimitsFingerprint::from_limits(
         limits,
         desired_att,
         desired_sb,
         desired_psb,
         desired_sh,
+        desired_sk,
     );
     let needs_restart = match guard.as_mut() {
         Some(s) => !kernel_alive(s) || s.fingerprint != desired_fp,
@@ -758,5 +803,69 @@ assert "für" in msg and "🌡️" in msg and "l/m²" in msg
             err_exec.to_string().contains("projct"),
             "error should mention invalid mode: {err_exec}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_execute_code_traceback_shows_exact_source_line_without_bridge_frame() {
+        if !require_python() {
+            return;
+        }
+        let sid = format!("sess-tb-{}", uuid::Uuid::new_v4().simple());
+        let bad_runtime = "x = 1\ny = 2\nbad_fmt_line = '%d %s' % (x,)\n";
+        let (_, _, err_rt) = execute_code_for_session(&sid, bad_runtime, true)
+            .await
+            .unwrap();
+        let err_rt = err_rt.expect("runtime error must be reported");
+        assert!(
+            err_rt.contains("bad_fmt_line = '%d %s' % (x,)"),
+            "traceback must include exact offending source line via linecache: {err_rt}"
+        );
+        assert!(
+            err_rt.contains("TypeError"),
+            "traceback must include TypeError: {err_rt}"
+        );
+        assert!(
+            !err_rt.contains("File \"<string>\""),
+            "traceback must strip internal bridge wrapper frame: {err_rt}"
+        );
+
+        let bad_syntax = "ok = 1\ndef broken_sig(\n";
+        let (_, _, err_syn) = execute_code_for_session(&sid, bad_syntax, true)
+            .await
+            .unwrap();
+        let err_syn = err_syn.expect("syntax error must be reported");
+        assert!(
+            err_syn.contains("def broken_sig(") && err_syn.contains("SyntaxError"),
+            "syntax error traceback must include offending line: {err_syn}"
+        );
+        assert!(
+            !err_syn.contains("File \"<string>\""),
+            "syntax error must not include internal bridge wrapper frame: {err_syn}"
+        );
+
+        // Audit H2: runtime SyntaxError (eval/exec/import) preserves the <kernel:N> call site frame
+        let runtime_syn = "def trigger():\n    eval('1 +')\ntrigger()\n";
+        let (_, _, err_rsyn) = execute_code_for_session(&sid, runtime_syn, false)
+            .await
+            .unwrap();
+        let err_rsyn = err_rsyn.expect("runtime eval SyntaxError must be reported");
+        assert!(
+            err_rsyn.contains("eval('1 +')") && err_rsyn.contains("SyntaxError"),
+            "runtime SyntaxError must preserve caller traceback frame: {err_rsyn}"
+        );
+
+        // Audit M3: multi-cell function traceback prints Cell 1's source line, NOT Cell 2's line
+        let cell1 = "def multi_cell_boom():\n    return 1 / 0\n";
+        let (_, _, err_c1) = execute_code_for_session(&sid, cell1, false).await.unwrap();
+        assert!(err_c1.is_none());
+        let cell2 = "unrelated_line_in_cell_two = 42\nmulti_cell_boom()\n";
+        let (_, _, err_c2) = execute_code_for_session(&sid, cell2, false).await.unwrap();
+        let err_c2 = err_c2.expect("multi-cell ZeroDivisionError must be reported");
+        assert!(
+            err_c2.contains("return 1 / 0") && err_c2.contains("multi_cell_boom()"),
+            "multi-cell traceback must preserve both Cell 1 and Cell 2 source lines: {err_c2}"
+        );
+
+        reset_kernel_for_session(&sid).await;
     }
 }

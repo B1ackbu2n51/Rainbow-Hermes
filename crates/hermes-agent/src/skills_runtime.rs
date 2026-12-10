@@ -4,22 +4,22 @@ pub fn primary_skills_dir() -> std::path::PathBuf {
     if let Ok(v) = std::env::var("RUSTY_HERMES_HOME")
         && !v.trim().is_empty()
     {
-        return std::path::PathBuf::from(v).join("skills");
+        return std::path::PathBuf::from(v.trim()).join("skills");
     }
     if let Ok(v) = std::env::var("HERMES_SKILLS_DIR")
         && !v.trim().is_empty()
     {
-        return std::path::PathBuf::from(v);
+        return std::path::PathBuf::from(v.trim());
     }
     if let Ok(v) = std::env::var("LOCALAPPDATA")
         && !v.trim().is_empty()
     {
-        return std::path::PathBuf::from(v).join("rusty-hermes").join("skills");
+        return std::path::PathBuf::from(v.trim()).join("rusty-hermes").join("skills");
     }
     if let Ok(v) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME"))
         && !v.trim().is_empty()
     {
-        return std::path::PathBuf::from(v).join(".hermes").join("skills");
+        return std::path::PathBuf::from(v.trim()).join(".hermes").join("skills");
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()

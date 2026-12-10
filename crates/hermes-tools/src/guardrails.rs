@@ -593,6 +593,9 @@ pub struct GuardrailConfig {
     pub session_attachments_dir: Option<String>,
     /// v0.5.11: Optional geerbtes Read-Only-Anhangsverzeichnis einer authentischen Eltern-Session (für Subagenten).
     pub parent_attachments_dir: Option<String>,
+    /// v0.5.16: Read-Only-Skill-Verzeichnis (`<hermes_data>/skills`), in Container-/bwrap-Sandboxes
+    /// als `/skills:ro` (`$HERMES_SKILLS_DIR`) gemountet und für `fs_read`/`fs_list` unter `/skills/...` lesbar.
+    pub skills_dir: Option<String>,
     /// Destruktive Patterns hart blockieren — `permissions.prevent_destructive` (Default true).
     pub prevent_destructive: bool,
     /// Read-only-Operationen ohne Freigabe — `permissions.auto_approve_readonly` (Default true).
@@ -727,6 +730,7 @@ impl GuardrailConfig {
             parent_sandbox_dir: None,
             session_attachments_dir: None,
             parent_attachments_dir: None,
+            skills_dir: None,
             prevent_destructive: bool_cfg("permissions.prevent_destructive", true),
             auto_approve_readonly: bool_cfg("permissions.auto_approve_readonly", true),
             redact_secrets,
@@ -795,6 +799,352 @@ impl GuardrailConfig {
         self
     }
 
+    /// v0.5.16: Bindet das schreibgeschützte Skill-Verzeichnis (`/skills:ro`, `$HERMES_SKILLS_DIR`).
+    pub fn with_skills_dir(mut self, dir: Option<&str>) -> Self {
+        self.skills_dir = dir
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        self
+    }
+
+    /// v0.5.16: Liefert das primäre lokale Skill-Verzeichnis, sofern es als echter Ordner (kein Symlink) existiert.
+    pub fn primary_skills_dir() -> Option<std::path::PathBuf> {
+        let mut cands: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(v) = std::env::var("RUSTY_HERMES_HOME")
+            && !v.trim().is_empty()
+        {
+            cands.push(std::path::PathBuf::from(v.trim()).join("skills"));
+        } else if let Ok(v) = std::env::var("HERMES_SKILLS_DIR")
+            && !v.trim().is_empty()
+        {
+            cands.push(std::path::PathBuf::from(v.trim()));
+        } else if let Ok(v) = std::env::var("LOCALAPPDATA")
+            && !v.trim().is_empty()
+        {
+            cands.push(
+                std::path::PathBuf::from(v.trim())
+                    .join("rusty-hermes")
+                    .join("skills"),
+            );
+        } else if let Ok(v) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME"))
+            && !v.trim().is_empty()
+        {
+            cands.push(
+                std::path::PathBuf::from(v.trim())
+                    .join(".hermes")
+                    .join("skills"),
+            );
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            cands.push(dir.join("skills"));
+        }
+        cands.into_iter().find(|cand| {
+            let Some(raw) = cand.to_str() else {
+                return false;
+            };
+            // Audit F2: UNC-/System-Kandidaten VOR `symlink_metadata` ablehnen (kein SMB-Outbound-Leak).
+            if Self::is_unsafe_skills_mount_candidate(raw, raw) {
+                return false;
+            }
+            std::fs::symlink_metadata(cand)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+        })
+    }
+
+    /// v0.5.16 (Audit C1 + F1): Sammelt alle bekannten Standard-Hermes-State-Roots (`RUSTY_HERMES_HOME`,
+    /// `%LOCALAPPDATA%\rusty-hermes`, `~/.hermes`), unabhängig davon, ob `HERMES_SKILLS_DIR` überschrieben wurde.
+    pub(crate) fn standard_hermes_state_roots() -> Vec<std::path::PathBuf> {
+        let mut roots = Vec::new();
+        if let Ok(v) = std::env::var("RUSTY_HERMES_HOME") {
+            let t = v.trim();
+            if !t.is_empty() {
+                roots.push(std::path::PathBuf::from(t));
+            }
+        }
+        if let Ok(v) = std::env::var("LOCALAPPDATA") {
+            let t = v.trim();
+            if !t.is_empty() {
+                roots.push(std::path::PathBuf::from(t).join("rusty-hermes"));
+            }
+        }
+        for env_key in ["HOME", "USERPROFILE"] {
+            if let Ok(v) = std::env::var(env_key) {
+                let t = v.trim();
+                if !t.is_empty() {
+                    let cand = std::path::PathBuf::from(t).join(".hermes");
+                    if !roots.contains(&cand) {
+                        roots.push(cand);
+                    }
+                }
+            }
+        }
+        roots
+    }
+
+    /// v0.5.16 (Audit C1 + M1 + F1 + F2): Prüft strikt, ob ein Kandidat für `/skills:ro` unsicher ist.
+    /// Lehnt UNC-Pfade (case-insensitiv inkl. `\\?\unc\`, `\??\`), breite Host-/Systemwurzeln,
+    /// sensible System-/Config-Bäume (`/etc`, `/private/etc`, `/var`, `/private/var` [ohne macOS-Temp],
+    /// `/root`, `%WINDIR%`, `%LOCALAPPDATA%`, `%APPDATA%`, `$XDG_CONFIG_HOME`, `~/.config`),
+    /// Hermes-State-Roots (inkl. Nicht-`skills`-Unterordner wie `profiles`/`vault`), Verzeichnisse
+    /// mit direkten Hermes-State-/Secret-Markern sowie Anhangs-/Sandbox-Überlappungen ab.
+    /// Audit F2 + NEW-8: Rein lexikalische Prüfung (ZERO Syscalls) auf UNC-/NT-Device-Pfade
+    /// (`\\host\share`, `//host/share`, `\/host\share`, `/\host/share`, `\\.\...`, `\??\...`,
+    /// `/??/...`, sowie jedes `\\?\...` außer exakt literalem `\\?\C:\...`).
+    /// Verhindert Win32-Outbound-SMB/NTLMv2-Leaks und Device-Handle-Opens vor jedem Syscall.
+    pub fn is_unc_or_nt_device_path(s: &str) -> bool {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let bs = trimmed.replace('/', "\\");
+        if bs.starts_with(r"\??\") || bs.starts_with(r"\\.\") {
+            return true;
+        }
+        if bs.starts_with(r"\\?\") {
+            // Nur exakt literales `\\?\C:\...` (ohne gemischte Slashes im Präfix) zulassen;
+            // alles andere (`\\?\UNC\...`, `\\?\GLOBALROOT\...`, `\/?\C:\...`, `\\?/C:/...`) blockieren.
+            let Some(rest) = trimmed.strip_prefix(r"\\?\") else {
+                return true;
+            };
+            let bytes = rest.as_bytes();
+            let is_drive_verbatim = bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'\\';
+            return !is_drive_verbatim;
+        }
+        bs.starts_with(r"\\")
+    }
+
+    pub fn is_unsafe_skills_mount_candidate(raw: &str, canonical_or_abs: &str) -> bool {
+        let has_sensitive_system_prefix = |s: &str| {
+            let t = s.trim();
+            let clean = t
+                .strip_prefix(r"\\?\")
+                .unwrap_or(t)
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_ascii_lowercase();
+            // Audit F2: macOS `std::env::temp_dir()` liegt unter `/var/folders/...` bzw.
+            // `/private/var/folders/...`, aber NIEMALS mit `..`-Traversal-Segmenten.
+            let has_dotdot = clean.split('/').any(|seg| seg == "..");
+            let is_macos_user_temp = cfg!(target_os = "macos")
+                && !has_dotdot
+                && (clean.starts_with("/var/folders/")
+                    || clean.starts_with("/private/var/folders/"));
+            for prefix in [
+                "/etc",
+                "/private/etc",
+                "/var",
+                "/private/var",
+                "/proc",
+                "/sys",
+                "/dev",
+                "/root",
+                "c:/windows",
+            ] {
+                if is_macos_user_temp && matches!(prefix, "/var" | "/private/var") {
+                    continue;
+                }
+                if clean == prefix || clean.starts_with(&format!("{prefix}/")) {
+                    return true;
+                }
+            }
+            false
+        };
+        // Rein lexikalische Vorprüfungen (ZERO Syscalls -> kein SMB-/NTLM-Outbound-Leak!).
+        if Self::is_unc_or_nt_device_path(raw) || Self::is_unc_or_nt_device_path(canonical_or_abs) {
+            return true;
+        }
+        let raw_norm = Self::normalize_path(raw);
+        let abs_norm = Self::normalize_path(canonical_or_abs);
+        for cand in [raw, canonical_or_abs, raw_norm.as_str(), abs_norm.as_str()] {
+            if Self::is_broad_forbidden_workspace_root(cand) || has_sensitive_system_prefix(cand) {
+                return true;
+            }
+        }
+        if Self::path_overlaps_any_attachments_root(raw)
+            || Self::path_overlaps_any_attachments_root(canonical_or_abs)
+            || Self::path_overlaps_any_sandboxes_root(raw)
+            || Self::path_overlaps_any_sandboxes_root(canonical_or_abs)
+        {
+            return true;
+        }
+        let cand_real = Self::canonical_or_normalized(canonical_or_abs);
+        if Self::is_unc_or_nt_device_path(&cand_real)
+            || Self::is_broad_forbidden_workspace_root(&cand_real)
+            || has_sensitive_system_prefix(&cand_real)
+        {
+            return true;
+        }
+        for env_key in ["SystemRoot", "WINDIR"] {
+            if let Ok(v) = std::env::var(env_key) {
+                let t = v.trim();
+                if !t.is_empty() {
+                    let wr = Self::canonical_or_normalized(t);
+                    if Self::path_within_root(&cand_real, &wr)
+                        || Self::path_within_root(&wr, &cand_real)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        // Audit F1: Lehnt jeden Hermes-State-Root, dessen Überordner UND jeden Nicht-`skills`-Unterordner
+        // innerhalb eines Hermes-State-Roots (z. B. `<hermes_data>/profiles`, `<RUSTY_HERMES_HOME>/vault`) ab.
+        for st_root in Self::standard_hermes_state_roots() {
+            let st_real = Self::canonical_or_normalized(&st_root.to_string_lossy());
+            let st_skills_real =
+                Self::canonical_or_normalized(&st_root.join("skills").to_string_lossy());
+            if Self::path_within_root(&st_real, &cand_real)
+                || (Self::path_within_root(&cand_real, &st_real)
+                    && !Self::path_within_root(&cand_real, &st_skills_real))
+            {
+                return true;
+            }
+        }
+        // `%LOCALAPPDATA%` selbst (und Überordner) sperren; `%APPDATA%` und `$XDG_CONFIG_HOME` bidirektional sperren.
+        if let Ok(v) = std::env::var("LOCALAPPDATA") {
+            let t = v.trim();
+            if !t.is_empty() {
+                let r = Self::canonical_or_normalized(t);
+                if Self::path_within_root(&r, &cand_real) {
+                    return true;
+                }
+            }
+        }
+        for env_key in ["APPDATA", "XDG_CONFIG_HOME"] {
+            if let Ok(v) = std::env::var(env_key) {
+                let t = v.trim();
+                if !t.is_empty() {
+                    let r = Self::canonical_or_normalized(t);
+                    if Self::path_within_root(&r, &cand_real)
+                        || Self::path_within_root(&cand_real, &r)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        for env_key in ["HOME", "USERPROFILE"] {
+            if let Ok(home) = std::env::var(env_key) {
+                let t = home.trim();
+                if !t.is_empty() {
+                    for sub in [".config", ".ssh", ".gnupg", ".aws"] {
+                        let sub_real = Self::canonical_or_normalized(
+                            &std::path::PathBuf::from(t).join(sub).to_string_lossy(),
+                        );
+                        if Self::path_within_root(&sub_real, &cand_real)
+                            || Self::path_within_root(&cand_real, &sub_real)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        // Reject any directory directly containing Hermes state/secret markers
+        let dir_path = std::path::Path::new(canonical_or_abs);
+        for marker in [
+            "hermes.db",
+            ".master.key",
+            "auth.json",
+            "loopback.token",
+            "vault",
+            "profiles",
+            "attachments",
+            "sandboxes",
+        ] {
+            if dir_path.join(marker).exists() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// v0.5.16 (Audit C2): Prüft bidirektional nach Best-Effort-Kanonisierung, ob `raw`
+    /// innerhalb des primären Skill-Verzeichnisses liegt ODER ein Überordner davon ist.
+    pub fn path_overlaps_any_skills_root(raw: &str) -> bool {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if Self::is_virtual_skills_path(trimmed) {
+            return true;
+        }
+        let cand_real = Self::canonical_or_normalized(trimmed);
+        if let Some(primary) = Self::primary_skills_dir() {
+            let p_str = primary.to_string_lossy();
+            let sk_real = Self::canonical_or_normalized(&p_str);
+            if !Self::is_unsafe_skills_mount_candidate(&p_str, &sk_real)
+                && (Self::path_within_root(&cand_real, &sk_real)
+                    || Self::path_within_root(&sk_real, &cand_real))
+            {
+                return true;
+            }
+        }
+        for st_root in Self::standard_hermes_state_roots() {
+            let sk = st_root.join("skills");
+            let sk_real = Self::canonical_or_normalized(&sk.to_string_lossy());
+            if Self::path_within_root(&cand_real, &sk_real)
+                || (sk.exists() && Self::path_within_root(&sk_real, &cand_real))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// v0.5.16 (Audit C2): Instanz-Prüfung (inkl. `self.skills_dir`), ob `raw` den
+    /// schreibgeschützten Skill-Bereich überlappt.
+    pub fn is_path_in_skills_area(&self, raw: &str) -> bool {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if Self::is_virtual_skills_path(trimmed) {
+            return true;
+        }
+        let effective = if !std::path::Path::new(trimmed).is_absolute()
+            && !trimmed.starts_with('/')
+            && !trimmed.starts_with('\\')
+            && !(trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':')
+        {
+            if let Some(base) = &self.project_dir {
+                std::path::Path::new(base)
+                    .join(trimmed)
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                trimmed.to_string()
+            }
+        } else {
+            trimmed.to_string()
+        };
+        if Self::path_overlaps_any_skills_root(&effective) {
+            return true;
+        }
+        if let Some(raw_sk) = self
+            .skills_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let target_real = Self::canonical_or_normalized(&effective);
+            let sk_real = Self::canonical_or_normalized(raw_sk);
+            if !Self::is_unsafe_skills_mount_candidate(raw_sk, &sk_real)
+                && (Self::path_within_root(&target_real, &sk_real)
+                    || Self::path_within_root(&sk_real, &target_real))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// v0.5.13: Schaltet den Projekt-/Arbeitsverzeichnis-Schreibschutz um (`writable = true` z. B. bei aktivem Stage-1-Workspace- oder Stage-2-Live-PC-Lease).
     pub fn with_workspace_writable(mut self, writable: bool) -> Self {
         self.sandbox_workspace_readonly = !writable;
@@ -810,6 +1160,7 @@ impl GuardrailConfig {
                 || self.path_blocked(trimmed)
                 || Self::path_overlaps_any_attachments_root(trimmed)
                 || Self::path_overlaps_any_sandboxes_root(trimmed)
+                || self.is_path_in_skills_area(trimmed)
             {
                 return false;
             }
@@ -942,6 +1293,7 @@ impl GuardrailConfig {
             || Self::is_broad_forbidden_workspace_root(raw_dir)
             || Self::path_overlaps_any_attachments_root(raw_dir)
             || Self::path_overlaps_any_sandboxes_root(raw_dir)
+            || self.is_path_in_skills_area(raw_dir)
         {
             return None;
         }
@@ -994,6 +1346,14 @@ impl GuardrailConfig {
     fn path_inside_single_root(candidate: &str, root_raw: &str, fallback_base: Option<&str>) -> bool {
         let root_trim = root_raw.trim();
         if root_trim.is_empty() {
+            return false;
+        }
+        // Audit NEW-8: Auf Windows UNC-/NT-Device-Pfade lexikalisch ablehnen, BEVOR `canonicalize`
+        // Outbound-SMB/NTLMv2 oder Device-Handles auslöst.
+        if cfg!(windows)
+            && (Self::is_unc_or_nt_device_path(candidate)
+                || Self::is_unc_or_nt_device_path(root_trim))
+        {
             return false;
         }
         let cand_path = std::path::Path::new(candidate);
@@ -1521,10 +1881,16 @@ impl GuardrailConfig {
         Self::canonicalize_best_effort_depth(std::path::Path::new(path), 0)
     }
 
-    /// v0.5.13 (Audit C2): Löst auch dangling Symlinks über `read_link` (begrenzt auf 16 Hops) auf,
+    /// v0.5.13 (Audit C2 + NEW-8): Löst auch dangling Symlinks über `read_link` (begrenzt auf 16 Hops) auf,
     /// damit ein toter Symlink in `/sandbox` niemals fälschlich als Ziel innerhalb `/sandbox` durchgeht.
+    /// Lehnt auf Windows UNC-/NT-Device-Pfade auf jeder Hop-Stufe lexikalisch ab (kein SMB-/NTLM-Leak),
+    /// ohne auf Unix legitime `//`-Pfade von der Symlink-Auflösung auszunehmen.
     fn canonicalize_best_effort_depth(p: &std::path::Path, depth: u8) -> Option<String> {
         if depth > 16 {
+            return None;
+        }
+        let raw_s = p.to_string_lossy();
+        if cfg!(windows) && Self::is_unc_or_nt_device_path(&raw_s) {
             return None;
         }
         if let Ok(canon) = std::fs::canonicalize(p) {
@@ -1547,8 +1913,12 @@ impl GuardrailConfig {
                 for part in suffix_parts.iter().rev() {
                     resolved.push(part);
                 }
+                let resolved_s = resolved.to_string_lossy().into_owned();
+                if cfg!(windows) && Self::is_unc_or_nt_device_path(&resolved_s) {
+                    return Some(resolved_s);
+                }
                 return Self::canonicalize_best_effort_depth(&resolved, depth + 1)
-                    .or_else(|| Some(Self::normalize_path(&resolved.to_string_lossy())));
+                    .or_else(|| Some(Self::normalize_path(&resolved_s)));
             }
             let Some(name) = cur.file_name() else {
                 break;
@@ -2010,6 +2380,7 @@ impl GuardrailConfig {
                     || Self::is_broad_forbidden_workspace_root(s)
                     || Self::path_overlaps_any_attachments_root(s)
                     || Self::path_overlaps_any_sandboxes_root(s)
+                    || self.is_path_in_skills_area(s)
                 {
                     continue;
                 }
@@ -2081,8 +2452,8 @@ impl GuardrailConfig {
         Ok(Some(joined))
     }
 
-    /// v0.5.13: Einheitlicher Resolver für alle virtuellen Sandbox-Präfixe:
-    /// `/attachments`, `/sandbox`, `/shared`, `/workspace`, `/workspaces/<N>`.
+    /// v0.5.13+: Einheitlicher Resolver für alle virtuellen Sandbox-Präfixe:
+    /// `/attachments`, `/sandbox`, `/parent-sandbox`, `/skills`, `/shared`, `/workspace`, `/workspaces/<N>`.
     pub fn resolve_virtual_path(
         &self,
         raw: &str,
@@ -2099,6 +2470,15 @@ impl GuardrailConfig {
         }
         if Self::is_virtual_sandbox_path(raw) || Self::is_virtual_parent_sandbox_path(raw) {
             return self.resolve_virtual_sandbox_path(raw, is_write);
+        }
+        if Self::is_virtual_skills_path(raw) {
+            if is_write {
+                return Err(
+                    "Schreibzugriff auf Skill-Verzeichnis (/skills) ist blockiert (schreibgeschützt — nutze skill_manage oder schreibe nach /sandbox)."
+                        .to_string(),
+                );
+            }
+            return self.resolve_virtual_skills_path(raw);
         }
         if Self::is_virtual_shared_path(raw) {
             let mode = parse_always_mount_mode(&self.always_mount_mode);
@@ -2481,6 +2861,21 @@ impl GuardrailConfig {
         bytes.len() == 7 || bytes[7] == b'/' || bytes[7] == b'\\'
     }
 
+    /// v0.5.16: Prüft UTF-8-sicher auf Byte-Ebene, ob `raw` `/skills` oder `/skills/...` (Read-Only-Skill-Ordner) adressiert.
+    pub fn is_virtual_skills_path(raw: &str) -> bool {
+        let bytes = raw.trim().as_bytes();
+        if bytes.len() < 7 {
+            return false;
+        }
+        if bytes[0] != b'/' && bytes[0] != b'\\' {
+            return false;
+        }
+        if !bytes[1..7].eq_ignore_ascii_case(b"skills") {
+            return false;
+        }
+        bytes.len() == 7 || bytes[7] == b'/' || bytes[7] == b'\\'
+    }
+
     /// v0.5.13: Prüft bidirektional nach Best-Effort-Kanonisierung, ob `raw` innerhalb eines
     /// Sandbox-Roots liegt ODER ein Überordner davon ist.
     pub fn path_overlaps_any_sandboxes_root(raw: &str) -> bool {
@@ -2494,14 +2889,32 @@ impl GuardrailConfig {
         let cand_real = Self::canonical_or_normalized(trimmed);
         let primary_root = Self::hermes_sandboxes_root_dir();
         let primary_real = Self::canonical_or_normalized(&primary_root.to_string_lossy());
-        Self::path_within_root(&cand_real, &primary_real)
+        if Self::path_within_root(&cand_real, &primary_real)
             || Self::path_within_root(&primary_real, &cand_real)
+        {
+            return true;
+        }
+        // Audit C1: Auch Standard-Hermes-State-Roots prüfen, falls `HERMES_SKILLS_DIR` überschrieben wurde.
+        Self::standard_hermes_state_roots().into_iter().any(|st| {
+            let sb = st.join("sandboxes");
+            let sb_real = Self::canonical_or_normalized(&sb.to_string_lossy());
+            Self::path_within_root(&cand_real, &sb_real)
+                || Self::path_within_root(&sb_real, &cand_real)
+        })
     }
 
     pub(crate) fn path_in_any_sandboxes_root(target_real: &str) -> bool {
         let primary_root = Self::hermes_sandboxes_root_dir();
         let primary_real = Self::canonical_or_normalized(&primary_root.to_string_lossy());
-        Self::path_within_root(target_real, &primary_real)
+        if Self::path_within_root(target_real, &primary_real) {
+            return true;
+        }
+        // Audit F1: Auch Standard-Hermes-State-Roots prüfen, falls `HERMES_SKILLS_DIR` überschrieben wurde.
+        Self::standard_hermes_state_roots().into_iter().any(|st| {
+            let sb = st.join("sandboxes");
+            let sb_real = Self::canonical_or_normalized(&sb.to_string_lossy());
+            Self::path_within_root(target_real, &sb_real)
+        })
     }
 
     fn path_in_own_sandbox(&self, target_real: &str) -> bool {
@@ -2670,6 +3083,7 @@ impl GuardrailConfig {
             || Self::is_broad_forbidden_workspace_root(raw_base)
             || Self::path_overlaps_any_attachments_root(raw_base)
             || Self::path_overlaps_any_sandboxes_root(raw_base)
+            || self.is_path_in_skills_area(raw_base)
         {
             return Err(format!(
                 "Immer-Mount-Verzeichnis (/shared) ist gesperrt oder unzulässig: {}",
@@ -2735,6 +3149,118 @@ impl GuardrailConfig {
             return Err(format!("Pfad-Ausbruch aus /shared blockiert: {}", trimmed));
         }
         Ok(Some(joined))
+    }
+
+    /// v0.5.16: Löst `/skills` oder `/skills/<rel>` strikt schreibgeschützt auf den konfigurierten
+    /// Skill-Ordner auf (lehnt Traversal, Symlinks, breite Wurzeln und `blocked_paths` hart ab).
+    pub fn resolve_virtual_skills_path(
+        &self,
+        raw: &str,
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        if !Self::is_virtual_skills_path(raw) {
+            return Ok(None);
+        }
+        let Some(raw_base) = self
+            .skills_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err("Skill-Verzeichnis (/skills) ist nicht konfiguriert oder existiert nicht.".to_string());
+        };
+        if self.path_blocked(raw_base)
+            || Self::is_unsafe_skills_mount_candidate(raw_base, raw_base)
+        {
+            return Err(format!(
+                "Skill-Verzeichnis (/skills) ist gesperrt oder unzulässig: {}",
+                raw_base
+            ));
+        }
+        let trimmed = raw.trim();
+        if trimmed.contains(['\0', '\r', '\n']) {
+            return Err("Ungültiger /skills-Pfad (Steuerzeichen blockiert).".to_string());
+        }
+        let remainder = trimmed
+            .get(7..)
+            .unwrap_or("")
+            .trim_start_matches(['/', '\\']);
+        if remainder.contains(':') {
+            return Err(format!(
+                "Ungültiger /skills-Pfad (Laufwerks-/ADS-Zeichen ':' blockiert): {}",
+                trimmed
+            ));
+        }
+        let mut segments: Vec<&str> = Vec::new();
+        for seg in remainder.split(['/', '\\']) {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                return Err(format!(
+                    "Pfad-Traversal ('..') in /skills blockiert: {}",
+                    trimmed
+                ));
+            }
+            segments.push(seg);
+        }
+        let base = std::path::PathBuf::from(raw_base);
+        let Ok(base_meta) = std::fs::symlink_metadata(&base) else {
+            return Err(format!(
+                "Skill-Verzeichnis (/skills) existiert nicht: {}",
+                raw_base
+            ));
+        };
+        if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
+            return Err(format!(
+                "Skill-Verzeichnis (/skills) ist kein gültiger Ordner (Symlink blockiert): {}",
+                raw_base
+            ));
+        }
+        let mut joined = base.clone();
+        for seg in &segments {
+            joined.push(seg);
+            if let Ok(meta) = std::fs::symlink_metadata(&joined)
+                && meta.file_type().is_symlink()
+            {
+                return Err(format!("Symlink in /skills blockiert: {}", trimmed));
+            }
+        }
+        let base_real = Self::canonical_or_normalized(&base.to_string_lossy());
+        let cand_real = Self::canonical_or_normalized(&joined.to_string_lossy());
+        if self.path_blocked(&base_real)
+            || self.path_blocked(&cand_real)
+            || Self::is_unsafe_skills_mount_candidate(raw_base, &base_real)
+            || !Self::path_within_root(&cand_real, &base_real)
+        {
+            return Err(format!("Pfad-Ausbruch aus /skills blockiert: {}", trimmed));
+        }
+        Ok(Some(joined))
+    }
+
+    fn path_in_skills_dir(&self, target_real: &str) -> bool {
+        let Some(raw_base) = self
+            .skills_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        if self.path_blocked(raw_base)
+            || Self::is_unsafe_skills_mount_candidate(raw_base, raw_base)
+        {
+            return false;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(raw_base) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return false;
+        }
+        let base_real = Self::canonical_or_normalized(raw_base);
+        !self.path_blocked(&base_real)
+            && !Self::is_unsafe_skills_mount_candidate(raw_base, &base_real)
+            && Self::path_within_root(target_real, &base_real)
     }
 
     /// v0.5.11 (Audit Round 2 #1): Primäres Basisverzeichnis für Chat-Anhänge als eigenes
@@ -3156,6 +3682,15 @@ impl GuardrailConfig {
         {
             return true;
         }
+        // Audit C1: Auch Standard-Hermes-State-Roots prüfen, falls `HERMES_SKILLS_DIR` überschrieben wurde.
+        if Self::standard_hermes_state_roots().into_iter().any(|st| {
+            let att = st.join("attachments");
+            let att_real = Self::canonical_or_normalized(&att.to_string_lossy());
+            Self::path_within_root(&cand_real, &att_real)
+                || Self::path_within_root(&att_real, &cand_real)
+        }) {
+            return true;
+        }
         // Legacy `<scratch>/attachments`: nur blockieren, falls auf Disk vorhanden (oder direkt darunter).
         Self::hermes_scratch_dirs().into_iter().any(|dir| {
             let legacy_root = dir.join("attachments");
@@ -3330,6 +3865,14 @@ impl GuardrailConfig {
         if Self::path_within_root(target_real, &primary_real) {
             return true;
         }
+        // Audit F1: Auch Standard-Hermes-State-Roots prüfen, falls `HERMES_SKILLS_DIR` überschrieben wurde.
+        if Self::standard_hermes_state_roots().into_iter().any(|st| {
+            let att = st.join("attachments");
+            let att_real = Self::canonical_or_normalized(&att.to_string_lossy());
+            Self::path_within_root(target_real, &att_real)
+        }) {
+            return true;
+        }
         Self::hermes_scratch_dirs().into_iter().any(|dir| {
             let att_root = dir.join("attachments");
             let att_real = Self::canonical_or_normalized(&att_root.to_string_lossy());
@@ -3365,42 +3908,68 @@ impl GuardrailConfig {
     }
 
     fn check_sandbox_containment(&self, path: &str, verb: &str, is_write: bool) -> Result<(), String> {
+        self.check_sandbox_containment_inner(path, verb, is_write, true)
+    }
+
+    /// Audit H1: `allow_virtual = false` nach einmaliger Auflösung verhindert unendliche Rekursion
+    /// (z. B. wenn `skills_dir == "/skills"` auf Linux) sowie Confused-Deputy-Reinterpretation.
+    fn check_sandbox_containment_inner(
+        &self,
+        path: &str,
+        verb: &str,
+        is_write: bool,
+        allow_virtual: bool,
+    ) -> Result<(), String> {
         let trimmed = path.trim();
-        if Self::is_virtual_attachment_path(trimmed) {
-            if is_write {
-                return Err(format!(
-                    "{verb} auf Chat-Anhänge (/attachments) ist blockiert (Anhänge sind schreibgeschützt — schreibe geänderte Dateien stattdessen nach /sandbox)."
-                ));
+        if allow_virtual {
+            if Self::is_virtual_attachment_path(trimmed) {
+                if is_write {
+                    return Err(format!(
+                        "{verb} auf Chat-Anhänge (/attachments) ist blockiert (Anhänge sind schreibgeschützt — schreibe geänderte Dateien stattdessen nach /sandbox)."
+                    ));
+                }
+                let resolved = self
+                    .resolve_virtual_attachment_path(trimmed)?
+                    .ok_or_else(|| format!("Ungültiger /attachments-Pfad: {trimmed}"))?;
+                let resolved_s = resolved.to_string_lossy().into_owned();
+                return self.check_sandbox_containment_inner(&resolved_s, verb, false, false);
             }
-            let resolved = self
-                .resolve_virtual_attachment_path(trimmed)?
-                .ok_or_else(|| format!("Ungültiger /attachments-Pfad: {trimmed}"))?;
-            let resolved_s = resolved.to_string_lossy().into_owned();
-            return self.check_sandbox_containment(&resolved_s, verb, false);
-        }
-        if Self::is_virtual_sandbox_path(trimmed) || Self::is_virtual_parent_sandbox_path(trimmed) {
-            let resolved = self
-                .resolve_virtual_sandbox_path(trimmed, is_write)?
-                .ok_or_else(|| format!("Ungültiger /sandbox-Pfad: {trimmed}"))?;
-            let resolved_s = resolved.to_string_lossy().into_owned();
-            return self.check_sandbox_containment(&resolved_s, verb, is_write);
-        }
-        if Self::is_virtual_shared_path(trimmed) {
-            let mode = parse_always_mount_mode(&self.always_mount_mode);
-            if is_write && mode != "rw" {
-                return Err(format!(
-                    "{verb} auf Immer-Mount (/shared) blockiert (Modus '{mode}' — stelle den Immer-Mount auf 'rw' oder schreibe nach /sandbox): {trimmed}"
-                ));
+            if Self::is_virtual_sandbox_path(trimmed) || Self::is_virtual_parent_sandbox_path(trimmed) {
+                let resolved = self
+                    .resolve_virtual_sandbox_path(trimmed, is_write)?
+                    .ok_or_else(|| format!("Ungültiger /sandbox-Pfad: {trimmed}"))?;
+                let resolved_s = resolved.to_string_lossy().into_owned();
+                return self.check_sandbox_containment_inner(&resolved_s, verb, is_write, false);
             }
-            let resolved = self
-                .resolve_virtual_shared_path(trimmed)?
-                .ok_or_else(|| format!("Ungültiger /shared-Pfad: {trimmed}"))?;
-            let resolved_s = resolved.to_string_lossy().into_owned();
-            return self.check_sandbox_containment(&resolved_s, verb, is_write);
-        }
-        if let Some(resolved) = self.resolve_virtual_workspace_path(trimmed)? {
-            let resolved_s = resolved.to_string_lossy().into_owned();
-            return self.check_sandbox_containment(&resolved_s, verb, is_write);
+            if Self::is_virtual_skills_path(trimmed) {
+                if is_write {
+                    return Err(format!(
+                        "{verb} auf Skill-Verzeichnis (/skills) ist blockiert (schreibgeschützt — nutze skill_manage oder schreibe nach /sandbox): {trimmed}"
+                    ));
+                }
+                let resolved = self
+                    .resolve_virtual_skills_path(trimmed)?
+                    .ok_or_else(|| format!("Ungültiger /skills-Pfad: {trimmed}"))?;
+                let resolved_s = resolved.to_string_lossy().into_owned();
+                return self.check_sandbox_containment_inner(&resolved_s, verb, false, false);
+            }
+            if Self::is_virtual_shared_path(trimmed) {
+                let mode = parse_always_mount_mode(&self.always_mount_mode);
+                if is_write && mode != "rw" {
+                    return Err(format!(
+                        "{verb} auf Immer-Mount (/shared) blockiert (Modus '{mode}' — stelle den Immer-Mount auf 'rw' oder schreibe nach /sandbox): {trimmed}"
+                    ));
+                }
+                let resolved = self
+                    .resolve_virtual_shared_path(trimmed)?
+                    .ok_or_else(|| format!("Ungültiger /shared-Pfad: {trimmed}"))?;
+                let resolved_s = resolved.to_string_lossy().into_owned();
+                return self.check_sandbox_containment_inner(&resolved_s, verb, is_write, false);
+            }
+            if let Some(resolved) = self.resolve_virtual_workspace_path(trimmed)? {
+                let resolved_s = resolved.to_string_lossy().into_owned();
+                return self.check_sandbox_containment_inner(&resolved_s, verb, is_write, false);
+            }
         }
         if trimmed.len() >= 2
             && trimmed.as_bytes()[0].is_ascii_alphabetic()
@@ -3534,6 +4103,27 @@ impl GuardrailConfig {
                 "{verb} auf Sandbox-Ordner einer anderen Session oder eines anderen Profils blockiert: {}",
                 trimmed
             ));
+        }
+        // v0.5.16: Read-Only-Skill-Verzeichnis (`/skills:ro`) — Lesen erlaubt (mit Symlink-Schutz),
+        // Schreiben im Sandbox-Modus blockiert (nutze `skill_manage` oder `/sandbox`).
+        if self.path_in_skills_dir(&target_real) {
+            if let Some(sk_root) = self.skills_dir.as_deref()
+                && Self::has_symlink_component_at_or_below(&effective_path, sk_root)
+            {
+                return Err(format!(
+                    "{verb} über Symlink im Skill-Verzeichnis (/skills) blockiert: {}",
+                    trimmed
+                ));
+            }
+            if !is_write {
+                return Ok(());
+            }
+            if self.sandbox_mode != "unrestricted" {
+                return Err(format!(
+                    "{verb} auf Skill-Verzeichnis (/skills) blockiert (schreibgeschützt — nutze skill_manage oder schreibe nach /sandbox): {}",
+                    trimmed
+                ));
+            }
         }
         // v0.5.13: Optionaler Immer-Mount (`/shared`, `ro` oder `rw`)
         let always_mount_hit = self.path_in_always_mount(&target_real);
@@ -3670,9 +4260,21 @@ impl GuardrailConfig {
         self.check_sandbox_containment(path, "Lesezugriff", false)
     }
 
+    /// Audit F4: Sandbox-Leseprüfung für bereits aufgelöste Host-Pfade (ohne erneute virtuelle
+    /// Präfix-Interpretation, verhindert Confused-Deputy-Bypasses wie `project_dir == "/shared"`).
+    pub fn read_allowed_host(&self, path: &str) -> Result<(), String> {
+        self.check_sandbox_containment_inner(path, "Lesezugriff", false, false)
+    }
+
     /// Sandbox-Check für Schreiboperationen: "project" → unter project_dir (oder Temp-Dir); "home" → unter $HOME.
     pub fn write_allowed(&self, path: &str) -> Result<(), String> {
         self.check_sandbox_containment(path, "Schreibzugriff", true)
+    }
+
+    /// Audit F4: Sandbox-Schreibprüfung für bereits aufgelöste Host-Pfade (ohne erneute virtuelle
+    /// Präfix-Interpretation).
+    pub fn write_allowed_host(&self, path: &str) -> Result<(), String> {
+        self.check_sandbox_containment_inner(path, "Schreibzugriff", true, false)
     }
 
     /// Maskiert Secrets in Tool-Outputs (API-Keys, Tokens, Bearer, Passwort-Parameter).
@@ -4298,6 +4900,7 @@ impl GuardrailConfig {
             parent_sandbox_dir: self.parent_sandbox_dir.clone(),
             session_attachments_dir: self.session_attachments_dir.clone(),
             parent_attachments_dir: self.parent_attachments_dir.clone(),
+            skills_dir: self.skills_dir.clone(),
             prevent_destructive: if live.contains_key("permissions.prevent_destructive") {
                 parsed.prevent_destructive
             } else {
@@ -4624,6 +5227,7 @@ mod tests {
             parent_sandbox_dir: None,
             session_attachments_dir: None,
             parent_attachments_dir: None,
+            skills_dir: None,
             prevent_destructive: true,
             auto_approve_readonly: true,
             redact_secrets: false,
@@ -5950,6 +6554,172 @@ mod tests {
 
         let _ = GuardrailConfig::remove_session_sandbox_dir("default", &sid_a);
         let _ = GuardrailConfig::remove_session_sandbox_dir("default", &sid_b);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v0516_virtual_skills_dir_is_readonly_and_blocks_traversal_and_symlinks() {
+        let base = std::env::temp_dir().join(format!(
+            "hermes_skills_guard_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let proj = base.join("proj");
+        let skills = base.join("skills");
+        let wx = skills.join("weather-visualizer");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&wx).unwrap();
+        std::fs::write(wx.join("template.html"), "<html>ok</html>").unwrap();
+
+        let g = GuardrailConfig::from_configs(&HashMap::new())
+            .with_session_workspace(proj.to_str())
+            .with_skills_dir(skills.to_str());
+
+        assert!(GuardrailConfig::is_virtual_skills_path("/skills"));
+        assert!(GuardrailConfig::is_virtual_skills_path("/skills/weather-visualizer/template.html"));
+        assert!(!GuardrailConfig::is_virtual_skills_path("/skills-extra/a"));
+
+        // Read allowed via /skills virtual path and resolved host path
+        let resolved = g
+            .resolve_virtual_path("/skills/weather-visualizer/template.html", false)
+            .expect("resolve /skills read")
+            .expect("Some path");
+        assert!(resolved.ends_with("template.html"));
+        assert!(g.read_allowed("/skills/weather-visualizer/template.html").is_ok());
+        assert!(g.read_allowed("/skills").is_ok());
+
+        // Write strictly blocked via /skills (even in unrestricted mode) and on host skills path in project mode
+        assert!(g.resolve_virtual_path("/skills/weather-visualizer/template.html", true).is_err());
+        assert!(g.write_allowed("/skills/weather-visualizer/template.html").is_err());
+        assert!(g.write_allowed(&wx.join("template.html").to_string_lossy()).is_err());
+
+        let mut g_unrestricted = g.clone();
+        g_unrestricted.sandbox_mode = "unrestricted".to_string();
+        assert!(
+            g_unrestricted
+                .write_allowed("/skills/weather-visualizer/template.html")
+                .is_err(),
+            "virtual /skills path must stay strictly read-only even in unrestricted mode"
+        );
+
+        // Traversal, ADS, blocked_paths, and broad roots blocked
+        assert!(g.resolve_virtual_skills_path("/skills/../proj/secret.txt").is_err());
+        assert!(g.read_allowed("/skills/../proj/secret.txt").is_err());
+        assert!(g.resolve_virtual_skills_path("/skills/weather:ads").is_err());
+        std::fs::write(wx.join(".env"), "SECRET=1").unwrap();
+        assert!(g.resolve_virtual_skills_path("/skills/weather-visualizer/.env").is_err());
+        let g_broad = g.clone().with_skills_dir(Some(if cfg!(windows) { r"C:\" } else { "/" }));
+        assert!(g_broad.resolve_virtual_skills_path("/skills/foo").is_err());
+
+        // Audit C1: Directory with Hermes state markers, UNC, and sensitive system paths rejected
+        let fake_state = base.join("fake_hermes_home");
+        std::fs::create_dir_all(&fake_state).unwrap();
+        std::fs::write(fake_state.join("hermes.db"), "sqlite").unwrap();
+        assert!(GuardrailConfig::is_unsafe_skills_mount_candidate(
+            &fake_state.to_string_lossy(),
+            &fake_state.to_string_lossy()
+        ));
+        assert!(GuardrailConfig::is_unsafe_skills_mount_candidate(
+            r"\\server\share\skills",
+            r"\\server\share\skills"
+        ));
+        // Audit F2 (Round-3): mixed-slash UNC, \\?\GLOBALROOT, /??/, and .. traversal past /var/folders & /tmp
+        for bad_f2 in [
+            r"\\?\unc\server\share\skills",
+            r"\\?\UNC/server/share/skills",
+            r"\??\UNC\server\share\skills",
+            r"/??/UNC/server/share/skills",
+            r"\\?\GLOBALROOT\Device\Mup\server\share",
+            r"\/?\C:\Windows",
+            r"\\?/C:/Windows",
+            r"\/server\share",
+            r"/\server/share",
+            "/etc/ssh",
+            "/private/etc/ssh",
+            "/tmp/../etc",
+            "/var/folders/../../etc",
+        ] {
+            assert!(
+                GuardrailConfig::is_unsafe_skills_mount_candidate(bad_f2, bad_f2),
+                "Audit F2 must reject unsafe skills mount candidate: {bad_f2}"
+            );
+        }
+        // Audit F1: non-skills subdirs of standard Hermes state roots (e.g. profiles, vault) rejected
+        for st_root in GuardrailConfig::standard_hermes_state_roots() {
+            let prof_sub = st_root.join("profiles");
+            let vault_sub = st_root.join("vault");
+            assert!(
+                GuardrailConfig::is_unsafe_skills_mount_candidate(
+                    &prof_sub.to_string_lossy(),
+                    &prof_sub.to_string_lossy()
+                ),
+                "profiles dir inside Hermes state root must be rejected: {}",
+                prof_sub.display()
+            );
+            assert!(
+                GuardrailConfig::is_unsafe_skills_mount_candidate(
+                    &vault_sub.to_string_lossy(),
+                    &vault_sub.to_string_lossy()
+                ),
+                "vault dir inside Hermes state root must be rejected: {}",
+                vault_sub.display()
+            );
+        }
+        // Audit F6: unsafe skills_dir (C:\ or /) must NOT block legitimate projects on that drive
+        assert!(
+            !g_broad.is_path_in_skills_area(&proj.to_string_lossy()),
+            "unsafe broad skills_dir must not falsely treat legitimate project as skills area"
+        );
+        // Audit F4: write_allowed_host never re-interprets host path '/shared/pwn.txt' as virtual RW /shared
+        let rw_share = base.join("rw_share");
+        std::fs::create_dir_all(&rw_share).unwrap();
+        let mut g_f4 = GuardrailConfig::from_configs(&HashMap::new())
+            .with_session_workspace(Some("/shared"));
+        g_f4.sandbox_workspace_readonly = true;
+        g_f4.always_mount_dir = Some(rw_share.to_string_lossy().into_owned());
+        g_f4.always_mount_mode = "rw".to_string();
+        assert!(
+            g_f4.write_allowed_host("/shared/pwn.txt").is_err(),
+            "Audit F4: write_allowed_host must not re-interpret RO host '/shared/pwn.txt' as RW virtual /shared"
+        );
+        let g_state = g.clone().with_skills_dir(fake_state.to_str());
+        assert!(g_state.resolve_virtual_skills_path("/skills/hermes.db").is_err());
+
+        // Audit C2: skills_dir rejected as sandbox_writable_dir or always_mount_dir
+        let mut g_overlap = g.clone();
+        g_overlap.sandbox_writable_dirs = vec![skills.to_string_lossy().into_owned()];
+        assert!(!g_overlap.is_path_in_sandbox_writable_dir(&GuardrailConfig::canonical_or_normalized(
+            &wx.join("template.html").to_string_lossy()
+        )));
+        g_overlap.always_mount_dir = Some(skills.to_string_lossy().into_owned());
+        g_overlap.always_mount_mode = "rw".to_string();
+        assert!(g_overlap.resolve_virtual_shared_path("/shared/weather-visualizer/template.html").is_err());
+        assert!(g.is_path_in_skills_area(&skills.to_string_lossy()));
+        assert!(g.is_path_in_skills_area(&wx.to_string_lossy()));
+        assert!(g.is_path_in_skills_area(&base.to_string_lossy()));
+
+        // Audit H1: skills_dir == "/skills" must never cause infinite recursion
+        let g_self_ref = g.clone().with_skills_dir(Some("/skills"));
+        let _ = g_self_ref.read_allowed("/skills/nonexistent.txt");
+
+        // Audit L4: real symlink inside skills pointing outside MUST be blocked
+        let outside_secret = proj.join("outside_secret.txt");
+        std::fs::write(&outside_secret, "top-secret").unwrap();
+        let sym_in_skills = wx.join("escape_link.txt");
+        #[cfg(unix)]
+        let sym_ok = std::os::unix::fs::symlink(&outside_secret, &sym_in_skills).is_ok();
+        #[cfg(windows)]
+        let sym_ok = std::os::windows::fs::symlink_file(&outside_secret, &sym_in_skills).is_ok();
+        if sym_ok {
+            assert!(
+                g.resolve_virtual_skills_path("/skills/weather-visualizer/escape_link.txt").is_err(),
+                "symlink inside /skills must be rejected"
+            );
+            assert!(
+                g.read_allowed("/skills/weather-visualizer/escape_link.txt").is_err(),
+                "read_allowed on /skills symlink must be rejected"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

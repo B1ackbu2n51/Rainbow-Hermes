@@ -3,6 +3,26 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.5.16] - 2026-12-10
+
+### Added & Hardened (Offline-Container-Prompt, `/skills:ro` Mount, Container-`TZ` + `tzdata`, `execute_code` `linecache` & 8-Runden-Security-Audit `PASS`)
+- **Offline-Container-, Tool-Laufzeit- & Vorschau-Leitfaden (`crates/hermes-agent/src/{prompt.rs, turn_loop.rs}`):**
+  - Expliziter `Container-Netzwerk (strikt offline)`-Hinweis für `docker`/`podman`/`bwrap`/`wsl_bwrap` (`--network=none`/`--unshare-all` → Web-/API-Daten direkt über `web_extract`/`web_search` + `fs_write("/sandbox/...")` statt blindem `curl`/`urllib`-Retry).
+  - Klare Tool-Laufzeit-Matrix im System-Prompt: `fs_*` unterstützt virtuelle Pfade (`/sandbox`, `/attachments`, `/skills`, `/shared`) direkt, `execute_code` läuft im lokalen Host-Python-Kernel, und `::preview{file="/sandbox/<datei>.html" title="..."}` funktioniert immer auch ohne `desktop_preview`.
+  - Einheitliche Normalisierung der Backend-Aliase (`wsl-bwrap` → `wsl_bwrap`, `bubblewrap` → `bwrap`) sowie vollständige Invalidierung eingefrorener System-Prompts bei Backend-Wechseln (`wsl_bwrap` ↔ `docker` ↔ `os` auf Windows/Linux/macOS).
+- **Gehärteter Read-Only-Skill-Mount (`/skills:ro` & `$HERMES_SKILLS_DIR`) (`hermes-tools`, `hermes-agent`, `hermes-gateway`):**
+  - Universeller schreibgeschützter Mount des Skill-Verzeichnisses unter `/skills:ro` (`HERMES_SKILLS_DIR=/skills`) in Docker, Podman, `bwrap`, `wsl_bwrap`, Linux Landlock (`ACCESS_FS_RO_NOEXEC`) sowie `$HERMES_SKILLS_DIR` im OS-Backend und `execute_code`-Kernel (inkl. `KernelLimitsFingerprint` und `/skills/...`-Auflösung in `GuardrailConfig::resolve_virtual_path`, `desktop_bridge.rs` und `files_terminal_api.rs`; gesperrt für externe Protokoll-Sessions).
+  - Strenge Vorprüfung (`GuardrailConfig::is_unsafe_skills_mount_candidate` + `is_unc_or_nt_device_path` + `path_overlaps_skills`): lehnt UNC-/NT-Device-Pfade vor jedem Syscall, Hermes-State-Roots (inkl. `profiles`/`vault`), sensible System-/Config-Pfade (`/etc`, `/private/etc`, `/var`, `/private/var` mit `..`-freier macOS-Temp-Ausnahme, `%WINDIR%`, `%APPDATA%`, `$XDG_CONFIG_HOME`, `.ssh`/`.gnupg`/`.aws`), State-/Secret-Marker und Überlappungen mit `/workspace`, `extra_workspace_dirs`, `writable_workspace_dirs` und `/shared` fail-closed ab.
+- **Container-Zeitzonen-Weitergabe (`TZ`) & `tzdata` (`Dockerfile.sandbox`, `crates/hermes-tools/src/sandbox.rs`):**
+  - `tzdata` im eingebetteten `Dockerfile.sandbox` (`minimal`- & `dev`-Stage) ergänzt.
+  - Sanitized `TZ`-Weitergabe (`configs["timezone"]` → Host-`TZ` → POSIX-Offset-Fallback `LOC-1`/`UTC0`, ohne Überschreiben von `/etc/localtime` in `bwrap` bei impliziter TZ); nackte `alpine:*`/`alpine@*`/`library/alpine`-Images übersetzen `Etc/UTC`/`Etc/GMT*` gezielt auf `UTC0` und sonstige IANA-Zeitzonen auf den POSIX-Host-Offset.
+- **Präzise `execute_code`-Tracebacks (`crates/hermes-tools/src/code_kernel.rs`):**
+  - Per-Zelle `<kernel:N>`-Registrierung in `linecache.cache` (auf 32 Einträge begrenzt, `io.StringIO(code, newline=None)`), Entfernen des internen `<string>`-Bridge-Frames bei Erhalt echter Laufzeit-`SyntaxError`-Stacks.
+- **Unabhängiges 8-Runden-Adversarial-Security-Audit (`VERDICT: PASS`):**
+  - **Kritische PowerShell-Smart-Quote-Injection behoben (`NEW-7`):** `synthesize_os_native_tts` (`tts.rs`) nutzt ein konstantes PowerShell-Skript mit Kindprozess-Env-Variablen (null String-Interpolation); `wrap_cmd_with_session_env` (`shell_session.rs`) schützt Windows-Werte gegen alle 4 PowerShell-Unicode-Smart-Quotes (`U+2018`–`U+201B`), `'`, `\r`, `\n`, `\0` und validiert ASCII-Env-Keys.
+  - **Null Confused-Deputy-Lücken (`F4`, `N1`, `NEW-1`):** Sämtliche Produktionsaufrufer nutzen strikt `read_allowed_host`/`write_allowed_host` (`allow_virtual = false`) nach einmaliger Auflösung sowie konsistente `project_dir`-Auflösung relativer Pfade (`terminal_exec`, `text_to_speech`, `kanban_attach`, `vision_analyze`, `yb_send_dm`, `file_ops`, `desktop_bridge`, `files_terminal_api`, `context_mentions`, `shell_session`).
+  - **Symlink-, Tag-Smuggling- & UNC-Pre-Syscall-Härtung (`NEW-2`–`NEW-6`, `NEW-8`):** Fixed-Point-Normalisierung + Fail-Closed-Idempotenz in `yuanbao::extract_media` gegen gesplicete `MEDIA:`-Tags; Verzeichnis-/nackte-Virtual-Root-Ablehnung (Unicode-sicher ohne Byte-Slicing), abgeleitete `_partN`/Extension-Prüfung, Vorfahren-Symlink-Prüfung & `write_file_no_symlink` in `tts.rs`; `open_file_read_no_symlink` (`O_NOFOLLOW`) in `kanban.rs` & `vision.rs`; lexikalische Windows-UNC-/NT-Device-Sperre vor jedem `canonicalize`/`symlink_metadata` (inkl. gemischter Slashes wie `//?/GLOBALROOT/...`, `\/?\UNC\...`, `\/.\Pipe\...`) mit `cfg!(windows)`-Gating zum Erhalt der Unix-`//`-Symlink-Auflösung.
+
 ## [0.5.15] - 2026-12-10
 
 ### Changed & Fixed (Prompt-Stack-Kohärenz, Kompakter Skill-Index & Test-Profil-Isolation)

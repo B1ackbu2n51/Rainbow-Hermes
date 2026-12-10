@@ -80,6 +80,15 @@ pub struct SandboxLimits {
     pub always_mount_dir: Option<PathBuf>,
     /// v0.5.13: Modus des optionalen Immer-Mounts (`"off"` | `"ro"` | `"rw"`).
     pub always_mount_mode: String,
+    /// v0.5.16: Schreibgeschütztes Skill-Verzeichnis (`/skills:ro`, `$HERMES_SKILLS_DIR`) für
+    /// Container-/bwrap-/Landlock-/OS-Sandboxes.
+    pub skills_dir: Option<PathBuf>,
+    /// v0.5.16: Bereinigte Zeitzone (`TZ`) für Container-/bwrap-Sandboxes (z. B. `Europe/Berlin`
+    /// oder POSIX-Fallback `LOC-1`), damit Zeitstempel im Container zur lokalen Uhrzeit passen.
+    pub container_tz: Option<String>,
+    /// v0.5.16 (Audit M4): `true`, wenn `container_tz` explizit per Config (`timezone`), Host-Env
+    /// (`TZ`) oder Builder gesetzt wurde — natives Linux-`bwrap` lässt sonst `/etc/localtime` wirken.
+    pub container_tz_explicit: bool,
     /// v0.5.13 (Audit H6): Konfigurierte `permissions.blocked_paths` (zusätzlich zu den Defaults),
     /// damit auch Container-/Landlock-Mounts (z. B. `/shared`) kundenspezifische Sperrpfade respektieren.
     pub blocked_paths: Vec<String>,
@@ -118,6 +127,9 @@ impl Default for SandboxLimits {
             writable_workspace_dirs: Vec::new(),
             always_mount_dir: None,
             always_mount_mode: "off".to_string(),
+            skills_dir: None,
+            container_tz: None,
+            container_tz_explicit: false,
             blocked_paths: Vec::new(),
             allow_network: true,
             require_network_isolation: false,
@@ -200,6 +212,7 @@ impl SandboxLimits {
             .get("terminal.sandbox_always_mount_mode")
             .map(|s| crate::guardrails::parse_always_mount_mode(s).to_string())
             .unwrap_or_else(|| "off".to_string());
+        let (container_tz, container_tz_explicit) = resolve_effective_container_tz_with_source(configs);
         let blocked_paths = crate::guardrails::GuardrailConfig::from_configs(configs).blocked_paths;
         let strict_profile = is_strict_security_profile_active(configs);
         let allow_network = configs
@@ -232,6 +245,9 @@ impl SandboxLimits {
             writable_workspace_dirs,
             always_mount_dir,
             always_mount_mode,
+            skills_dir: None,
+            container_tz,
+            container_tz_explicit,
             blocked_paths,
             allow_network,
             require_network_isolation,
@@ -302,9 +318,15 @@ impl SandboxLimits {
                             .to_string(),
                     );
                 }
+                if self.path_overlaps_skills(&p_str) {
+                    return Err(
+                        "Fail-Closed: Arbeitsverzeichnis darf sich nicht mit dem schreibgeschützten Skill-Verzeichnis (/skills) überlappen."
+                            .to_string(),
+                    );
+                }
             }
         }
-        // Audit M7: Auch `extra_workspace_dirs` fail-closed gegen Attachments-/Sandboxes-Root-Überlappungen prüfen.
+        // Audit M7 + v0.5.16 C2: Auch `extra_workspace_dirs` fail-closed gegen Attachments-/Sandboxes-/Skills-Überlappungen prüfen.
         for ex in &self.extra_workspace_dirs {
             let ex_str = ex.to_string_lossy();
             if ex_str.trim().is_empty() {
@@ -322,8 +344,33 @@ impl SandboxLimits {
                         .to_string(),
                 );
             }
+            if self.path_overlaps_skills(&ex_str) {
+                return Err(
+                    "Fail-Closed: Zusatz-Arbeitsverzeichnis darf sich nicht mit dem schreibgeschützten Skill-Verzeichnis (/skills) überlappen."
+                        .to_string(),
+                );
+            }
         }
         Ok(())
+    }
+
+    pub(crate) fn path_overlaps_skills(&self, raw: &str) -> bool {
+        if crate::guardrails::GuardrailConfig::path_overlaps_any_skills_root(raw) {
+            return true;
+        }
+        if let Some(ref sk) = self.skills_dir
+            && let Some(sk_s) = sk.to_str().map(str::trim).filter(|s| !s.is_empty())
+        {
+            let cand_real = crate::guardrails::GuardrailConfig::canonical_or_normalized(raw);
+            let sk_real = crate::guardrails::GuardrailConfig::canonical_or_normalized(sk_s);
+            if !crate::guardrails::GuardrailConfig::is_unsafe_skills_mount_candidate(sk_s, &sk_real)
+                && (crate::guardrails::GuardrailConfig::path_within_root(&cand_real, &sk_real)
+                    || crate::guardrails::GuardrailConfig::path_within_root(&sk_real, &cand_real))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// RH-007 / RH-001 (Fail-Closed): Validiert zusätzlich zum `sandbox_mode`, ob das gewählte
@@ -471,6 +518,20 @@ impl SandboxLimits {
     pub fn with_always_mount(mut self, dir: Option<PathBuf>, mode: &str) -> Self {
         self.always_mount_dir = dir.filter(|p| !p.as_os_str().is_empty());
         self.always_mount_mode = crate::guardrails::parse_always_mount_mode(mode).to_string();
+        self
+    }
+
+    /// v0.5.16: Bindet das Skill-Verzeichnis strikt schreibgeschützt (`/skills:ro`, `$HERMES_SKILLS_DIR`) ein.
+    pub fn with_skills_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.skills_dir = dir.filter(|p| !p.as_os_str().is_empty());
+        self
+    }
+
+    /// v0.5.16: Setzt die bereinigte Container-Zeitzone (`TZ`).
+    pub fn with_container_tz(mut self, tz: Option<String>) -> Self {
+        let clean = tz.and_then(|v| sanitize_container_tz(&v));
+        self.container_tz_explicit = clean.is_some();
+        self.container_tz = clean;
         self
     }
 
@@ -1432,6 +1493,7 @@ pub(crate) fn resolve_safe_shared_mount_dir(
     if is_broad_forbidden_extra_mount(&abs)
         || crate::guardrails::GuardrailConfig::path_overlaps_any_attachments_root(&abs)
         || crate::guardrails::GuardrailConfig::path_overlaps_any_sandboxes_root(&abs)
+        || crate::guardrails::GuardrailConfig::path_overlaps_any_skills_root(&abs)
     {
         return None;
     }
@@ -1463,22 +1525,161 @@ pub(crate) fn resolve_safe_shared_mount_dir(
     Some((abs, norm_mode))
 }
 
-fn is_mount_dir_writable(
-    mount_dir: &str,
-    workspace_readonly: bool,
-    writable_dirs: &[PathBuf],
-) -> bool {
-    if !workspace_readonly {
+/// v0.5.16 (Audit L2): Validiert eine Zeitzonenangabe (`TZ`) strikt gegen Injection,
+/// Pfad-Traversal (`..`, `./`, `/.`), doppelte/abschließende Slashes und absolute Pfade.
+pub fn sanitize_container_tz(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty()
+        || t.len() > 64
+        || !t.as_bytes()[0].is_ascii_alphabetic()
+        || t.ends_with('/')
+        || t.contains("..")
+        || t.contains("//")
+        || t.contains("./")
+        || t.contains("/.")
+    {
+        return None;
+    }
+    if !t
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '/' | '+' | '-' | ':' | ',' | '.'))
+    {
+        return None;
+    }
+    Some(t.to_string())
+}
+
+/// v0.5.16 (Audit M4): Formatiert einen Host-UTC-Offset (`local_minus_utc` in Sekunden) als
+/// POSIX-`TZ`-Wert mit invertiertem Vorzeichen und neutralem Präfix `LOC` bei Nicht-Null-Offset
+/// (z. B. `0` -> `UTC0`, `+3600` -> `LOC-1`, `+19800` -> `LOC-5:30`, `-18000` -> `LOC+5`), damit
+/// `date +%Z` niemals fälschlich `UTC` meldet. Funktioniert auch in Alpine-Images ohne `tzdata`.
+pub fn format_posix_tz_from_offset_secs(local_minus_utc: i32) -> String {
+    let clamped = local_minus_utc.clamp(-86_399, 86_399);
+    let abs = clamped.unsigned_abs();
+    let hours = abs / 3600;
+    let mins = (abs % 3600) / 60;
+    if hours == 0 && mins == 0 {
+        return "UTC0".to_string();
+    }
+    let sign = if clamped > 0 { "-" } else { "+" };
+    if mins == 0 {
+        format!("LOC{sign}{hours}")
+    } else {
+        format!("LOC{sign}{hours}:{mins:02}")
+    }
+}
+
+/// v0.5.16: Ermittelt die effektive Container-Zeitzone sowie ob sie explizit konfiguriert wurde
+/// (Priorität: `configs["timezone"]` -> Host-Env `TZ` -> Host-Offset als POSIX-`TZ`).
+pub(crate) fn resolve_effective_container_tz_with_source(
+    configs: &HashMap<String, String>,
+) -> (Option<String>, bool) {
+    if let Some(cfg_tz) = configs.get("timezone").and_then(|v| sanitize_container_tz(v)) {
+        return (Some(cfg_tz), true);
+    }
+    if let Ok(env_tz) = std::env::var("TZ")
+        && let Some(clean) = sanitize_container_tz(&env_tz)
+    {
+        return (Some(clean), true);
+    }
+    (
+        Some(format_posix_tz_from_offset_secs(
+            chrono::Local::now().offset().local_minus_utc(),
+        )),
+        false,
+    )
+}
+
+/// v0.5.16: Ermittelt die effektive Container-Zeitzone (Priorität: `configs["timezone"]` ->
+/// Host-Env `TZ` -> aktueller Host-Offset als POSIX-`TZ`).
+pub fn resolve_effective_container_tz(configs: &HashMap<String, String>) -> Option<String> {
+    resolve_effective_container_tz_with_source(configs).0
+}
+
+fn is_bare_alpine_image_without_tzdata(safe_image: &str) -> bool {
+    let lower = safe_image.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "alpine" | "library/alpine" | "docker.io/library/alpine"
+    ) || lower.starts_with("alpine:")
+        || lower.starts_with("alpine@")
+        || lower.starts_with("library/alpine:")
+        || lower.starts_with("library/alpine@")
+        || lower.starts_with("docker.io/library/alpine:")
+        || lower.starts_with("docker.io/library/alpine@")
+}
+
+/// v0.5.16 (Audit C1 + M1 + F2): Validiert das Skill-Verzeichnis vor dem Read-Only-Mount (`/skills:ro`)
+/// in Docker/Podman/bwrap/Landlock. Lehnt UNC-Pfade (VOR `symlink_metadata`, kein SMB-Leak), Symlinks,
+/// breite Wurzeln, Hermes-State-Roots, `blocked_paths`, State-/Secret-Marker, Anhangs-/Sandbox-Überlappungen
+/// und unsichere `:`-Zeichen ab.
+pub(crate) fn resolve_safe_skills_mount_dir(
+    skills_dir: Option<&Path>,
+    blocked_paths: &[String],
+) -> Option<String> {
+    let p = skills_dir?;
+    let raw = p.to_str()?;
+    // Audit F2: UNC-/System-Kandidaten VOR `symlink_metadata` ablehnen (verhindert SMB-Outbound-Leak).
+    if crate::guardrails::GuardrailConfig::is_unsafe_skills_mount_candidate(raw, raw) {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(p).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    let abs = resolve_absolute_sandbox_dir(Some(raw))?;
+    if is_broad_forbidden_extra_mount(&abs)
+        || crate::guardrails::GuardrailConfig::is_unsafe_skills_mount_candidate(raw, &abs)
+    {
+        return None;
+    }
+    let mut guard = crate::guardrails::GuardrailConfig::default();
+    for bp in blocked_paths {
+        let t = bp.trim();
+        if !t.is_empty() && !guard.blocked_paths.iter().any(|e| e == t) {
+            guard.blocked_paths.push(t.to_string());
+        }
+    }
+    if guard.path_blocked(raw) || guard.path_blocked(&abs) {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        if abs.get(2..).is_some_and(|rest| rest.contains(':')) {
+            return None;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if abs.contains(':') {
+            return None;
+        }
+    }
+    if !Path::new(&abs).is_dir() {
+        return None;
+    }
+    Some(abs)
+}
+
+fn is_mount_dir_writable(mount_dir: &str, limits: &SandboxLimits) -> bool {
+    if limits.path_overlaps_skills(mount_dir)
+        || crate::guardrails::GuardrailConfig::path_overlaps_any_attachments_root(mount_dir)
+        || crate::guardrails::GuardrailConfig::path_overlaps_any_sandboxes_root(mount_dir)
+    {
+        return false;
+    }
+    if !limits.workspace_readonly {
         return true;
     }
     let mount_real = crate::guardrails::GuardrailConfig::canonical_or_normalized(mount_dir);
-    writable_dirs.iter().any(|w| {
+    limits.writable_workspace_dirs.iter().any(|w| {
         let Some(ws) = w.to_str().map(str::trim).filter(|s| !s.is_empty()) else {
             return false;
         };
         if is_broad_forbidden_extra_mount(ws)
             || crate::guardrails::GuardrailConfig::path_overlaps_any_attachments_root(ws)
             || crate::guardrails::GuardrailConfig::path_overlaps_any_sandboxes_root(ws)
+            || limits.path_overlaps_skills(ws)
         {
             return false;
         }
@@ -1534,6 +1735,7 @@ fn wrap_command_for_backend_inner(
     // Analog dürfen fremde Session-Sandboxes oder `<hermes_data>/sandboxes` nicht als Workspace gemountet werden.
     if crate::guardrails::GuardrailConfig::path_overlaps_any_attachments_root(&abs_dir)
         || crate::guardrails::GuardrailConfig::path_overlaps_any_sandboxes_root(&abs_dir)
+        || limits.path_overlaps_skills(&abs_dir)
     {
         return None;
     }
@@ -1544,7 +1746,16 @@ fn wrap_command_for_backend_inner(
         limits.always_mount_dir.as_deref(),
         &limits.always_mount_mode,
         &limits.blocked_paths,
+    )
+    .filter(|(sh_abs, _)| !limits.path_overlaps_skills(sh_abs));
+    let skills_mount = resolve_safe_skills_mount_dir(
+        limits.skills_dir.as_deref(),
+        &limits.blocked_paths,
     );
+    let safe_tz = limits
+        .container_tz
+        .as_deref()
+        .and_then(sanitize_container_tz);
 
     let mut candidate_extras: Vec<String> = Vec::new();
     for ex in &limits.extra_workspace_dirs {
@@ -1557,6 +1768,7 @@ fn wrap_command_for_backend_inner(
         if is_broad_forbidden_extra_mount(&abs_ex)
             || crate::guardrails::GuardrailConfig::path_overlaps_any_attachments_root(&abs_ex)
             || crate::guardrails::GuardrailConfig::path_overlaps_any_sandboxes_root(&abs_ex)
+            || limits.path_overlaps_skills(&abs_ex)
             || candidate_extras.iter().any(|e| e.eq_ignore_ascii_case(&abs_ex))
         {
             continue;
@@ -1580,6 +1792,7 @@ fn wrap_command_for_backend_inner(
     }
     if crate::guardrails::GuardrailConfig::path_overlaps_any_attachments_root(&mount_root)
         || crate::guardrails::GuardrailConfig::path_overlaps_any_sandboxes_root(&mount_root)
+        || limits.path_overlaps_skills(&mount_root)
     {
         return None;
     }
@@ -1593,11 +1806,7 @@ fn wrap_command_for_backend_inner(
         }
         resolved_extras.push(ex);
     }
-    let primary_rw = is_mount_dir_writable(
-        &mount_root,
-        limits.workspace_readonly,
-        &limits.writable_workspace_dirs,
-    );
+    let primary_rw = is_mount_dir_writable(&mount_root, limits);
     match backend {
         SandboxBackend::Os => None,
         SandboxBackend::WslBwrap => {
@@ -1617,11 +1826,7 @@ fn wrap_command_for_backend_inner(
                     && wsl_ex != wsl_mount
                     && !is_broad_forbidden_extra_mount(&wsl_ex)
                 {
-                    let ex_rw = is_mount_dir_writable(
-                        ex,
-                        limits.workspace_readonly,
-                        &limits.writable_workspace_dirs,
-                    );
+                    let ex_rw = is_mount_dir_writable(ex, limits);
                     args.extend([
                         "--dir".to_string(),
                         wsl_ex.clone(),
@@ -1691,6 +1896,24 @@ fn wrap_command_for_backend_inner(
                     "/attachments".to_string(),
                 ]);
             }
+            if let Some(ref sk_host) = skills_mount
+                && let Some(wsl_sk) = windows_path_to_wsl(sk_host)
+                && !is_broad_forbidden_extra_mount(&wsl_sk)
+            {
+                args.extend([
+                    "--dir".to_string(),
+                    "/skills".to_string(),
+                    "--ro-bind".to_string(),
+                    wsl_sk,
+                    "/skills".to_string(),
+                    "--setenv".to_string(),
+                    "HERMES_SKILLS_DIR".to_string(),
+                    "/skills".to_string(),
+                ]);
+            }
+            if let Some(ref tz) = safe_tz {
+                args.extend(["--setenv".to_string(), "TZ".to_string(), tz.clone()]);
+            }
             args.extend([
                 "--chdir".to_string(),
                 wsl_chdir,
@@ -1713,11 +1936,7 @@ fn wrap_command_for_backend_inner(
             ]);
             for ex in &resolved_extras {
                 if !is_broad_forbidden_extra_mount(ex) {
-                    let ex_rw = is_mount_dir_writable(
-                        ex,
-                        limits.workspace_readonly,
-                        &limits.writable_workspace_dirs,
-                    );
+                    let ex_rw = is_mount_dir_writable(ex, limits);
                     args.extend([
                         "--dir".to_string(),
                         ex.clone(),
@@ -1783,6 +2002,27 @@ fn wrap_command_for_backend_inner(
                     "/attachments".to_string(),
                 ]);
             }
+            if let Some(ref sk_host) = skills_mount
+                && !is_broad_forbidden_extra_mount(sk_host)
+            {
+                args.extend([
+                    "--dir".to_string(),
+                    "/skills".to_string(),
+                    "--ro-bind".to_string(),
+                    sk_host.clone(),
+                    "/skills".to_string(),
+                    "--setenv".to_string(),
+                    "HERMES_SKILLS_DIR".to_string(),
+                    "/skills".to_string(),
+                ]);
+            }
+            // Audit M4: Natives Linux-`bwrap` mountet `/etc/localtime` mit voller IANA/DST-DB;
+            // nur bei explizit gesetzter `timezone`/Host-`TZ` überschreiben.
+            if limits.container_tz_explicit
+                && let Some(ref tz) = safe_tz
+            {
+                args.extend(["--setenv".to_string(), "TZ".to_string(), tz.clone()]);
+            }
             args.extend([
                 "--chdir".to_string(),
                 abs_dir,
@@ -1834,11 +2074,7 @@ fn wrap_command_for_backend_inner(
                 primary_vol,
             ];
             for (idx, ex) in resolved_extras.iter().enumerate() {
-                let ex_rw = is_mount_dir_writable(
-                    ex,
-                    limits.workspace_readonly,
-                    &limits.writable_workspace_dirs,
-                );
+                let ex_rw = is_mount_dir_writable(ex, limits);
                 args.push("-v".to_string());
                 if ex_rw {
                     args.push(format!("{ex}:/workspaces/{}", idx + 1));
@@ -1873,6 +2109,41 @@ fn wrap_command_for_backend_inner(
                 args.push(format!("{att_host}:/attachments:ro"));
                 args.push("-e".to_string());
                 args.push("HERMES_ATTACHMENTS_DIR=/attachments".to_string());
+            }
+            if let Some(ref sk_host) = skills_mount {
+                args.push("-v".to_string());
+                args.push(format!("{sk_host}:/skills:ro"));
+                args.push("-e".to_string());
+                args.push("HERMES_SKILLS_DIR=/skills".to_string());
+            }
+            if let Some(ref tz) = safe_tz {
+                // Audit H3 + F6: Nackte `alpine:*`/`alpine@*`-Basisimages ohne `tzdata` ignorieren
+                // IANA-Pfade (`Europe/Berlin`) und fallen still auf UTC zurück — dafür greift für
+                // explizite `Etc/UTC`/`Etc/GMT*`-Angaben direkt `UTC0`, sonst der POSIX-Host-Offset (`LOC-1`).
+                let eff_tz = if is_bare_alpine_image_without_tzdata(&safe_image) && tz.contains('/') {
+                    let lower_tz = tz.to_ascii_lowercase();
+                    if matches!(
+                        lower_tz.as_str(),
+                        "etc/utc"
+                            | "etc/gmt"
+                            | "etc/gmt+0"
+                            | "etc/gmt-0"
+                            | "etc/gmt0"
+                            | "etc/uct"
+                            | "etc/universal"
+                            | "etc/zulu"
+                    ) {
+                        "UTC0".to_string()
+                    } else {
+                        format_posix_tz_from_offset_secs(
+                            chrono::Local::now().offset().local_minus_utc(),
+                        )
+                    }
+                } else {
+                    tz.clone()
+                };
+                args.push("-e".to_string());
+                args.push(format!("TZ={eff_tz}"));
             }
             let container_wd = match workdir_rel {
                 Some(rel) => format!("/workspace/{rel}"),
@@ -2608,6 +2879,10 @@ pub mod win_restricted_token {
         for (k, v) in std::env::vars() {
             if !crate::is_sensitive_child_env_key(&k)
                 && !k.eq_ignore_ascii_case("HERMES_ATTACHMENTS_DIR")
+                && !k.eq_ignore_ascii_case("HERMES_SANDBOX_DIR")
+                && !k.eq_ignore_ascii_case("HERMES_PARENT_SANDBOX_DIR")
+                && !k.eq_ignore_ascii_case("HERMES_SHARED_DIR")
+                && !k.eq_ignore_ascii_case("HERMES_SKILLS_DIR")
                 && !k.contains('\0')
                 && !v.contains('\0')
             {
@@ -3446,17 +3721,14 @@ pub fn prepare_windows_sandbox_env_vars(
     if !project_dir.is_dir()
         || crate::guardrails::GuardrailConfig::path_overlaps_any_attachments_root(&proj_s)
         || crate::guardrails::GuardrailConfig::path_overlaps_any_sandboxes_root(&proj_s)
+        || limits.path_overlaps_skills(&proj_s)
     {
         return None;
     }
     // Audit M5: Bei schreibgeschütztem Projektverzeichnis (`workspace_readonly=true` ohne RW-Override)
     // darf `.hermes-sandbox` NICHT im RO-Projektordner angelegt werden — nutze stattdessen
     // `session_sandbox_dir` oder ein privates Temp-Verzeichnis.
-    let proj_writable = is_mount_dir_writable(
-        &proj_s,
-        limits.workspace_readonly,
-        &limits.writable_workspace_dirs,
-    );
+    let proj_writable = is_mount_dir_writable(&proj_s, limits);
     let sandbox_root = if proj_writable {
         project_dir.join(".hermes-sandbox")
     } else if let Some(sb_host) = resolve_safe_attachment_mount_dir(limits.session_sandbox_dir.as_deref()) {
@@ -3680,15 +3952,16 @@ mod linux_landlock {
             if !canon_proj.is_dir() {
                 return Ok(None);
             }
-            // Audit M3 + Round 2 #1 + Round 3 + v0.5.13 Audit H3 (Fail-Closed):
-            // Chat-Anhangsverzeichnisse sowie Session-Sandboxes und deren Überordner dürfen niemals
-            // als Projektziel in Landlock dienen (`Err`, niemals `Ok(None)`!).
+            // Audit M3 + Round 2 #1 + Round 3 + v0.5.13 Audit H3 + v0.5.16 Audit F3 (Fail-Closed):
+            // Chat-Anhangsverzeichnisse, Session-Sandboxes, Skill-Verzeichnisse und deren Überordner
+            // dürfen niemals als Projektziel in Landlock dienen (`Err`, niemals `Ok(None)`!).
             let canon_proj_s = canon_proj.to_string_lossy();
             if crate::guardrails::GuardrailConfig::path_overlaps_any_attachments_root(&canon_proj_s)
                 || crate::guardrails::GuardrailConfig::path_overlaps_any_sandboxes_root(&canon_proj_s)
+                || limits.path_overlaps_skills(&canon_proj_s)
             {
                 return Err(
-                    "Landlock fail-closed: project_dir overlaps isolated attachments or sandboxes root"
+                    "Landlock fail-closed: project_dir overlaps isolated attachments, sandboxes, or skills root"
                         .to_string(),
                 );
             }
@@ -3733,15 +4006,22 @@ mod linux_landlock {
             {
                 ro_noexec_cstrs.push(cs);
             }
+            // v0.5.16: Skill-Verzeichnis (`/skills:ro`) strikt Read-Only & Non-Exec in Landlock.
+            if let Some(sk_host) = super::resolve_safe_skills_mount_dir(
+                limits.skills_dir.as_deref(),
+                &limits.blocked_paths,
+            )
+                && let Ok(canon_sk) = std::fs::canonicalize(&sk_host)
+                && canon_sk.is_dir()
+                && let Ok(cs) = CString::new(canon_sk.as_os_str().as_bytes())
+            {
+                ro_noexec_cstrs.push(cs);
+            }
             // Projektverzeichnis + Zusatz-Arbeitsverzeichnisse: RW nur wenn `!workspace_readonly`
             // oder explizit in `writable_workspace_dirs`, ansonsten RO in Landlock!
             // RH-A05: nur minimale /dev-Knoten (statt vollständigem `/dev`).
             let mut rw_cstrs = Vec::new();
-            let proj_rw = super::is_mount_dir_writable(
-                &canon_proj.to_string_lossy(),
-                limits.workspace_readonly,
-                &limits.writable_workspace_dirs,
-            );
+            let proj_rw = super::is_mount_dir_writable(&canon_proj.to_string_lossy(), limits);
             if let Ok(cs) = CString::new(canon_proj.as_os_str().as_bytes()) {
                 if proj_rw {
                     rw_cstrs.push(cs);
@@ -3759,13 +4039,10 @@ mod linux_landlock {
                     && !crate::guardrails::GuardrailConfig::path_overlaps_any_sandboxes_root(
                         &canon_ex.to_string_lossy(),
                     )
+                    && !limits.path_overlaps_skills(&canon_ex.to_string_lossy())
                     && let Ok(cs) = CString::new(canon_ex.as_os_str().as_bytes())
                 {
-                    let ex_rw = super::is_mount_dir_writable(
-                        &canon_ex.to_string_lossy(),
-                        limits.workspace_readonly,
-                        &limits.writable_workspace_dirs,
-                    );
+                    let ex_rw = super::is_mount_dir_writable(&canon_ex.to_string_lossy(), limits);
                     if ex_rw {
                         rw_cstrs.push(cs);
                     } else {
@@ -3782,13 +4059,17 @@ mod linux_landlock {
             {
                 rw_cstrs.push(cs);
             }
-            // v0.5.13: Optionaler Immer-Mount (`/shared`) je nach Modus RO oder RW in Landlock.
+            // v0.5.13 + Audit F3: Optionaler Immer-Mount (`/shared`) je nach Modus RO oder RW in Landlock
+            // (niemals wenn er `limits.skills_dir` überlappt).
             if let Some((sh_host, sh_mode)) = super::resolve_safe_shared_mount_dir(
                 limits.always_mount_dir.as_deref(),
                 &limits.always_mount_mode,
                 &limits.blocked_paths,
-            ) && let Ok(canon_sh) = std::fs::canonicalize(&sh_host)
+            )
+            .filter(|(sh_abs, _)| !limits.path_overlaps_skills(sh_abs))
+                && let Ok(canon_sh) = std::fs::canonicalize(&sh_host)
                 && canon_sh.is_dir()
+                && !limits.path_overlaps_skills(&canon_sh.to_string_lossy())
                 && let Ok(cs) = CString::new(canon_sh.as_os_str().as_bytes())
             {
                 if sh_mode == "rw" {
@@ -5993,6 +6274,190 @@ if touch /attachments/mutated.txt 2>/dev/null; then echo "ATT_WRITABLE_ERR"; exi
         );
 
         let _ = crate::guardrails::GuardrailConfig::remove_session_sandbox_dir("default", &sid);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v0516_skills_ro_mount_and_sanitized_container_tz() {
+        // 1. TZ sanitizer (Audit L2) rejects traversal, absolute paths, degenerate forms, and shell metachars
+        assert_eq!(sanitize_container_tz("Europe/Berlin").as_deref(), Some("Europe/Berlin"));
+        assert_eq!(sanitize_container_tz("LOC-1").as_deref(), Some("LOC-1"));
+        assert_eq!(sanitize_container_tz("CET-1CEST,M3.5.0,M10.5.0/3").as_deref(), Some("CET-1CEST,M3.5.0,M10.5.0/3"));
+        for bad in [
+            "",
+            "/etc/shadow",
+            "../../etc/passwd",
+            ":Europe/Berlin",
+            "Europe/Berlin;id",
+            ".",
+            "./foo",
+            "-foo",
+            "Europe/",
+            "Europe//Berlin",
+            "Europe/./Berlin",
+            ",,,",
+        ] {
+            assert!(sanitize_container_tz(bad).is_none(), "must reject bad TZ '{bad}'");
+        }
+
+        // 2. POSIX TZ offset sign inversion & non-UTC prefix (Audit M4)
+        assert_eq!(format_posix_tz_from_offset_secs(0), "UTC0");
+        assert_eq!(format_posix_tz_from_offset_secs(30), "UTC0");
+        assert_eq!(format_posix_tz_from_offset_secs(3600), "LOC-1");
+        assert_eq!(format_posix_tz_from_offset_secs(7200), "LOC-2");
+        assert_eq!(format_posix_tz_from_offset_secs(19800), "LOC-5:30");
+        assert_eq!(format_posix_tz_from_offset_secs(-18000), "LOC+5");
+        assert_eq!(format_posix_tz_from_offset_secs(i32::MAX), "LOC-23:59");
+        assert_eq!(format_posix_tz_from_offset_secs(i32::MIN), "LOC+23:59");
+
+        // Audit H3: embedded Dockerfile.sandbox includes tzdata for IANA timezone resolution
+        assert!(
+            SANDBOX_DOCKERFILE.contains("tzdata"),
+            "Dockerfile.sandbox must install tzdata for IANA TZ support"
+        );
+
+        // 3. Docker, Podman & Bwrap mount /skills:ro + HERMES_SKILLS_DIR=/skills + TZ
+        let base = std::env::temp_dir().join(format!(
+            "hermes_v0516_sbx_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let proj = base.join("proj");
+        let skills = base.join("skills");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&skills).unwrap();
+
+        let limits = SandboxLimits::default()
+            .with_working_dir(proj.to_str())
+            .with_skills_dir(Some(skills.clone()))
+            .with_container_tz(Some("Europe/Berlin".to_string()));
+
+        // Built hermes-sandbox:dev image receives IANA TZ=Europe/Berlin verbatim
+        let (_, dargs) = wrap_command_for_backend_with_limits(
+            &SandboxBackend::Docker(DEFAULT_BUILT_SANDBOX_IMAGE.to_string()),
+            "ls /skills",
+            proj.to_str(),
+            &limits,
+        )
+        .expect("docker wrap");
+        assert!(dargs.iter().any(|a| a.ends_with(":/skills:ro")), "{dargs:?}");
+        assert!(dargs.iter().any(|a| a == "HERMES_SKILLS_DIR=/skills"), "{dargs:?}");
+        assert!(dargs.iter().any(|a| a == "TZ=Europe/Berlin"), "{dargs:?}");
+
+        // Audit H3 + F6: bare alpine (tag or digest, including library/alpine) falls back safely
+        let (_, alpine_args) = wrap_command_for_backend_with_limits(
+            &SandboxBackend::Docker(DEFAULT_BASE_SANDBOX_IMAGE.to_string()),
+            "date",
+            proj.to_str(),
+            &limits,
+        )
+        .expect("alpine docker wrap");
+        assert!(
+            !alpine_args.iter().any(|a| a == "TZ=Europe/Berlin")
+                && alpine_args.iter().any(|a| a.starts_with("TZ=LOC") || a == "TZ=UTC0"),
+            "bare alpine must translate IANA TZ to POSIX fallback: {alpine_args:?}"
+        );
+        let utc_limits = limits.clone().with_container_tz(Some("Etc/UTC".to_string()));
+        let (_, alpine_digest_args) = wrap_command_for_backend_with_limits(
+            &SandboxBackend::Docker("library/alpine@sha256:abcdef0123456789".to_string()),
+            "date",
+            proj.to_str(),
+            &utc_limits,
+        )
+        .expect("alpine digest docker wrap");
+        assert!(
+            alpine_digest_args.iter().any(|a| a == "TZ=UTC0"),
+            "bare library/alpine@sha256 with Etc/UTC must map explicitly to TZ=UTC0: {alpine_digest_args:?}"
+        );
+
+        // Podman parity
+        let (pbin, pargs) = wrap_command_for_backend_with_limits(
+            &SandboxBackend::Podman(DEFAULT_BUILT_SANDBOX_IMAGE.to_string()),
+            "ls /skills",
+            proj.to_str(),
+            &limits,
+        )
+        .expect("podman wrap");
+        assert_eq!(pbin, "podman");
+        assert!(pargs.iter().any(|a| a.ends_with(":/skills:ro")), "{pargs:?}");
+        assert!(pargs.iter().any(|a| a == "HERMES_SKILLS_DIR=/skills"), "{pargs:?}");
+
+        // Bwrap with explicit TZ forwards --setenv TZ; without explicit TZ lets /etc/localtime govern (Audit M4)
+        let (_, bargs) = wrap_command_for_backend_with_limits(
+            &SandboxBackend::Bwrap,
+            "ls /skills",
+            proj.to_str(),
+            &limits,
+        )
+        .expect("bwrap wrap");
+        assert!(bargs.windows(3).any(|w| w[0] == "--ro-bind" && w[2] == "/skills"), "{bargs:?}");
+        assert!(bargs.windows(3).any(|w| w[0] == "--setenv" && w[1] == "HERMES_SKILLS_DIR" && w[2] == "/skills"), "{bargs:?}");
+        assert!(bargs.windows(3).any(|w| w[0] == "--setenv" && w[1] == "TZ" && w[2] == "Europe/Berlin"), "{bargs:?}");
+
+        let mut implicit_tz_limits = limits.clone();
+        implicit_tz_limits.container_tz = Some("LOC-1".to_string());
+        implicit_tz_limits.container_tz_explicit = false;
+        let (_, bargs_implicit) = wrap_command_for_backend_with_limits(
+            &SandboxBackend::Bwrap,
+            "date",
+            proj.to_str(),
+            &implicit_tz_limits,
+        )
+        .expect("bwrap implicit tz wrap");
+        assert!(
+            !bargs_implicit.windows(2).any(|w| w[0] == "--setenv" && w[1] == "TZ"),
+            "bwrap must not override /etc/localtime when TZ is not explicitly configured: {bargs_implicit:?}"
+        );
+
+        // Audit C1: directory containing hermes.db or broad root rejected for skills_dir
+        let fake_state = base.join("fake_state");
+        std::fs::create_dir_all(&fake_state).unwrap();
+        std::fs::write(fake_state.join("hermes.db"), "db").unwrap();
+        let state_limits = limits.clone().with_skills_dir(Some(fake_state));
+        let (_, state_args) = wrap_command_for_backend_with_limits(
+            &SandboxBackend::Docker(DEFAULT_BUILT_SANDBOX_IMAGE.to_string()),
+            "ls",
+            proj.to_str(),
+            &state_limits,
+        )
+        .expect("docker wrap state");
+        assert!(
+            !state_args.iter().any(|a| a.ends_with(":/skills:ro")),
+            "directory containing hermes.db must never be mounted as /skills:ro: {state_args:?}"
+        );
+
+        let broad_limits = limits
+            .clone()
+            .with_skills_dir(Some(PathBuf::from(if cfg!(windows) { r"C:\" } else { "/" })));
+        assert!(
+            broad_limits.validate().is_ok(),
+            "Audit F6: unsafe broad skills_dir must be ignored rather than blocking a valid project"
+        );
+        let (_, broad_args) = wrap_command_for_backend_with_limits(
+            &SandboxBackend::Docker(DEFAULT_BUILT_SANDBOX_IMAGE.to_string()),
+            "ls",
+            proj.to_str(),
+            &broad_limits,
+        )
+        .expect("docker wrap broad");
+        assert!(
+            !broad_args.iter().any(|a| a.ends_with(":/skills:ro")),
+            "broad root must never be mounted as /skills:ro: {broad_args:?}"
+        );
+
+        // Audit C2: mounting skills_dir as /workspace or extra_workspace_dir is fail-closed rejected
+        let bad_proj_limits = limits.clone().with_working_dir(skills.to_str());
+        assert!(bad_proj_limits.validate().is_err(), "skills_dir as project_dir must fail validate()");
+        assert!(
+            wrap_command_for_backend_with_limits(
+                &SandboxBackend::Docker(DEFAULT_BUILT_SANDBOX_IMAGE.to_string()),
+                "ls",
+                skills.to_str(),
+                &limits,
+            )
+            .is_none(),
+            "skills_dir must never be mounted as /workspace"
+        );
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

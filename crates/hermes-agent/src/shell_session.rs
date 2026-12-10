@@ -139,7 +139,14 @@ fn extract_shell_state_updates(
                     p.to_path_buf()
                 }
             };
-            if let Ok(canon) = expanded.canonicalize()
+            // Audit NEW-8: Auf Windows UNC-/NT-Device-Pfade niemals an Host-`canonicalize()` übergeben
+            // (verhindert SMB-/NTLMv2-Leaks bei `cd \\attacker\share` aus Container-Ausgaben).
+            let exp_s = expanded.to_string_lossy();
+            let safe_for_host_canon = !cfg!(windows)
+                || (!hermes_tools::GuardrailConfig::is_unc_or_nt_device_path(&target)
+                    && !hermes_tools::GuardrailConfig::is_unc_or_nt_device_path(&exp_s));
+            if safe_for_host_canon
+                && let Ok(canon) = expanded.canonicalize()
                 && canon.is_dir()
             {
                 cur_dir = Some(canon);
@@ -162,14 +169,37 @@ pub(crate) fn wrap_cmd_with_session_env(session_id: &str, cmd: &str) -> String {
     };
     let mut prefix = String::new();
     for (k, v) in envs {
+        // Key-Name nochmals streng auf ASCII-Identifier begrenzen.
+        if k.is_empty()
+            || !k.as_bytes()[0].is_ascii_alphabetic() && k.as_bytes()[0] != b'_'
+            || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            continue;
+        }
         #[cfg(windows)]
         {
-            let escaped = v.replace('\'', "''");
-            prefix.push_str(&format!("$env:{} = '{}'; ", k, escaped));
+            // Audit NEW-7: PowerShell wertet Unicode Smart-Quotes (U+2018..U+201B) als
+            // Single-Quote-Trenner aus — niemals roh in `'...'` belassen!
+            let mut ps_expr = String::from("'");
+            for ch in v.chars() {
+                match ch {
+                    '\0' => {}
+                    '\'' => ps_expr.push_str("''"),
+                    '\u{2018}' => ps_expr.push_str("' + [char]0x2018 + '"),
+                    '\u{2019}' => ps_expr.push_str("' + [char]0x2019 + '"),
+                    '\u{201A}' => ps_expr.push_str("' + [char]0x201A + '"),
+                    '\u{201B}' => ps_expr.push_str("' + [char]0x201B + '"),
+                    '\r' => ps_expr.push_str("' + [char]0x0D + '"),
+                    '\n' => ps_expr.push_str("' + [char]0x0A + '"),
+                    other => ps_expr.push(other),
+                }
+            }
+            ps_expr.push('\'');
+            prefix.push_str(&format!("$env:{} = ({}); ", k, ps_expr));
         }
         #[cfg(not(windows))]
         {
-            let escaped = v.replace('\'', "'\\''");
+            let escaped = v.replace('\0', "").replace('\'', "'\\''");
             prefix.push_str(&format!("export {}='{}'; ", k, escaped));
         }
     }
@@ -245,16 +275,20 @@ pub(crate) fn persist_session_shell_updates_guarded(
             Some(g) => {
                 !g.path_blocked(&dir)
                     && !g.is_path_in_attachments_area(&dir)
+                    && !g.is_path_in_skills_area(&dir)
                     && !hermes_tools::GuardrailConfig::is_virtual_sandbox_path(&dir)
                     && !hermes_tools::GuardrailConfig::is_virtual_parent_sandbox_path(&dir)
+                    && !hermes_tools::GuardrailConfig::is_virtual_skills_path(&dir)
                     && !hermes_tools::GuardrailConfig::path_overlaps_any_sandboxes_root(&dir)
-                    && g.read_allowed(&dir).is_ok()
+                    && g.read_allowed_host(&dir).is_ok()
             }
             None => {
                 !hermes_tools::GuardrailConfig::is_virtual_attachment_path(&dir)
                     && !hermes_tools::GuardrailConfig::path_overlaps_any_attachments_root(&dir)
                     && !hermes_tools::GuardrailConfig::is_virtual_sandbox_path(&dir)
                     && !hermes_tools::GuardrailConfig::is_virtual_parent_sandbox_path(&dir)
+                    && !hermes_tools::GuardrailConfig::is_virtual_skills_path(&dir)
+                    && !hermes_tools::GuardrailConfig::path_overlaps_any_skills_root(&dir)
                     && !hermes_tools::GuardrailConfig::path_overlaps_any_sandboxes_root(&dir)
             }
         };
@@ -736,11 +770,11 @@ pub(crate) fn build_scp_upload_args_guarded(
     guardrails: &hermes_tools::GuardrailConfig,
 ) -> std::result::Result<Vec<String>, String> {
     validate_scp_local_path_guarded(local_path, guardrails)?;
-    guardrails.read_allowed(local_path)?;
+    guardrails.read_allowed_host(local_path)?;
     build_scp_upload_args(local_path, remote_path, cfg)
 }
 
-/// Guardrail-geprüfter `scp`-Download-Argument-Builder (`write_allowed` + Syntax-/Metazeichenschutz).
+/// Guardrail-geprüfter `scp`-Download-Argument-Builder (`write_allowed_host` + Syntax-/Metazeichenschutz).
 #[allow(dead_code)]
 pub(crate) fn build_scp_download_args_guarded(
     remote_path: &str,
@@ -749,7 +783,7 @@ pub(crate) fn build_scp_download_args_guarded(
     guardrails: &hermes_tools::GuardrailConfig,
 ) -> std::result::Result<Vec<String>, String> {
     validate_scp_local_path_guarded(local_path, guardrails)?;
-    guardrails.write_allowed(local_path)?;
+    guardrails.write_allowed_host(local_path)?;
     build_scp_download_args(remote_path, local_path, cfg)
 }
 
@@ -845,5 +879,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(final_dir.unwrap().ends_with("sub"));
         assert_eq!(envs, vec![("FOO".to_string(), "bar baz".to_string())]);
+    }
+
+    #[test]
+    fn v0516_audit_c2_cd_into_host_skills_dir_never_hijacks_session_cwd() {
+        let base = std::env::temp_dir().join(format!("hermes-sh-sk-{}", uuid::Uuid::new_v4().simple()));
+        let proj = base.join("proj");
+        let skills = base.join("skills");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&skills).unwrap();
+
+        let db = std::sync::Arc::new(hermes_state::StateDb::open_in_memory().unwrap());
+        let sid = format!("sess-sk-{}", uuid::Uuid::new_v4().simple());
+        db.ensure_session(&sid, "test", None).unwrap();
+        let g = hermes_tools::GuardrailConfig::default()
+            .with_session_workspace(proj.to_str())
+            .with_skills_dir(skills.to_str());
+
+        let cmd = format!("cd \"{}\"; true", skills.display());
+        persist_session_shell_updates_guarded(&sid, &db, &cmd, proj.to_str(), Some(&g));
+        assert!(
+            db.get_session_cwd(&sid).unwrap().is_none(),
+            "Audit C2: cd into host skills_dir must never persist as session_cwd"
+        );
+        persist_session_shell_updates_guarded(&sid, &db, "cd /skills; true", proj.to_str(), Some(&g));
+        assert!(
+            db.get_session_cwd(&sid).unwrap().is_none(),
+            "Audit C2: cd into /skills must never persist as session_cwd"
+        );
+        // Audit NEW-3: validate_windows_unsafe_path blocks mixed/forward-slash Windows NT/device prefixes
+        for bad in [
+            "//?/GLOBALROOT/Device/Null",
+            r"\/?\UNC\localhost\c$",
+            r"\/.\Pipe\evil",
+            r"\??\C:\Windows\win.ini",
+            r"\\?\UNC\server\share\x",
+            r"\\?/C:/proj/ok.txt",
+        ] {
+            assert!(
+                crate::tool_dispatch::validate_windows_unsafe_path(bad).is_err(),
+                "Audit NEW-3 must reject unsafe NT/device prefix: {bad}"
+            );
+        }
+        assert!(crate::tool_dispatch::validate_windows_unsafe_path(r"C:\proj\ok.txt").is_ok());
+        assert!(crate::tool_dispatch::validate_windows_unsafe_path(r"\\?\C:\proj\ok.txt").is_ok());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

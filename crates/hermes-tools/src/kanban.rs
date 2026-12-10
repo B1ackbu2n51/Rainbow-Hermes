@@ -2979,7 +2979,7 @@ pub fn run_kanban_tool(name: &str, args: &Value) -> String {
         }
         "kanban_attach" => {
             let task_id = args.get("task_id").and_then(Value::as_str).unwrap_or("");
-            let path = args.get("path").and_then(Value::as_str).unwrap_or("");
+            let path = args.get("path").and_then(Value::as_str).unwrap_or("").trim();
             if task_id.is_empty() || path.is_empty() {
                 return tool_error("task_id and path are required");
             }
@@ -2992,7 +2992,8 @@ pub fn run_kanban_tool(name: &str, args: &Value) -> String {
             const MAX_KANBAN_ATTACH_BYTES: u64 = 50 * 1024 * 1024;
             let data = {
                 use std::io::Read;
-                let file = match std::fs::File::open(path) {
+                // Audit NEW-2: `O_NOFOLLOW` + Regular-File-Check gegen Symlink-TOCTOU & FIFO-Hang.
+                let file = match crate::file_ops::open_file_read_no_symlink(std::path::Path::new(path)) {
                     Ok(f) => f,
                     Err(e) => return tool_error(&format!("cannot read {path}: {e}")),
                 };

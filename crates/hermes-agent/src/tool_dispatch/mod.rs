@@ -189,22 +189,26 @@ pub fn validate_windows_unsafe_path(raw_path: &str) -> Result<(), String> {
     if trimmed.is_empty() {
         return Ok(());
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with(r"\\.\") || lower.starts_with("//./") || lower.contains("physicaldrive") {
+    // Audit NEW-3: Gemischte/Forward-Slash-Präfixe (`//?/GLOBALROOT/...`, `\/?\UNC\...`,
+    // `\/.\Pipe\...`, `\??\...`) vor Win32-`GetFullPathNameW`-Normalisierung blockieren.
+    let bs = trimmed.replace('/', "\\");
+    let lower = bs.to_ascii_lowercase();
+    if lower.starts_with(r"\\.\")
+        || lower.starts_with(r"\??\")
+        || lower.contains("physicaldrive")
+    {
         return Err(format!(
             "Pfad ist gesperrt (Windows Device-Namespace blockiert): {trimmed}"
         ));
     }
     // Check for Alternate Data Streams (`:` after optional drive letter like `C:`)
-    let after_drive = if trimmed.len() >= 2
-        && trimmed.as_bytes()[0].is_ascii_alphabetic()
-        && trimmed.as_bytes()[1] == b':'
-    {
-        &trimmed[2..]
-    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
-        if rest.len() >= 2
+    let after_drive = if bs.starts_with(r"\\?\") {
+        // Nur exakt literales `\\?\C:\...` ohne gemischte Slashes im Präfix zulassen.
+        if let Some(rest) = trimmed.strip_prefix(r"\\?\")
+            && rest.len() >= 3
             && rest.as_bytes()[0].is_ascii_alphabetic()
             && rest.as_bytes()[1] == b':'
+            && rest.as_bytes()[2] == b'\\'
         {
             &rest[2..]
         } else {
@@ -212,6 +216,15 @@ pub fn validate_windows_unsafe_path(raw_path: &str) -> Result<(), String> {
                 "Pfad ist gesperrt (Windows Device-Namespace blockiert): {trimmed}"
             ));
         }
+    } else if bs.starts_with(r"\\") && cfg!(windows) {
+        return Err(format!(
+            "Pfad ist gesperrt (Windows UNC-Pfad blockiert): {trimmed}"
+        ));
+    } else if trimmed.len() >= 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+    {
+        &trimmed[2..]
     } else {
         trimmed
     };
@@ -258,6 +271,30 @@ pub fn validate_windows_unsafe_path(raw_path: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn resolve_relative_host_against_project(
+    raw_path: &str,
+    guardrails: &hermes_tools::GuardrailConfig,
+) -> String {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let is_rel = !std::path::Path::new(trimmed).is_absolute()
+        && !trimmed.starts_with('/')
+        && !trimmed.starts_with('\\')
+        && !(trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':');
+    if is_rel
+        && let Some(ref base) = guardrails.project_dir
+        && !base.trim().is_empty()
+    {
+        return std::path::Path::new(base.trim())
+            .join(trimmed)
+            .to_string_lossy()
+            .into_owned();
+    }
+    trimmed.to_string()
 }
 
 fn resolve_relative_against_project(
@@ -773,13 +810,21 @@ async fn execute_tool_guarded_inner(
     // - Stufe 2 (`full_host` oder erlaubter 1-Shot): zusätzlich `sandbox_mode = "unrestricted"`.
     // `blocked_paths`, `/attachments:ro`, fremde `/sandboxes`, `prevent_destructive`, `redact_secrets`
     // und `validate_windows_unsafe_path` bleiben immer aktiv!
+    // Audit M5 + F2 + F6: Externe Protokoll-/Plattform-Sessions erhalten keinen automatischen
+    // `/skills`-Dateisystemzugriff; lokale Sessions nutzen den gehärteten Resolver (UNC-/Symlink-/State-Filter).
+    let active_skills_dir: Option<std::path::PathBuf> = if is_external_boundary {
+        None
+    } else {
+        hermes_tools::GuardrailConfig::primary_skills_dir()
+    };
     let mut eff_guardrails_owned = {
         let mut g = guardrails
             .clone()
             .with_session_attachments_dir(Some(&own_att_str))
             .with_parent_attachments_dir(parent_att_dir.as_deref().and_then(|p| p.to_str()))
             .with_session_sandbox_dir(own_sandbox_str.as_deref())
-            .with_parent_sandbox_dir(parent_sandbox_dir.as_deref().and_then(|p| p.to_str()));
+            .with_parent_sandbox_dir(parent_sandbox_dir.as_deref().and_then(|p| p.to_str()))
+            .with_skills_dir(active_skills_dir.as_deref().and_then(|p| p.to_str()));
         if live_lease_host_open
             || (is_live_host_request && live_host_state.allow_live_requests && !is_external_boundary)
         {
@@ -870,17 +915,26 @@ async fn execute_tool_guarded_inner(
                                     })
                             })
                     } else if let Some(ref own_sb) = own_sandbox_str {
-                        let own_real = hermes_tools::GuardrailConfig::canonical_or_normalized(own_sb);
-                        let cand_real = hermes_tools::GuardrailConfig::canonical_or_normalized(raw_p);
-                        !eff_guardrails_owned.path_blocked(raw_p)
-                            && !eff_guardrails_owned.path_blocked(&cand_real)
-                            && !std::fs::symlink_metadata(raw_p)
-                                .is_ok_and(|m| m.file_type().is_symlink())
-                            && !hermes_tools::GuardrailConfig::has_symlink_component_at_or_below(
-                                raw_p,
-                                own_sb,
-                            )
-                            && hermes_tools::GuardrailConfig::path_within_root(&cand_real, &own_real)
+                        // Audit NEW-8: Zuerst lexikalisch `validate_windows_unsafe_path` und
+                        // `path_within_root` prüfen, BEVOR `symlink_metadata`/`has_symlink_component`
+                        // das Dateisystem berührt (verhindert UNC-/Device-Outbound-Leaks auf Windows).
+                        if validate_windows_unsafe_path(raw_p).is_ok() {
+                            let own_real =
+                                hermes_tools::GuardrailConfig::canonical_or_normalized(own_sb);
+                            let cand_real =
+                                hermes_tools::GuardrailConfig::canonical_or_normalized(raw_p);
+                            hermes_tools::GuardrailConfig::path_within_root(&cand_real, &own_real)
+                                && !eff_guardrails_owned.path_blocked(raw_p)
+                                && !eff_guardrails_owned.path_blocked(&cand_real)
+                                && !std::fs::symlink_metadata(raw_p)
+                                    .is_ok_and(|m| m.file_type().is_symlink())
+                                && !hermes_tools::GuardrailConfig::has_symlink_component_at_or_below(
+                                    raw_p,
+                                    own_sb,
+                                )
+                        } else {
+                            false
+                        }
                     } else {
                         false
                     }
@@ -964,18 +1018,34 @@ async fn execute_tool_guarded_inner(
             return (name.to_string(), reason);
         }
         if let Some(dir) = args["dir"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            if eff_guardrails_owned.is_path_in_attachments_area(dir) {
+            // Audit NEW-6: Rein lexikalische `validate_windows_unsafe_path`-Prüfung ZUERST (vor
+            // jedem `canonicalize`-Aufruf in Guardrails -> kein SMB-/Device-Handle-Leak!).
+            if let Err(e) = validate_windows_unsafe_path(dir) {
+                audit_guardrail_block(db, session_id, name, "dangerous", &e);
+                return (name.to_string(), e);
+            }
+            let resolved_dir = resolve_relative_host_against_project(dir, &eff_guardrails_owned);
+            if let Err(e) = validate_windows_unsafe_path(&resolved_dir) {
+                audit_guardrail_block(db, session_id, name, "dangerous", &e);
+                return (name.to_string(), e);
+            }
+            if eff_guardrails_owned.is_path_in_attachments_area(&resolved_dir) {
                 let msg = "Arbeitsverzeichnis (dir) darf nicht im schreibgeschützten Chat-Anhangsverzeichnis (/attachments) liegen — arbeite im Workspace und referenziere Dateien über /attachments/<dateiname>.".to_string();
                 audit_guardrail_block(db, session_id, name, "mutating", &msg);
                 return (name.to_string(), msg);
             }
-            if eff_guardrails_owned.path_blocked(dir) {
+            if eff_guardrails_owned.is_path_in_skills_area(&resolved_dir) {
+                let msg = "Arbeitsverzeichnis (dir) darf nicht im schreibgeschützten Skill-Verzeichnis (/skills) oder einem Überordner davon liegen — referenziere Skill-Assets lesend über /skills/<skill>/...".to_string();
+                audit_guardrail_block(db, session_id, name, "mutating", &msg);
+                return (name.to_string(), msg);
+            }
+            if eff_guardrails_owned.path_blocked(&resolved_dir) {
                 let msg = format!("Pfad ist gesperrt (permissions.blocked_paths): {}", dir);
                 audit_guardrail_block(db, session_id, name, "dangerous", &msg);
                 return (name.to_string(), msg);
             }
             if !AgentLoop::check_read_only(&input_summary)
-                && let Err(e) = eff_guardrails_owned.write_allowed(dir)
+                && let Err(e) = eff_guardrails_owned.write_allowed_host(&resolved_dir)
             {
                 audit_guardrail_block(db, session_id, name, "mutating", &e);
                 return (name.to_string(), e);
@@ -1013,7 +1083,9 @@ async fn execute_tool_guarded_inner(
                 audit_guardrail_block(db, session_id, name, "dangerous", &e);
                 return (name.to_string(), e);
             }
-            if let Err(e) = eff_guardrails.write_allowed(&resolved_write_target) {
+            // Audit F4: Nach `resolve_virtual_path` strikt als Host-Pfad prüfen (verhindert
+            // Confused-Deputy-Reinterpretation, z. B. RO-`project_dir="/shared"` -> virtuelles RW `/shared`).
+            if let Err(e) = eff_guardrails.write_allowed_host(&resolved_write_target) {
                 audit_guardrail_block(db, session_id, name, "mutating", &e);
                 return (name.to_string(), e);
             }
@@ -1026,7 +1098,8 @@ async fn execute_tool_guarded_inner(
             path
         };
         if !check_target.is_empty() {
-            let resolved_check_target = if matches!(name, "fs_read" | "fs_list" | "search_files") {
+            let resolved_virtual_checked = matches!(name, "fs_read" | "fs_list" | "search_files");
+            let resolved_check_target = if resolved_virtual_checked {
                 match eff_guardrails.resolve_virtual_path(check_target, false) {
                     Ok(Some(real_p)) => real_p.to_string_lossy().into_owned(),
                     Ok(None) => check_target.to_string(),
@@ -1042,25 +1115,125 @@ async fn execute_tool_guarded_inner(
                 audit_guardrail_block(db, session_id, name, "dangerous", &e);
                 return (name.to_string(), e);
             }
-            if let Err(e) = eff_guardrails.read_allowed(&resolved_check_target) {
+            // Audit F4 + N1: Immer strikt als Host-Pfad prüfen (`git_status` löst keine virtuellen
+            // Pfade auf, `fs_read`/`fs_list`/`search_files` haben bereits aufgelöst).
+            if let Err(e) = eff_guardrails.read_allowed_host(&resolved_check_target) {
                 audit_guardrail_block(db, session_id, name, "safe", &e);
                 return (name.to_string(), e);
             }
         }
     } else if name == "text_to_speech" {
-        if let Some(p) = args["output_path"].as_str().map(str::trim).filter(|s| !s.is_empty())
-            && let Err(e) = guardrails.write_allowed(p)
-        {
-            audit_guardrail_block(db, session_id, name, "mutating", &e);
-            return (name.to_string(), e);
+        if let Some(p) = args["output_path"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            let resolved_tts = match eff_guardrails.resolve_virtual_path(p, true) {
+                Ok(Some(real_p)) => real_p.to_string_lossy().into_owned(),
+                Ok(None) => resolve_relative_host_against_project(p, eff_guardrails),
+                Err(e) => {
+                    audit_guardrail_block(db, session_id, name, "mutating", &e);
+                    return (name.to_string(), e);
+                }
+            };
+            if let Err(e) = validate_windows_unsafe_path(&resolved_tts) {
+                audit_guardrail_block(db, session_id, name, "dangerous", &e);
+                return (name.to_string(), e);
+            }
+            // Audit NEW-5 + LOW-2: Verzeichnisziele & nackte virtuelle Wurzeln (`/sandbox`, `\workspace`,
+            // `/workspaces//1`, `/shared`, `/sandbox/`, `.`) Unicode-sicher über Segment-Zerlegung
+            // (kein Byte-Slicing!) ablehnen, damit `with_extension`/`_partN` niemals ausbricht.
+            let is_bare_virtual_root = if p.starts_with(['/', '\\']) {
+                let segs: Vec<&str> = p
+                    .split(['/', '\\'])
+                    .filter(|s| !s.is_empty() && *s != ".")
+                    .collect();
+                match segs.as_slice() {
+                    [single] => {
+                        single.eq_ignore_ascii_case("sandbox")
+                            || single.eq_ignore_ascii_case("parent-sandbox")
+                            || single.eq_ignore_ascii_case("attachments")
+                            || single.eq_ignore_ascii_case("skills")
+                            || single.eq_ignore_ascii_case("shared")
+                            || single.eq_ignore_ascii_case("workspace")
+                    }
+                    [first, idx] => {
+                        first.eq_ignore_ascii_case("workspaces")
+                            && !idx.is_empty()
+                            && idx.chars().all(|c| c.is_ascii_digit())
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            let base_p = std::path::PathBuf::from(&resolved_tts);
+            if is_bare_virtual_root
+                || p.ends_with('/')
+                || p.ends_with('\\')
+                || p == "."
+                || p == ".."
+                || p.ends_with("/.")
+                || p.ends_with(r"\.")
+                || p.ends_with("/..")
+                || p.ends_with(r"\..")
+                || resolved_tts.ends_with('/')
+                || resolved_tts.ends_with('\\')
+                || base_p.file_name().is_none()
+                || base_p.is_dir()
+            {
+                let msg = format!(
+                    "text_to_speech: output_path muss ein konkreter Dateiname (kein Verzeichnis) sein (z. B. /sandbox/output.mp3): {p}"
+                );
+                audit_guardrail_block(db, session_id, name, "mutating", &msg);
+                return (name.to_string(), msg);
+            }
+            // Audit NEW-5: Alle abgeleiteten Zielpfade (`base`, `_part1` und Audio-Extensions)
+            // gegen Guardrails prüfen (verhindert z. B. `.env.example` -> `.env.mp3`-Bypass).
+            let stem = base_p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("tts");
+            let ext_suffix = base_p
+                .extension()
+                .and_then(|e| e.to_str())
+                .filter(|e| !e.is_empty())
+                .map(|e| format!(".{e}"))
+                .unwrap_or_default();
+            let part1_p = base_p.with_file_name(format!("{stem}_part1{ext_suffix}"));
+            let mut derived_targets = vec![base_p.clone(), part1_p.clone()];
+            for ext in hermes_tools::tts::COMMAND_TTS_OUTPUT_FORMATS {
+                derived_targets.push(base_p.with_extension(ext));
+                derived_targets.push(part1_p.with_extension(ext));
+            }
+            for cand in &derived_targets {
+                let cand_s = cand.to_string_lossy();
+                if let Err(e) = validate_windows_unsafe_path(&cand_s) {
+                    audit_guardrail_block(db, session_id, name, "dangerous", &e);
+                    return (name.to_string(), e);
+                }
+                if let Err(e) = eff_guardrails.write_allowed_host(&cand_s) {
+                    audit_guardrail_block(db, session_id, name, "mutating", &e);
+                    return (name.to_string(), e);
+                }
+            }
         }
     } else if name == "kanban_attach" {
         let path = args["path"].as_str().map(str::trim).unwrap_or("");
-        if !path.is_empty()
-            && let Err(e) = eff_guardrails.read_allowed(path)
-        {
-            audit_guardrail_block(db, session_id, name, "mutating", &e);
-            return (name.to_string(), e);
+        if !path.is_empty() {
+            let resolved_kb = match eff_guardrails.resolve_virtual_path(path, false) {
+                Ok(Some(real_p)) => real_p.to_string_lossy().into_owned(),
+                Ok(None) => resolve_relative_host_against_project(path, eff_guardrails),
+                Err(e) => {
+                    audit_guardrail_block(db, session_id, name, "mutating", &e);
+                    return (name.to_string(), e);
+                }
+            };
+            if let Err(e) = validate_windows_unsafe_path(&resolved_kb) {
+                audit_guardrail_block(db, session_id, name, "dangerous", &e);
+                return (name.to_string(), e);
+            }
+            if let Err(e) = eff_guardrails.read_allowed_host(&resolved_kb) {
+                audit_guardrail_block(db, session_id, name, "mutating", &e);
+                return (name.to_string(), e);
+            }
         }
     } else if name == "kanban_attach_url" {
         if let Some(url) = args["url"].as_str().map(str::trim).filter(|s| !s.is_empty())
@@ -1075,11 +1248,12 @@ async fn execute_tool_guarded_inner(
             if trimmed.is_empty() {
                 return Ok(());
             }
-            eff_guardrails.read_allowed(trimmed)?;
+            // Audit N1 + NEW-1: `yb_send_*` löst keine virtuellen Sandbox-Pfade auf -> erst `~`
+            // expandieren, dann relative Pfade gegen `project_dir` auflösen und strikt als Host-Pfad prüfen.
             let expanded = hermes_tools::yuanbao::expand_user(trimmed);
-            if expanded != trimmed {
-                eff_guardrails.read_allowed(&expanded)?;
-            }
+            let resolved = resolve_relative_host_against_project(&expanded, eff_guardrails);
+            validate_windows_unsafe_path(&resolved)?;
+            eff_guardrails.read_allowed_host(&resolved)?;
             Ok(())
         };
         for candidate in [args["path"].as_str(), args["image_path"].as_str()]
@@ -1106,7 +1280,18 @@ async fn execute_tool_guarded_inner(
             }
         }
         if let Some(msg) = args["message"].as_str() {
-            let (embedded, _) = hermes_tools::extract_media(msg);
+            // Audit NEW-4: Fixed-point-Prüfung + Fail-Closed-Idempotenzcheck gegen Tag-Smuggling.
+            let (embedded, cleaned) = hermes_tools::extract_media(msg);
+            let (residual, _) = hermes_tools::extract_media(&cleaned);
+            if !residual.is_empty()
+                || cleaned.contains("[[audio_as_voice]]")
+                || cleaned.contains("[[as_document]]")
+            {
+                let err = "Verschachtelte/gesplicete MEDIA-Tags in Nachricht blockiert (Fail-Closed)."
+                    .to_string();
+                audit_guardrail_block(db, session_id, name, "mutating", &err);
+                return (name.to_string(), err);
+            }
             for (media_path, _) in embedded {
                 if let Err(e) = check_yb_media_path(&media_path) {
                     audit_guardrail_block(db, session_id, name, "mutating", &e);
@@ -1153,12 +1338,27 @@ async fn execute_tool_guarded_inner(
                 return (name.to_string(), e);
             }
         } else if !img_ref.is_empty() && !is_data {
+            // Audit N1 + NEW-1: Virtuelle Sandbox-Pfade & relative Pfade konsistent gegen `project_dir`
+            // auflösen und strikt als Host-Pfad prüfen.
+            let resolved_img = match eff_guardrails.resolve_virtual_path(img_ref, false) {
+                Ok(Some(real_p)) => real_p.to_string_lossy().into_owned(),
+                Ok(None) => resolve_relative_host_against_project(img_ref, eff_guardrails),
+                Err(e) => {
+                    audit_guardrail_block(db, session_id, name, "safe", &e);
+                    return (name.to_string(), e);
+                }
+            };
+            if let Err(e) = validate_windows_unsafe_path(&resolved_img) {
+                audit_guardrail_block(db, session_id, name, "dangerous", &e);
+                return (name.to_string(), e);
+            }
             // Edge-Case #5: Eigene `computer_use`-/`screenshots/`-Bilder darf `vision_analyze`
             // auch im `sandbox_mode=project` schreibgeschützt analysieren (kanonisiert, nur Bilddateien,
             // niemals gesperrte Pfade).
-            let is_hermes_internal_shot = is_hermes_internal_screenshot_path(img_ref, eff_guardrails);
+            let is_hermes_internal_shot =
+                is_hermes_internal_screenshot_path(&resolved_img, eff_guardrails);
             if !is_hermes_internal_shot
-                && let Err(e) = eff_guardrails.read_allowed(img_ref)
+                && let Err(e) = eff_guardrails.read_allowed_host(&resolved_img)
             {
                 audit_guardrail_block(db, session_id, name, "safe", &e);
                 return (name.to_string(), e);
@@ -1430,14 +1630,15 @@ async fn execute_tool_guarded_inner(
                 .unwrap_or_else(|| "PATH,LOCALAPPDATA,TEMP".to_string());
             let backend_cfg = TerminalBackendConfig::from_db_and_env(db);
             let terminal_backend = backend_cfg.backend.clone();
+            let explicit_dir_resolved = args["dir"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|d| resolve_relative_host_against_project(d, eff_guardrails));
             let resolved_cwd = if persistent_shell {
-                resolve_effective_terminal_cwd(args["dir"].as_str(), db, session_id)
+                resolve_effective_terminal_cwd(explicit_dir_resolved.as_deref(), db, session_id)
             } else {
-                args["dir"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
+                explicit_dir_resolved
                     .or_else(|| {
                         db.get_session_cwd(session_id)
                             .ok()
@@ -1452,15 +1653,27 @@ async fn execute_tool_guarded_inner(
                             .map(|s| s.trim().to_string())
                             .filter(|s| !s.is_empty())
                     })
-            };
+            }
+            .map(|d| resolve_relative_host_against_project(&d, eff_guardrails));
             let dir = resolved_cwd.as_deref();
             if let Some(d) = dir {
-                // Audit M3 + Round 3: Arbeitsverzeichnis darf niemals im schreibgeschützten Anhangsbaum
-                // oder auf einem Überordner davon liegen.
+                // Audit NEW-6: Lexikalische `validate_windows_unsafe_path`-Prüfung ZUERST (vor
+                // jedem `canonicalize`-Aufruf in Guardrails -> kein SMB-/Device-Handle-Leak!).
+                if let Err(e) = validate_windows_unsafe_path(d) {
+                    return (format!("Befehl blockiert: {}", raw_cmd), e);
+                }
+                // Audit M3 + Round 3 + NEW-1: Arbeitsverzeichnis darf niemals im schreibgeschützten Anhangsbaum
+                // oder auf einem Überordner davon liegen und muss strikt als aufgelöster Host-Pfad geprüft werden.
                 if eff_guardrails.is_path_in_attachments_area(d) {
                     return (
                         format!("Befehl blockiert: {}", raw_cmd),
                         "Arbeitsverzeichnis (dir) darf nicht im schreibgeschützten Chat-Anhangsverzeichnis (/attachments) oder einem Überordner davon liegen — arbeite in einem konkreten Workspace und referenziere Dateien über /attachments/<dateiname>.".to_string(),
+                    );
+                }
+                if eff_guardrails.is_path_in_skills_area(d) {
+                    return (
+                        format!("Befehl blockiert: {}", raw_cmd),
+                        "Arbeitsverzeichnis (dir) darf nicht im schreibgeschützten Skill-Verzeichnis (/skills) oder einem Überordner davon liegen — arbeite im Workspace oder /sandbox und referenziere Assets über /skills/<skill>/...".to_string(),
                     );
                 }
                 if eff_guardrails.path_blocked(d) {
@@ -1469,15 +1682,16 @@ async fn execute_tool_guarded_inner(
                         format!("Pfad ist gesperrt (permissions.blocked_paths): {}", d),
                     );
                 }
-                if let Err(e) = eff_guardrails.read_allowed(d) {
+                if let Err(e) = eff_guardrails.read_allowed_host(d) {
                     return (format!("Befehl blockiert: {}", raw_cmd), e);
                 }
             } else if let Ok(fallback_cwd) = std::env::current_dir()
-                && eff_guardrails.is_path_in_attachments_area(&fallback_cwd.to_string_lossy())
+                && (eff_guardrails.is_path_in_attachments_area(&fallback_cwd.to_string_lossy())
+                    || eff_guardrails.is_path_in_skills_area(&fallback_cwd.to_string_lossy()))
             {
                 return (
                     format!("Befehl blockiert: {}", raw_cmd),
-                    "Aktuelles Standard-Arbeitsverzeichnis überlappt das isolierte Chat-Anhangsverzeichnis (/attachments) — bitte konfiguriere ein konkretes Projektverzeichnis (`terminal.cwd` oder Chat-Workspace)."
+                    "Aktuelles Standard-Arbeitsverzeichnis überlappt das isolierte Anhangs- oder Skill-Verzeichnis (/attachments, /skills) — bitte konfiguriere ein konkretes Projektverzeichnis (`terminal.cwd` oder Chat-Workspace)."
                         .to_string(),
                 );
             }
@@ -1558,6 +1772,7 @@ async fn execute_tool_guarded_inner(
                         .with_session_attachments_dir(active_sandbox_att_dir.clone())
                         .with_session_sandbox_dir(own_sandbox_dir.clone())
                         .with_parent_sandbox_dir(parent_sandbox_dir.clone())
+                        .with_skills_dir(active_skills_dir.clone())
                         .with_workspace_readonly(eff_guardrails.sandbox_workspace_readonly)
                         .with_writable_workspace_dirs(eff_guardrails.sandbox_writable_dirs.clone())
                         .with_always_mount(
@@ -2228,7 +2443,8 @@ async fn execute_tool_guarded_inner(
                 audit_guardrail_block(db, session_id, name, "dangerous", &e);
                 return (format!("patch: {}", path), e);
             }
-            if let Err(e) = eff_guardrails.write_allowed(&resolved_path) {
+            // Audit F4: Nach `resolve_relative_against_project_mode` strikt als Host-Pfad prüfen.
+            if let Err(e) = eff_guardrails.write_allowed_host(&resolved_path) {
                 audit_guardrail_block(db, session_id, name, "mutating", &e);
                 return (format!("patch: {}", path), e);
             }
@@ -2370,6 +2586,7 @@ async fn execute_tool_guarded_inner(
                 .with_session_attachments_dir(active_sandbox_att_dir.clone())
                 .with_session_sandbox_dir(own_sandbox_dir.clone())
                 .with_parent_sandbox_dir(parent_sandbox_dir.clone())
+                .with_skills_dir(active_skills_dir.clone())
                 .with_workspace_readonly(eff_guardrails.sandbox_workspace_readonly)
                 .with_writable_workspace_dirs(eff_guardrails.sandbox_writable_dirs.clone())
                 .with_always_mount(
@@ -2434,16 +2651,20 @@ async fn execute_tool_guarded_inner(
                 sb_limits.extra_workspace_dirs.clear();
                 sb_limits = sb_limits.with_project_sandbox("project", strict_dir);
             } else if let Some(ref pdir) = guardrails.project_dir {
-                if eff_guardrails.is_path_in_attachments_area(pdir) {
-                    let msg = "Fehler: Fail-Closed: Projektverzeichnis für `execute_code` darf nicht im Chat-Anhangsverzeichnis (/attachments) oder auf einem Überordner davon liegen — bitte ein konkretes Projektverzeichnis wählen.".to_string();
+                if eff_guardrails.is_path_in_attachments_area(pdir)
+                    || eff_guardrails.is_path_in_skills_area(pdir)
+                {
+                    let msg = "Fehler: Fail-Closed: Projektverzeichnis für `execute_code` darf nicht im Anhangs- oder Skill-Verzeichnis (/attachments, /skills) oder auf einem Überordner davon liegen — bitte ein konkretes Projektverzeichnis wählen.".to_string();
                     audit_guardrail_block(db, session_id, name, "dangerous", &msg);
                     return ("execute_code".to_string(), msg);
                 }
                 sb_limits = sb_limits.with_working_dir(Some(pdir.as_str()));
             } else if sb_limits.project_dir.as_deref().is_some_and(|p| {
-                eff_guardrails.is_path_in_attachments_area(&p.to_string_lossy())
+                let ps = p.to_string_lossy();
+                eff_guardrails.is_path_in_attachments_area(&ps)
+                    || eff_guardrails.is_path_in_skills_area(&ps)
             }) {
-                let msg = "Fehler: Fail-Closed: Projektverzeichnis für `execute_code` darf nicht im Chat-Anhangsverzeichnis (/attachments) oder auf einem Überordner davon liegen — bitte ein konkretes Projektverzeichnis wählen.".to_string();
+                let msg = "Fehler: Fail-Closed: Projektverzeichnis für `execute_code` darf nicht im Anhangs- oder Skill-Verzeichnis (/attachments, /skills) oder auf einem Überordner davon liegen — bitte ein konkretes Projektverzeichnis wählen.".to_string();
                 audit_guardrail_block(db, session_id, name, "dangerous", &msg);
                 return ("execute_code".to_string(), msg);
             }
@@ -2944,14 +3165,30 @@ async fn execute_tool_guarded_inner(
             let mut vision_args = args.clone();
             if let Some(obj) = vision_args.as_object_mut() {
                 for key in ["image_path", "image_url"] {
-                    if let Some(raw_val) = obj.get(key).and_then(|v| v.as_str()).map(str::to_string)
-                        && let Ok(Some(real_p)) =
-                            eff_guardrails.resolve_virtual_attachment_path(&raw_val)
+                    if let Some(raw_val) = obj
+                        .get(key)
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
                     {
-                        obj.insert(
-                            key.to_string(),
-                            Value::String(real_p.to_string_lossy().into_owned()),
-                        );
+                        let is_http_or_data = raw_val
+                            .get(..7)
+                            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+                            || raw_val
+                                .get(..8)
+                                .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+                            || raw_val
+                                .get(..5)
+                                .is_some_and(|p| p.eq_ignore_ascii_case("data:"));
+                        if !is_http_or_data {
+                            let resolved_img = resolve_relative_against_project_mode(
+                                &raw_val,
+                                eff_guardrails,
+                                false,
+                            );
+                            obj.insert(key.to_string(), Value::String(resolved_img));
+                        }
                     }
                 }
             }
@@ -3133,7 +3370,19 @@ async fn execute_tool_guarded_inner(
                 }
             }
             let tts_config = Value::Object(tts_map);
-            let args_owned = args.clone();
+            let mut args_owned = args.clone();
+            if let Some(obj) = args_owned.as_object_mut()
+                && let Some(raw_out) = obj
+                    .get("output_path")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            {
+                let resolved_out =
+                    resolve_relative_against_project_mode(&raw_out, eff_guardrails, true);
+                obj.insert("output_path".to_string(), Value::String(resolved_out));
+            }
             let output = match tokio::time::timeout(
                 std::time::Duration::from_secs(60),
                 tokio::task::spawn_blocking(move || {
@@ -3243,17 +3492,68 @@ async fn execute_tool_guarded_inner(
 
         "yb_send_dm" => {
             let mut yb_args = args.clone();
+            // Audit N1 + NEW-1: Alle `media_files`-Einträge sowie eingebettete `MEDIA:`-Tags in
+            // `message` exakt wie im Pre-Check (`expand_user` + `project_dir`-Auflösung) umschreiben,
+            // sodass niemals relative Pfade gegen process-CWD aufgelöst werden.
             if let Some(obj) = yb_args.as_object_mut() {
-                for key in ["path", "image_path"] {
-                    if let Some(raw_val) = obj.get(key).and_then(|v| v.as_str()).map(str::to_string)
-                        && let Ok(Some(real_p)) =
-                            eff_guardrails.resolve_virtual_attachment_path(&raw_val)
+                let mut resolved_media: Vec<Value> = Vec::new();
+                if let Some(arr) = obj.get("media_files").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Some(p) = item.get("path").and_then(|v| v.as_str()) {
+                            let expanded = hermes_tools::yuanbao::expand_user(p.trim());
+                            let resolved =
+                                resolve_relative_host_against_project(&expanded, eff_guardrails);
+                            let mut cloned = item.clone();
+                            if let Some(m) = cloned.as_object_mut() {
+                                m.insert("path".to_string(), Value::String(resolved));
+                            }
+                            resolved_media.push(cloned);
+                        } else if let Some(pair) = item.as_array()
+                            && let Some(p) = pair.first().and_then(|v| v.as_str())
+                        {
+                            let expanded = hermes_tools::yuanbao::expand_user(p.trim());
+                            let resolved =
+                                resolve_relative_host_against_project(&expanded, eff_guardrails);
+                            let is_voice =
+                                pair.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
+                            resolved_media.push(json!({
+                                "path": resolved,
+                                "is_voice": is_voice
+                            }));
+                        }
+                    }
+                }
+                if let Some(msg) = obj.get("message").and_then(|v| v.as_str()).map(str::to_string) {
+                    let (embedded, cleaned) = hermes_tools::extract_media(&msg);
+                    // Audit NEW-4 (Fail-Closed): Nach Fixed-Point-Extraktion dürfen in `cleaned`
+                    // niemals Rest-Tags verbleiben, die `run_yb_send_dm` erneut extrahieren könnte.
+                    let (residual, _) = hermes_tools::extract_media(&cleaned);
+                    if !residual.is_empty()
+                        || cleaned.contains("[[audio_as_voice]]")
+                        || cleaned.contains("[[as_document]]")
                     {
-                        obj.insert(
-                            key.to_string(),
-                            Value::String(real_p.to_string_lossy().into_owned()),
+                        return (
+                            "yb_send_dm".to_string(),
+                            "Verschachtelte/gesplicete MEDIA-Tags in Nachricht blockiert (Fail-Closed)."
+                                .to_string(),
                         );
                     }
+                    if !embedded.is_empty() {
+                        for (media_path, is_voice) in embedded {
+                            let resolved = resolve_relative_host_against_project(
+                                &media_path,
+                                eff_guardrails,
+                            );
+                            resolved_media.push(json!({
+                                "path": resolved,
+                                "is_voice": is_voice
+                            }));
+                        }
+                    }
+                    obj.insert("message".to_string(), Value::String(cleaned));
+                }
+                if !resolved_media.is_empty() {
+                    obj.insert("media_files".to_string(), Value::Array(resolved_media));
                 }
             }
             let output = hermes_tools::run_yb_send_dm(&yb_args);
@@ -3272,21 +3572,7 @@ async fn execute_tool_guarded_inner(
         }
 
         "yb_send_sticker" => {
-            let mut yb_args = args.clone();
-            if let Some(obj) = yb_args.as_object_mut() {
-                for key in ["path", "image_path"] {
-                    if let Some(raw_val) = obj.get(key).and_then(|v| v.as_str()).map(str::to_string)
-                        && let Ok(Some(real_p)) =
-                            eff_guardrails.resolve_virtual_attachment_path(&raw_val)
-                    {
-                        obj.insert(
-                            key.to_string(),
-                            Value::String(real_p.to_string_lossy().into_owned()),
-                        );
-                    }
-                }
-            }
-            let output = hermes_tools::run_yb_send_sticker(&yb_args);
+            let output = hermes_tools::run_yb_send_sticker(&args);
             (
                 "yb_send_sticker".to_string(),
                 ToolExecutor::clip_tool_output(&output, max_bytes),
@@ -3331,7 +3617,8 @@ async fn execute_tool_guarded_inner(
                             audit_guardrail_block(db, session_id, name, "dangerous", &e);
                             return ("desktop_preview".to_string(), format!("Fehler: {e}"));
                         }
-                        if let Err(e) = eff_guardrails.read_allowed(&resolved) {
+                        // Audit F4: Nach `resolve_virtual_path` strikt als Host-Pfad prüfen.
+                        if let Err(e) = eff_guardrails.read_allowed_host(&resolved) {
                             audit_guardrail_block(db, session_id, name, "safe", &e);
                             return ("desktop_preview".to_string(), format!("Fehler: {e}"));
                         }
@@ -4455,7 +4742,7 @@ async fn execute_tool_guarded_inner(
                     {
                         json!({ "ok": false, "error": format!("verify_command blockiert: {reason}") })
                     } else if let Some(ref wp) = worktree_path
-                        && guardrails.path_blocked(wp)
+                        && (validate_windows_unsafe_path(wp).is_err() || guardrails.path_blocked(wp))
                     {
                         json!({ "ok": false, "error": format!("worktree_path blockiert: {wp}") })
                     } else {
@@ -4707,13 +4994,16 @@ async fn execute_tool_guarded_inner(
             let mut kb_args = args.clone();
             if name == "kanban_attach"
                 && let Some(obj) = kb_args.as_object_mut()
-                && let Some(raw_val) = obj.get("path").and_then(|v| v.as_str()).map(str::to_string)
-                && let Ok(Some(real_p)) = eff_guardrails.resolve_virtual_attachment_path(&raw_val)
+                && let Some(raw_val) = obj
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
             {
-                obj.insert(
-                    "path".to_string(),
-                    Value::String(real_p.to_string_lossy().into_owned()),
-                );
+                let resolved_kb =
+                    resolve_relative_against_project_mode(&raw_val, eff_guardrails, false);
+                obj.insert("path".to_string(), Value::String(resolved_kb));
             }
             let output = hermes_tools::run_kanban_tool(name, &kb_args);
             (

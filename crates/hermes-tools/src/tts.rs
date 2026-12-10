@@ -465,6 +465,30 @@ pub fn is_command_tts_voice_compatible(cfg: &Value) -> bool {
 
 // ── _generate_command_tts (the real command-provider path) ────────────────────────────────
 
+/// Audit NEW-2: Blockiert Symlinks auf Ziel- und ALLEN existierenden Vorfahrenpfaden
+/// (inkl. abgeleiteter `_partN`/Extension-Ziele sowie Großeltern-Symlinks vor `create_dir_all`).
+fn ensure_tts_output_not_symlink(path: &Path) -> Result<(), String> {
+    for anc in path.ancestors() {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        // Auf macOS sind `/var` und `/tmp` systemweite OS-Root-Symlinks (`/private/var`, `/private/tmp`).
+        #[cfg(target_os = "macos")]
+        if matches!(anc.to_str(), Some("/var" | "/tmp")) {
+            continue;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(anc)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!(
+                "TTS-Ausgabepfad enthält einen Symlink (blockiert): {}",
+                anc.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Upstream `_generate_command_tts`: run the user-configured shell command with the text in a
 /// temp input file; returns the audio path it wrote. Errors mirror upstream: missing template,
 /// timeout, non-zero exit (with failure detail), or no/empty output.
@@ -487,6 +511,8 @@ pub fn generate_command_tts(
         ));
     }
 
+    // Audit NEW-2: Symlink-Ziel vor `remove_file`/Provider-Ausführung ablehnen.
+    ensure_tts_output_not_symlink(output_path)?;
     // Output path: create parent, remove any stale file (upstream behavior).
     if let Some(parent) = output_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
@@ -763,10 +789,12 @@ fn tts_http_post_audio(
         }
         Ok(data.to_vec())
     })?;
+    ensure_tts_output_not_symlink(output)?;
     if let Some(parent) = output.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    std::fs::write(output, &bytes).map_err(|e| format!("Audio-Datei konnte nicht gespeichert werden: {e}"))?;
+    crate::file_ops::write_file_no_symlink(output, &bytes, false)
+        .map_err(|e| format!("Audio-Datei konnte nicht gespeichert werden: {e}"))?;
     Ok(output.to_string_lossy().into_owned())
 }
 
@@ -1016,6 +1044,7 @@ fn synthesize_edge_cli_tts(
             }
         });
     let output = base_path.with_extension("mp3");
+    ensure_tts_output_not_symlink(&output)?;
     if let Some(parent) = output.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -1053,6 +1082,7 @@ fn synthesize_piper_cli_tts(
     let model_path = find_piper_voice_model(text, tts_config)
         .ok_or_else(|| "Kein Piper-Sprachmodell (.onnx) unter voices/ gefunden".to_string())?;
     let output = base_path.with_extension("wav");
+    ensure_tts_output_not_symlink(&output)?;
     if let Some(parent) = output.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -1093,6 +1123,7 @@ fn synthesize_os_native_tts(
     #[cfg(windows)]
     {
         let output = base_path.with_extension("wav");
+        ensure_tts_output_not_symlink(&output)?;
         if let Some(parent) = output.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -1102,27 +1133,29 @@ fn synthesize_os_native_tts(
 
         let requested_voice = tts_config_str(tts_config, &["edge", "voice"])
             .or_else(|| tts_config_str(tts_config, &["voice"]))
-            .unwrap_or("")
-            .replace('\'', "''");
+            .unwrap_or("");
         let prefer_culture = if tts_looks_german(text) { "de" } else { "en" };
-        let in_ps = tmp_txt.to_string_lossy().replace('\'', "''");
-        let out_ps = output.to_string_lossy().replace('\'', "''");
-        let script = format!(
-            "Add-Type -AssemblyName System.Speech; \
-             $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
-             $req = '{requested_voice}'; \
-             $voices = $s.GetInstalledVoices() | Where-Object {{ $_.Enabled }}; \
-             $picked = $null; \
-             if ($req -ne '') {{ $picked = $voices | Where-Object {{ $_.VoiceInfo.Name -like ('*' + $req + '*') }} | Select-Object -First 1 }}; \
-             if (-not $picked) {{ $picked = $voices | Where-Object {{ $_.VoiceInfo.Culture.Name -like '{prefer_culture}*' }} | Select-Object -First 1 }}; \
-             if ($picked) {{ $s.SelectVoice($picked.VoiceInfo.Name) }}; \
-             $txt = [System.IO.File]::ReadAllText('{in_ps}', [System.Text.Encoding]::UTF8); \
-             $s.SetOutputToWaveFile('{out_ps}'); \
-             $s.Speak($txt); \
-             $s.Dispose()"
-        );
+        // Audit NEW-7: Konstantes PowerShell-Skript ohne String-Interpolation — alle Pfade und
+        // Voice-Werte werden ausschließlich über Env-Variablen übergeben (immun gegen Smart-Quote-RCE).
+        const SAPI_SCRIPT: &str = "\
+            Add-Type -AssemblyName System.Speech; \
+            $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
+            $req = $env:HERMES_TTS_VOICE; \
+            $voices = $s.GetInstalledVoices() | Where-Object { $_.Enabled }; \
+            $picked = $null; \
+            if ($req -ne '') { $picked = $voices | Where-Object { $_.VoiceInfo.Name -like ('*' + $req + '*') } | Select-Object -First 1 }; \
+            if (-not $picked) { $picked = $voices | Where-Object { $_.VoiceInfo.Culture.Name -like ($env:HERMES_TTS_CULTURE + '*') } | Select-Object -First 1 }; \
+            if ($picked) { $s.SelectVoice($picked.VoiceInfo.Name) }; \
+            $txt = [System.IO.File]::ReadAllText($env:HERMES_TTS_IN, [System.Text.Encoding]::UTF8); \
+            $s.SetOutputToWaveFile($env:HERMES_TTS_OUT); \
+            $s.Speak($txt); \
+            $s.Dispose()";
 
         let res = tts_spawn_hidden("powershell.exe")
+            .env("HERMES_TTS_VOICE", requested_voice)
+            .env("HERMES_TTS_CULTURE", prefer_culture)
+            .env("HERMES_TTS_IN", &tmp_txt)
+            .env("HERMES_TTS_OUT", &output)
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -1131,7 +1164,7 @@ fn synthesize_os_native_tts(
                 "-ExecutionPolicy",
                 "Bypass",
                 "-Command",
-                &script,
+                SAPI_SCRIPT,
             ])
             .output();
         let _ = std::fs::remove_file(&tmp_txt);
@@ -1155,6 +1188,7 @@ fn synthesize_os_native_tts(
     {
         let _ = (tts_config,);
         let output = base_path.with_extension("wav");
+        ensure_tts_output_not_symlink(&output)?;
         let status = tts_spawn_hidden("say")
             .args(["--data-format=LEI16@22050", "-o"])
             .arg(&output)
@@ -1171,6 +1205,7 @@ fn synthesize_os_native_tts(
     {
         let _ = tts_config;
         let output = base_path.with_extension("wav");
+        ensure_tts_output_not_symlink(&output)?;
         for (bin, args) in [
             ("espeak-ng", vec!["-w"]),
             ("espeak", vec!["-w"]),
@@ -2015,10 +2050,35 @@ pub fn run_text_to_speech(
     // profile HERMES_HOME / voice-memos).
     let base_path = match args["output_path"]
         .as_str()
-        .filter(|s| !s.trim().is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
-        Some(p) => PathBuf::from(p),
-        None => std::env::temp_dir().join(format!("hermes_tts_{}", uuid::Uuid::new_v4())),
+        Some(p) => {
+            // Audit NEW-5: Verzeichnisziele (`"/sandbox"`, `"/sandbox/"`, `"."`, etc.) ablehnen,
+            // damit `with_extension`/`with_file_name` niemals außerhalb des Zielordners schreibt.
+            let candidate = PathBuf::from(p);
+            if p.ends_with('/')
+                || p.ends_with('\\')
+                || p == "."
+                || p == ".."
+                || p.ends_with("/.")
+                || p.ends_with(r"\.")
+                || p.ends_with("/..")
+                || p.ends_with(r"\..")
+                || candidate.file_name().is_none()
+                || candidate.is_dir()
+            {
+                return tts_tool_error(
+                    "output_path must be a concrete file path (not a directory)",
+                );
+            }
+            candidate
+        }
+        None => {
+            let tmp_base = std::fs::canonicalize(std::env::temp_dir())
+                .unwrap_or_else(|_| std::env::temp_dir());
+            tmp_base.join(format!("hermes_tts_{}", uuid::Uuid::new_v4()))
+        }
     };
 
     let mut final_paths: Vec<String> = Vec::new();
@@ -2039,6 +2099,16 @@ pub fn run_text_to_speech(
                 .unwrap_or_default();
             base_path.with_file_name(format!("{stem}_part{}{ext_suffix}", i + 1))
         };
+        // Audit NEW-2: Jeder abgeleitete Zielpfad (`target`, `_partN` und übliche Audio-Extensions)
+        // wird vorab gegen Symlinks geprüft.
+        if let Err(e) = ensure_tts_output_not_symlink(&target) {
+            return tts_tool_error(&e);
+        }
+        for ext in COMMAND_TTS_OUTPUT_FORMATS {
+            if let Err(e) = ensure_tts_output_not_symlink(&target.with_extension(ext)) {
+                return tts_tool_error(&e);
+            }
+        }
         match backend.synthesize_with_config(chunk, &target, tts_config) {
             Ok(path) => final_paths.push(path),
             Err(e) => {

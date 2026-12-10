@@ -546,8 +546,16 @@ impl ToolExecutor {
                     effective_limits.always_mount_dir.as_deref(),
                     &effective_limits.always_mount_mode,
                     &effective_limits.blocked_paths,
-                ) {
+                )
+                .filter(|(sh, _)| !effective_limits.path_overlaps_skills(sh))
+                {
                     env_overrides.push(("HERMES_SHARED_DIR".to_string(), sh_host));
+                }
+                if let Some(sk_host) = sandbox::resolve_safe_skills_mount_dir(
+                    effective_limits.skills_dir.as_deref(),
+                    &effective_limits.blocked_paths,
+                ) {
+                    env_overrides.push(("HERMES_SKILLS_DIR".to_string(), sk_host));
                 }
             }
             let low_integrity = effective_limits.windows_low_integrity;
@@ -668,7 +676,8 @@ impl ToolExecutor {
                 .env_remove("HERMES_ATTACHMENTS_DIR")
                 .env_remove("HERMES_SANDBOX_DIR")
                 .env_remove("HERMES_PARENT_SANDBOX_DIR")
-                .env_remove("HERMES_SHARED_DIR");
+                .env_remove("HERMES_SHARED_DIR")
+                .env_remove("HERMES_SKILLS_DIR");
             if matches!(backend, sandbox::SandboxBackend::Os) {
                 if let Some(att_host) = sandbox::resolve_safe_attachment_mount_dir(
                     effective_limits.session_attachments_dir.as_deref(),
@@ -689,8 +698,16 @@ impl ToolExecutor {
                     effective_limits.always_mount_dir.as_deref(),
                     &effective_limits.always_mount_mode,
                     &effective_limits.blocked_paths,
-                ) {
+                )
+                .filter(|(sh, _)| !effective_limits.path_overlaps_skills(sh))
+                {
                     process.env("HERMES_SHARED_DIR", sh_host);
+                }
+                if let Some(sk_host) = sandbox::resolve_safe_skills_mount_dir(
+                    effective_limits.skills_dir.as_deref(),
+                    &effective_limits.blocked_paths,
+                ) {
+                    process.env("HERMES_SKILLS_DIR", sk_host);
                 }
             }
             sanitize_child_env(&mut process);

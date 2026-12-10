@@ -258,6 +258,31 @@ impl ProcessRegistry {
                 ) {
                     env_overrides.push(("HERMES_ATTACHMENTS_DIR".to_string(), att_host));
                 }
+                if let Some(sb_host) = crate::sandbox::resolve_safe_attachment_mount_dir(
+                    effective_limits.session_sandbox_dir.as_deref(),
+                ) {
+                    env_overrides.push(("HERMES_SANDBOX_DIR".to_string(), sb_host));
+                }
+                if let Some(psb_host) = crate::sandbox::resolve_safe_attachment_mount_dir(
+                    effective_limits.parent_sandbox_dir.as_deref(),
+                ) {
+                    env_overrides.push(("HERMES_PARENT_SANDBOX_DIR".to_string(), psb_host));
+                }
+                if let Some((sh_host, _)) = crate::sandbox::resolve_safe_shared_mount_dir(
+                    effective_limits.always_mount_dir.as_deref(),
+                    &effective_limits.always_mount_mode,
+                    &effective_limits.blocked_paths,
+                )
+                .filter(|(sh, _)| !effective_limits.path_overlaps_skills(sh))
+                {
+                    env_overrides.push(("HERMES_SHARED_DIR".to_string(), sh_host));
+                }
+                if let Some(sk_host) = crate::sandbox::resolve_safe_skills_mount_dir(
+                    effective_limits.skills_dir.as_deref(),
+                    &effective_limits.blocked_paths,
+                ) {
+                    env_overrides.push(("HERMES_SKILLS_DIR".to_string(), sk_host));
+                }
             }
             let cwd = if matches!(backend, crate::sandbox::SandboxBackend::Os) {
                 working_dir.map(std::path::Path::new)
@@ -340,13 +365,42 @@ impl ProcessRegistry {
             }
             c.env("PYTHONUTF8", "1")
                 .env("PYTHONIOENCODING", "utf-8")
-                .env_remove("HERMES_ATTACHMENTS_DIR");
-            if matches!(backend, crate::sandbox::SandboxBackend::Os)
-                && let Some(att_host) = crate::sandbox::resolve_safe_attachment_mount_dir(
+                .env_remove("HERMES_ATTACHMENTS_DIR")
+                .env_remove("HERMES_SANDBOX_DIR")
+                .env_remove("HERMES_PARENT_SANDBOX_DIR")
+                .env_remove("HERMES_SHARED_DIR")
+                .env_remove("HERMES_SKILLS_DIR");
+            if matches!(backend, crate::sandbox::SandboxBackend::Os) {
+                if let Some(att_host) = crate::sandbox::resolve_safe_attachment_mount_dir(
                     effective_limits.session_attachments_dir.as_deref(),
+                ) {
+                    c.env("HERMES_ATTACHMENTS_DIR", att_host);
+                }
+                if let Some(sb_host) = crate::sandbox::resolve_safe_attachment_mount_dir(
+                    effective_limits.session_sandbox_dir.as_deref(),
+                ) {
+                    c.env("HERMES_SANDBOX_DIR", sb_host);
+                }
+                if let Some(psb_host) = crate::sandbox::resolve_safe_attachment_mount_dir(
+                    effective_limits.parent_sandbox_dir.as_deref(),
+                ) {
+                    c.env("HERMES_PARENT_SANDBOX_DIR", psb_host);
+                }
+                if let Some((sh_host, _)) = crate::sandbox::resolve_safe_shared_mount_dir(
+                    effective_limits.always_mount_dir.as_deref(),
+                    &effective_limits.always_mount_mode,
+                    &effective_limits.blocked_paths,
                 )
-            {
-                c.env("HERMES_ATTACHMENTS_DIR", att_host);
+                .filter(|(sh, _)| !effective_limits.path_overlaps_skills(sh))
+                {
+                    c.env("HERMES_SHARED_DIR", sh_host);
+                }
+                if let Some(sk_host) = crate::sandbox::resolve_safe_skills_mount_dir(
+                    effective_limits.skills_dir.as_deref(),
+                    &effective_limits.blocked_paths,
+                ) {
+                    c.env("HERMES_SKILLS_DIR", sk_host);
+                }
             }
             crate::sanitize_child_env(&mut c);
             c.stdout(Stdio::piped()).stderr(Stdio::piped());

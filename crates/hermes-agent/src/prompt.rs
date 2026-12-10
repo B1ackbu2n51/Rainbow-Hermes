@@ -474,7 +474,7 @@ impl AgentLoop {
             .map(|s| s.trim())
             .filter(|s| !s.is_empty());
         let mut sb_zone_hint = String::from(
-            "\n- **Isolierter Session-Sandbox-Ordner (`/sandbox`, Env `$HERMES_SANDBOX_DIR`):** Immer RW & session-persistent — primärer Zielordner für neue HTML-Demos, Testskripte, Berichte und Entwürfe (direkt im UI vorschau-, download- und übernahmefähig).",
+            "\n- **Isolierter Session-Sandbox-Ordner (`/sandbox`, Env `$HERMES_SANDBOX_DIR`):** Immer RW & session-persistent — primärer Zielordner für neue HTML-Demos, Testskripte, Berichte und Entwürfe (direkt im UI vorschau-, download- und übernahmefähig).\n- **Skill-Assets (`/skills`, Env `$HERMES_SKILLS_DIR`, `:ro`):** Installierte Skill-Templates, Skripte und Assets liegen schreibgeschützt unter `/skills/<skill>/...` (in Container-/bwrap-Sandboxes; im Host-OS-Backend via `$HERMES_SKILLS_DIR` sowie immer direkt per `fs_read(\"/skills/...\")` / `fs_list(\"/skills\")`).",
         );
         if ws_ro_default {
             if writable_ws_dirs.is_empty() {
@@ -1079,11 +1079,16 @@ pub fn format_runtime_os_block_with_sandbox(
     sandbox_backend: &str,
     sandbox_mode: &str,
 ) -> String {
-    let backend_norm = sandbox_backend.trim().to_ascii_lowercase();
+    let backend_raw = sandbox_backend.trim().to_ascii_lowercase();
+    let backend_norm = match backend_raw.as_str() {
+        "wsl-bwrap" | "wsl_bwrap" => "wsl_bwrap",
+        "bubblewrap" | "bwrap" => "bwrap",
+        other => other,
+    };
     let backend_display = if backend_norm.is_empty() {
         "os"
     } else {
-        backend_norm.as_str()
+        backend_norm
     };
     let mode_norm = sandbox_mode.trim().to_ascii_lowercase();
     let (os_label, shell_line) = match target_os.to_ascii_lowercase().as_str() {
@@ -1091,7 +1096,7 @@ pub fn format_runtime_os_block_with_sandbox(
             format!("Windows ({arch}) | terminal_exec-Sandbox: WSL2 Bubblewrap (Linux /bin/bash)"),
             "- `terminal_exec`: Läuft in der Standard-Sandbox isoliert in Linux `/bin/bash` (WSL2 Bubblewrap) — nutze POSIX/Linux-Befehle (`python3`, `ls`, `grep`, `cat`, `rg`) und `/mnt/c/...`-Pfade. Führe darin KEINE Windows-PowerShell-Cmdlets (`Get-CimInstance`, `Get-Item`, `powershell.exe`, `cmd`) aus! Für native Windows-Befehle `execution_target: \"live_host\"` (mit einmaliger Nutzerfreigabe) nutzen — niemals blockierte Shell-Berechtigungen still über `execute_code`/`subprocess` umgehen.",
         ),
-        "windows" if matches!(backend_norm.as_str(), "docker" | "podman") => (
+        "windows" if matches!(backend_norm, "docker" | "podman") => (
             format!("Windows ({arch}) | terminal_exec-Sandbox: Linux-Container ({backend_norm}, /bin/sh)"),
             "- `terminal_exec`: Läuft isoliert in einem Linux-Container (`/bin/sh`/`/bin/bash`, Workspace unter `/workspace`) — nutze POSIX/Linux-Befehle, KEINE Windows-PowerShell- oder `cmd`-Befehle. Für native Windows-Befehle `execution_target: \"live_host\"` (mit Nutzerfreigabe) nutzen — niemals blockierte Berechtigungen still über `execute_code`/`subprocess` umgehen.",
         ),
@@ -1099,9 +1104,21 @@ pub fn format_runtime_os_block_with_sandbox(
             format!("Windows ({arch}) | Shell: PowerShell (UTF-8)"),
             "- `terminal_exec`: Führt `cmd` direkt in Windows PowerShell (UTF-8) aus — nutze native Windows-Pfade (`D:\\...`) und PowerShell-Cmdlets (KEINE Linux-Pfade `/mnt/d/...` oder `/d/...` und kein `cat ... | head`) und verpacke Befehle NIEMALS erneut in `powershell -Command \"...\"` (sonst werden `$`-Variablen verschluckt).",
         ),
+        "linux" if matches!(backend_norm, "docker" | "podman") => (
+            format!("Linux ({arch}) | terminal_exec-Sandbox: Linux-Container ({backend_norm}, /bin/sh)"),
+            "- `terminal_exec`: Läuft isoliert in einem Linux-Container (`/bin/sh`/`/bin/bash`, Workspace unter `/workspace`) — für echte Host-Befehle `execution_target: \"live_host\"` (mit Nutzerfreigabe) nutzen.",
+        ),
+        "linux" if backend_norm == "bwrap" => (
+            format!("Linux ({arch}) | terminal_exec-Sandbox: Bubblewrap (bwrap, /bin/bash)"),
+            "- `terminal_exec`: Läuft isoliert in einer Bubblewrap-Sandbox (`/bin/bash`, `--unshare-all`) — für echte Host-Befehle `execution_target: \"live_host\"` (mit Nutzerfreigabe) nutzen.",
+        ),
         "linux" => (
             format!("Linux ({arch}) | Shell: bash (UTF-8)"),
             "- `terminal_exec`: Führt `cmd` direkt in `bash -c` (UTF-8) auf diesem Linux-Host aus — nutze native POSIX/Linux-Befehle und Pfade.",
+        ),
+        "macos" if matches!(backend_norm, "docker" | "podman") => (
+            format!("macOS ({arch}) | terminal_exec-Sandbox: Linux-Container ({backend_norm}, /bin/sh)"),
+            "- `terminal_exec`: Läuft isoliert in einem Linux-Container (`/bin/sh`/`/bin/bash`, Workspace unter `/workspace`) — für echte Host-Befehle `execution_target: \"live_host\"` (mit Nutzerfreigabe) nutzen.",
         ),
         "macos" => (
             format!("macOS ({arch}) | Shell: bash/zsh (UTF-8)"),
@@ -1123,6 +1140,21 @@ pub fn format_runtime_os_block_with_sandbox(
             "- **Sandbox-Grenzen (`project`, Backend: `{backend_display}`):** Isolierte Standard-Sandbox. Zugriff ist auf `/sandbox` (RW), das Arbeitsverzeichnis (`{cwd}`, standardmäßig RO ohne Lease) und Scratch (`{scratch}`) begrenzt — Pfade außerhalb sowie System-/Credential-Befehle werden blockiert."
         ),
     };
+    let is_offline_container_backend = matches!(
+        backend_norm,
+        "docker" | "podman" | "bwrap" | "wsl_bwrap"
+    );
+    let offline_net_line = if is_offline_container_backend {
+        "- **Container-Netzwerk (strikt offline):** `terminal_exec` läuft ohne DNS/Internet (`--network=none` bzw. `--unshare-all`) — probiere darin KEINE `curl`/`urllib`/DNS-Retries! Hole Web-/API-Daten immer über Gateway-Tools (`web_extract`, `web_search`) und schreibe sie per `fs_write(\"/sandbox/...\")` für Skripte in der Sandbox bereit.\n"
+    } else {
+        ""
+    };
+    let tool_runtime_line = "- **Tool-Laufzeiten, virtuelle Pfade & Vorschau:** `fs_read`/`fs_write`/`patch`/`fs_list` unterstützen virtuelle Sandbox-Pfade (`/sandbox/...`, `/attachments/...`, `/skills/...` sowie `/shared/...` sofern aktiv) **direkt** (kein `cat <<EOF`/`sed`-Workaround in `terminal_exec` nötig); `execute_code` läuft im lokalen Host-Python-Kernel (ggf. Freigabe nötig, nicht in der Container-/bwrap-Sandbox); `::preview{file=\"/sandbox/<datei>.html\" title=\"...\"}` in eigener Zeile bettet HTML/SVG direkt im Chat-UI ein (funktioniert immer, auch ohne `desktop_preview`).";
+    let data_vis_line = if is_offline_container_backend {
+        "- Datenverarbeitung & Visualisierung: Wenn größere API-Antworten (JSON), Dateien oder HTML-Dashboards verarbeitet werden müssen, hole Web-/API-Daten per `web_extract`, speichere sie nach `/sandbox` und verarbeite/erzeuge Dateien kompakt per Python (`terminal_exec` in `/sandbox` oder — bei Host-Freigabe — `execute_code`), statt große Roh-JSONs manuell im Denkprozess umzurechnen."
+    } else {
+        "- Datenverarbeitung & Visualisierung: Wenn größere API-Antworten (JSON), Dateien oder HTML-Dashboards verarbeitet werden müssen, hole/parse die Daten und erzeuge Dateien kompakt direkt in Python (`execute_code` oder `terminal_exec` mit `$HERMES_SANDBOX_DIR`), statt große Roh-JSONs im Chat-Kontext zu lesen oder Werte im Denkprozess manuell umzurechnen."
+    };
     let live_host_rule = "- **Berechtigungs-Feedback-Schleife & Live-PC-Zugriff statt blinder Workarounds:** Wenn eine Aufgabe echten Host-Zugriff benötigt (z. B. Host-Apps, Systemdienste, Hardware-/GPU-Tools, Netzwerk-Diagnose oder Pfade außerhalb der Sandbox) oder **irgendein Tool durch Berechtigungen, Sandbox, `Fail-Closed`, gesperrte Pfade oder deaktivierte Toolsets blockiert wird**: **probiere KEINE stillen Workarounds, Umgehungen über andere Tools (insbesondere kein Ausweichen auf `execute_code`/`subprocess`) oder wiederholte Fehlversuche**! Halte stattdessen sofort an, erkläre knapp den Grund und **frage zuerst den Nutzer nach der passenden Berechtigung** (z. B. **`⚡ Live-PC` in der Chat-Leiste freischalten**, `execution_target: \"live_host\"` nutzen oder Arbeitsverzeichnis/Einstellung anpassen) bzw. schlage ihm zuerst sichere Alternativen zur Auswahl vor.";
     format!(
         "\n\n# Laufzeitumgebung & Arbeitsweise\n\
@@ -1130,10 +1162,12 @@ pub fn format_runtime_os_block_with_sandbox(
         - Betriebssystem: {os_label} | Home: `{home}` | Arbeitsverzeichnis: `{cwd}` | Scratch-Verzeichnis: `{scratch}`\n\
         {shell_line}\n\
         {sandbox_scope_line}\n\
+        {offline_net_line}\
+        {tool_runtime_line}\n\
         - **Chat-Anhänge in der Sandbox:** In den Chat gezogene Dateien, Skripte und Bilder stehen pro Session isoliert & schreibgeschützt bereit — in Container-/bwrap-Sandboxes unter `/attachments/<dateiname>` (Env `$HERMES_ATTACHMENTS_DIR`) sowie per `fs_read(\"/attachments/<dateiname>\")`, `fs_list(\"/attachments\")` und `execute_code` (`HERMES_ATTACHMENTS_DIR`). Geänderte Dateien/Test-Outputs immer in `/sandbox` (Env `$HERMES_SANDBOX_DIR`, persistent & direkt vorschau-/übernahmefähig) oder `/tmp` schreiben — nicht in schreibgeschützte Workspaces.\n\
         {live_host_rule}\n\
-        - Datenverarbeitung & Visualisierung: Wenn größere API-Antworten (JSON), Dateien oder HTML-Dashboards verarbeitet werden müssen, hole/parse die Daten und erzeuge Dateien kompakt direkt in Python (`execute_code`), statt große Roh-JSONs im Chat-Kontext zu lesen oder Werte im Denkprozess manuell umzurechnen.\n\
-        - Parallele Tool-Aufrufe: Bündele unabhängige `fs_read`-, `web_search`- oder `web_extract`-Aufrufe in einem Turn. Interaktive HTML-Dashboards neben `desktop_preview` optional per `::preview{{file=\"<pfad>\"}}` in eigener Zeile direkt im Chat einbetten.\n\
+        {data_vis_line}\n\
+        - Parallele Tool-Aufrufe: Bündele unabhängige `fs_read`-, `web_search`- oder `web_extract`-Aufrufe in einem Turn.\n\
         - Autonomes Durchhaltevermögen: Führe zusammenhängende, sichere Tool-Schritte innerhalb der Sandbox-Grenzen vollständig bis zum verifizierten Ergebnis aus, statt nach einzelnen Zwischenschritten anzuhalten."
     )
 }
@@ -1494,6 +1528,94 @@ mod tests {
             !block.contains("immer in `/workspace` oder `/tmp`"),
             "Stale /workspace attachment write hint must be removed: {block}"
         );
+        assert!(
+            block.contains("Container-Netzwerk (strikt offline)") && block.contains("web_extract"),
+            "Offline container block must explain --network=none and web_extract bridge: {block}"
+        );
+        assert!(
+            block.contains("Tool-Laufzeiten, virtuelle Pfade & Vorschau")
+                && block.contains("/skills/...")
+                && block.contains("execute_code` läuft im lokalen Host-Python-Kernel")
+                && block.contains("::preview{file=\"/sandbox/<datei>.html\""),
+            "Runtime block must explain virtual paths, execute_code host runtime, and ::preview: {block}"
+        );
+
+        // Audit M6: OS backend directs terminal_exec to $HERMES_SANDBOX_DIR (not literal /sandbox)
+        // and Linux/macOS container backends accurately report offline isolation + frozen-prompt invalidation.
+        let os_win = format_runtime_os_block_with_sandbox(
+            "windows",
+            "x86_64",
+            "Donnerstag, 10.12.2026",
+            r"C:\Users\test",
+            r"C:\AI\Proj",
+            r"C:\scratch",
+            "os",
+            "project",
+        );
+        assert!(
+            os_win.contains("$HERMES_SANDBOX_DIR") && !os_win.contains("Container-Netzwerk (strikt offline)"),
+            "OS backend must use $HERMES_SANDBOX_DIR and omit offline container notice: {os_win}"
+        );
+        let linux_docker = format_runtime_os_block_with_sandbox(
+            "linux",
+            "x86_64",
+            "Donnerstag, 10.12.2026",
+            "/home/test",
+            "/home/test/proj",
+            "/home/test/.hermes/scratch",
+            "docker",
+            "project",
+        );
+        let linux_os = format_runtime_os_block_with_sandbox(
+            "linux",
+            "x86_64",
+            "Donnerstag, 10.12.2026",
+            "/home/test",
+            "/home/test/proj",
+            "/home/test/.hermes/scratch",
+            "os",
+            "project",
+        );
+        assert!(linux_docker.contains("terminal_exec-Sandbox: Linux-Container"));
+        assert!(linux_docker.contains("Container-Netzwerk (strikt offline)"));
+        assert!(crate::turn_loop::is_frozen_system_prompt_compatible(&linux_docker, "linux", "docker"));
+        assert!(!crate::turn_loop::is_frozen_system_prompt_compatible(&linux_os, "linux", "docker"));
+        assert!(!crate::turn_loop::is_frozen_system_prompt_compatible(&linux_docker, "linux", "os"));
+        assert!(crate::turn_loop::is_frozen_system_prompt_compatible(&linux_os, "linux", "os"));
+        // Pre-v0.5.16 Windows Docker frozen prompt lacking offline notice must be invalidated
+        let legacy_win_docker = "Betriebssystem: Windows (x86_64) | terminal_exec-Sandbox: Linux-Container (docker, /bin/sh)";
+        assert!(!crate::turn_loop::is_frozen_system_prompt_compatible(legacy_win_docker, "windows", "docker"));
+
+        // Audit F5: Windows wsl_bwrap <-> docker cross-invalidation + alias normalization (`wsl-bwrap`, `bubblewrap`)
+        let win_wsl = format_runtime_os_block_with_sandbox(
+            "windows",
+            "x86_64",
+            "Donnerstag, 10.12.2026",
+            r"C:\Users\test",
+            r"C:\AI\Proj",
+            r"C:\scratch",
+            "wsl-bwrap",
+            "project",
+        );
+        assert!(win_wsl.contains("WSL2 Bubblewrap") && win_wsl.contains("Container-Netzwerk (strikt offline)"));
+        assert!(crate::turn_loop::is_frozen_system_prompt_compatible(&win_wsl, "windows", "wsl_bwrap"));
+        assert!(crate::turn_loop::is_frozen_system_prompt_compatible(&win_wsl, "windows", "wsl-bwrap"));
+        assert!(!crate::turn_loop::is_frozen_system_prompt_compatible(&win_wsl, "windows", "docker"));
+        assert!(!crate::turn_loop::is_frozen_system_prompt_compatible(&block, "windows", "wsl_bwrap"));
+        let linux_bwrap = format_runtime_os_block_with_sandbox(
+            "linux",
+            "x86_64",
+            "Donnerstag, 10.12.2026",
+            "/home/test",
+            "/home/test/proj",
+            "/home/test/.hermes/scratch",
+            "bubblewrap",
+            "project",
+        );
+        assert!(linux_bwrap.contains("terminal_exec-Sandbox: Bubblewrap") && linux_bwrap.contains("Container-Netzwerk (strikt offline)"));
+        assert!(crate::turn_loop::is_frozen_system_prompt_compatible(&linux_bwrap, "linux", "bwrap"));
+        assert!(crate::turn_loop::is_frozen_system_prompt_compatible(&linux_bwrap, "linux", "bubblewrap"));
+        assert!(!crate::turn_loop::is_frozen_system_prompt_compatible(&linux_bwrap, "linux", "docker"));
 
         let tmp = std::env::temp_dir().join(format!(
             "hermes_prompt_dedup_{}",

@@ -274,7 +274,7 @@ pub fn resolve_mentions_block_with_options(
                     format!(
                         "### @file:{raw_path}\n[Blockiert durch Guardrails (permissions.blocked_paths): {raw_path}]\n"
                     )
-                } else if let Err(reason) = guardrails.read_allowed(&resolved_str) {
+                } else if let Err(reason) = guardrails.read_allowed_host(&resolved_str) {
                     format!(
                         "### @file:{raw_path}\n[Blockiert durch Sandbox ({reason}): {raw_path}]\n"
                     )
@@ -381,7 +381,7 @@ pub async fn resolve_mentions_async(
                     format!(
                         "### @file:{raw_path}\n[Blockiert durch Guardrails (permissions.blocked_paths): {raw_path}]\n"
                     )
-                } else if let Err(reason) = guardrails.read_allowed(&resolved_str) {
+                } else if let Err(reason) = guardrails.read_allowed_host(&resolved_str) {
                     format!(
                         "### @file:{raw_path}\n[Blockiert durch Sandbox ({reason}): {raw_path}]\n"
                     )

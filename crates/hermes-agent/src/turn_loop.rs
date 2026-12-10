@@ -293,25 +293,45 @@ pub(crate) fn is_frozen_system_prompt_compatible(
     target_os: &str,
     sandbox_backend: &str,
 ) -> bool {
+    let backend_raw = sandbox_backend.trim().to_ascii_lowercase();
+    let backend_norm = match backend_raw.as_str() {
+        "wsl-bwrap" | "wsl_bwrap" => "wsl_bwrap",
+        "bubblewrap" | "bwrap" => "bwrap",
+        other => other,
+    };
     if !target_os.eq_ignore_ascii_case("windows") {
-        return true;
-    }
-    match sandbox_backend.trim().to_ascii_lowercase().as_str() {
-        "wsl_bwrap" => {
-            if frozen.contains("Windows PowerShell (UTF-8)") && !frozen.contains("WSL2 Bubblewrap") {
-                return false;
+        // Audit M6 + F5: Auch auf Linux/macOS bei Wechsel zwischen Host-`os` und Container-/`bwrap`-Sandbox
+        // den eingefrorenen System-Prompt erneuern, damit Offline-Netzwerk & Sandbox-Hinweise stimmen.
+        return match backend_norm {
+            "docker" | "podman" => {
+                frozen.contains("terminal_exec-Sandbox: Linux-Container")
+                    && frozen.contains("Container-Netzwerk (strikt offline)")
             }
-            true
+            "bwrap" => {
+                frozen.contains("terminal_exec-Sandbox: Bubblewrap")
+                    && frozen.contains("Container-Netzwerk (strikt offline)")
+            }
+            "os" | "" => {
+                !frozen.contains("terminal_exec-Sandbox: Linux-Container")
+                    && !frozen.contains("terminal_exec-Sandbox: Bubblewrap")
+                    && !frozen.contains("Container-Netzwerk (strikt offline)")
+            }
+            _ => true,
+        };
+    }
+    match backend_norm {
+        "wsl_bwrap" => {
+            frozen.contains("WSL2 Bubblewrap")
+                && frozen.contains("Container-Netzwerk (strikt offline)")
         }
         "docker" | "podman" => {
-            if frozen.contains("Windows PowerShell (UTF-8)") && !frozen.contains("Linux-Container") {
-                return false;
-            }
-            true
+            frozen.contains("terminal_exec-Sandbox: Linux-Container")
+                && frozen.contains("Container-Netzwerk (strikt offline)")
         }
         "os" | "" => {
             !frozen.contains("WSL2 Bubblewrap (Linux /bin/bash)")
                 && !frozen.contains("terminal_exec-Sandbox: Linux-Container")
+                && !frozen.contains("Container-Netzwerk (strikt offline)")
         }
         _ => true,
     }

@@ -160,8 +160,10 @@ pub fn search_files_with_guardrails(
 ) -> Result<String> {
     let trimmed = opts.path.trim();
     let target_for_guard = if trimmed.is_empty() { "." } else { trimmed };
+    // Audit F4: Strikte Host-Pfad-Prüfung (verhindert virtuelle Präfix-Reinterpretation,
+    // z. B. wenn `project_dir == "/shared"` oder ein Caller rohes `"/sandbox/..."` übergibt).
     guard
-        .read_allowed(target_for_guard)
+        .read_allowed_host(target_for_guard)
         .map_err(|e| anyhow!("{e}"))?;
 
     let resolved_base: std::path::PathBuf = if !target_for_guard.is_empty()
@@ -206,7 +208,7 @@ fn search_files_mode(
             continue;
         }
         let p = entry.path();
-        if guard.read_allowed(&p.to_string_lossy()).is_err() {
+        if guard.read_allowed_host(&p.to_string_lossy()).is_err() {
             continue;
         }
         // Junk-Verzeichnisse überspringen
@@ -278,7 +280,7 @@ fn search_content_mode(
             continue;
         }
         let p = entry.path();
-        if guard.read_allowed(&p.to_string_lossy()).is_err() {
+        if guard.read_allowed_host(&p.to_string_lossy()).is_err() {
             continue;
         }
         let rel = p.strip_prefix(base).unwrap_or(p);
@@ -565,8 +567,9 @@ pub fn patch_file_with_guardrails(
     guard: &crate::guardrails::GuardrailConfig,
 ) -> Result<String> {
     let trimmed = path.trim();
+    // Audit F4: Strikte Host-Pfad-Prüfung ohne erneute virtuelle Präfix-Interpretation.
     guard
-        .write_allowed(trimmed)
+        .write_allowed_host(trimmed)
         .map_err(|e| anyhow!("{e}"))?;
     let resolved: std::path::PathBuf = if !trimmed.is_empty()
         && !Path::new(trimmed).is_absolute()
@@ -911,6 +914,29 @@ mod tests {
         )
         .unwrap_err();
         assert!(blocked_err.to_string().contains("gesperrt"), "{blocked_err}");
+
+        // Audit F4: Host-only validation rejects unresolved virtual prefixes like '/sandbox/x'
+        let sb_dir = root.join("sess_sb");
+        std::fs::create_dir_all(&sb_dir).unwrap();
+        let guard_sb = guard.clone().with_session_sandbox_dir(sb_dir.to_str());
+        assert!(
+            search_files_with_guardrails(
+                &SearchOptions {
+                    pattern: "*".into(),
+                    target: "files",
+                    path: "/sandbox".into(),
+                    file_glob: None,
+                    limit: 10,
+                },
+                &guard_sb,
+            )
+            .is_err(),
+            "Audit F4: search_files_with_guardrails must not treat literal '/sandbox' as virtual path"
+        );
+        assert!(
+            patch_file_with_guardrails("/sandbox/evil.txt", "a", "b", false, &guard_sb).is_err(),
+            "Audit F4: patch_file_with_guardrails must not treat literal '/sandbox/evil.txt' as virtual path"
+        );
 
         let escape_err = search_files_with_guardrails(
             &SearchOptions {

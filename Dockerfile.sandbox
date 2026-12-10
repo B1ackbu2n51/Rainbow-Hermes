@@ -32,6 +32,7 @@ RUN apk add --no-cache \
         sqlite \
         tar \
         tree \
+        tzdata \
         unzip \
     && git config --system safe.directory '*' \
     && mkdir -p /workspace \

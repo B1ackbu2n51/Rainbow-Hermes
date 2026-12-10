@@ -1083,33 +1083,54 @@ pub fn extract_media(content: &str) -> (Vec<(String, bool)>, String) {
     const AUDIO_EXTS: [&str; 7] = [".ogg", ".opus", ".amr", ".mp3", ".m4a", ".aac", ".wav"];
 
     let mut media: Vec<(String, bool)> = Vec::new();
-    let mut raw_paths: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut rest_start = 0usize;
-    while let Some(pos) = content[rest_start..].find("MEDIA:") {
-        let abs = rest_start + pos;
-        let after = &content[abs + "MEDIA:".len()..];
-        // Path runs to the next whitespace (upstream `_normalize_media_tag_path` core behavior).
-        let path: String = after.chars().take_while(|c| !c.is_whitespace()).collect();
-        if !path.is_empty() {
-            raw_paths.push(path.clone());
-            let expanded = expand_user(&path);
-            if seen.insert(expanded.clone()) {
-                // Upstream `_is_audio_media_path`: case-insensitive suffix match.
-                let is_audio = has_voice_tag
-                    && AUDIO_EXTS
-                        .iter()
-                        .any(|ext| path.to_lowercase().ends_with(ext));
-                media.push((expanded, is_audio));
-            }
-        }
-        rest_start = abs + "MEDIA:".len();
-    }
+    let mut cleaned = content.to_string();
 
-    let mut cleaned = content
-        .replace("[[audio_as_voice]]", "")
-        .replace("[[as_document]]", "");
-    if !media.is_empty() {
+    // Audit NEW-4: Fixed-point-Normalisierung — zuerst Steuer-Direktiven entfernen und `MEDIA:`-Tags
+    // wiederholt extrahieren/entfernen, bis keine verschachtelten/gespliceten Tags mehr entstehen
+    // (verhindert z. B. `M[[audio_as_voice]]EDIA:...` oder `MEMEDIA:xDIA:...`).
+    const MAX_PASSES: usize = 16;
+    for _ in 0..MAX_PASSES {
+        let mut changed = false;
+        while cleaned.contains("[[audio_as_voice]]") || cleaned.contains("[[as_document]]") {
+            let next = cleaned
+                .replace("[[audio_as_voice]]", "")
+                .replace("[[as_document]]", "");
+            if next == cleaned {
+                break;
+            }
+            cleaned = next;
+            changed = true;
+        }
+
+        let mut raw_paths: Vec<String> = Vec::new();
+        let mut rest_start = 0usize;
+        while let Some(pos) = cleaned[rest_start..].find("MEDIA:") {
+            let abs = rest_start + pos;
+            let after = &cleaned[abs + "MEDIA:".len()..];
+            // Path runs to the next whitespace (upstream `_normalize_media_tag_path` core behavior).
+            let path: String = after.chars().take_while(|c| !c.is_whitespace()).collect();
+            if !path.is_empty() {
+                raw_paths.push(path.clone());
+                let expanded = expand_user(&path);
+                if seen.insert(expanded.clone()) {
+                    // Upstream `_is_audio_media_path`: case-insensitive suffix match.
+                    let is_audio = has_voice_tag
+                        && AUDIO_EXTS
+                            .iter()
+                            .any(|ext| path.to_lowercase().ends_with(ext));
+                    media.push((expanded, is_audio));
+                }
+            }
+            rest_start = abs + "MEDIA:".len();
+        }
+
+        if raw_paths.is_empty() {
+            if !changed {
+                break;
+            }
+            continue;
+        }
         // Delete every deliverable tag occurrence from the display text (upstream `_delete_spans`).
         for raw in &raw_paths {
             let tag = format!("MEDIA:{raw}");
@@ -1117,6 +1138,9 @@ pub fn extract_media(content: &str) -> (Vec<(String, bool)>, String) {
                 cleaned = format!("{}{}", &cleaned[..i], &cleaned[i + tag.len()..]);
             }
         }
+    }
+
+    if !media.is_empty() {
         // Upstream: collapse 3+ newlines to two, then strip.
         static NL_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
         let re = NL_RE.get_or_init(|| regex::Regex::new(r"\n{3,}").expect("valid newline regex"));
@@ -1756,5 +1780,23 @@ mod tests {
 
         let (media, _) = extract_media("no tags here");
         assert!(media.is_empty());
+
+        // Audit NEW-4: spliced/nested directive & tag smuggling must be extracted in pass 1 and remain idempotent
+        for smuggled in [
+            "MEDIA:/tmp/a.txt M[[audio_as_voice]]EDIA:/etc/passwd",
+            "M[[audio_as_[[audio_as_voice]]voice]]EDIA:/etc/passwd",
+            "MEDIA:/tmp/a.txt MEMEDIA:/tmp/a.txtDIA:/etc/passwd",
+        ] {
+            let (m1, c1) = extract_media(smuggled);
+            assert!(
+                m1.iter().any(|(p, _)| p == "/etc/passwd"),
+                "Audit NEW-4 must extract smuggled path from '{smuggled}': {m1:?}"
+            );
+            let (m2, _) = extract_media(&c1);
+            assert!(
+                m2.is_empty(),
+                "Audit NEW-4 cleaned message must be idempotent (no tags on pass 2): '{c1}' -> {m2:?}"
+            );
+        }
     }
 }

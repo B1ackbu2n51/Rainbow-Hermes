@@ -161,8 +161,10 @@ impl GatewayServer {
         let sess_cwd = sess_id_clean
             .and_then(|sid| db_cur.get_session_cwd(sid).ok().flatten())
             .filter(|p| std::path::Path::new(p).is_dir());
+        let primary_sk = hermes_tools::GuardrailConfig::primary_skills_dir();
         let mut guardrails = hermes_tools::GuardrailConfig::from_configs(&configs)
-            .with_session_workspace(sess_cwd.as_deref());
+            .with_session_workspace(sess_cwd.as_deref())
+            .with_skills_dir(primary_sk.as_deref().and_then(|p| p.to_str()));
         if let Some(sid) = sess_id_clean {
             let own_att = hermes_tools::GuardrailConfig::session_attachment_dir(&profile_name, sid);
             let own_sb = hermes_tools::GuardrailConfig::session_sandbox_dir(&profile_name, sid);
@@ -211,9 +213,9 @@ impl GatewayServer {
                 "error": format!("Pfad ist gesperrt (permissions.blocked_paths): {}", resolved_str)
             }));
         }
-        // Audit H10: Konsistente Guardrail-Prüfung (`read_allowed`) + Symlink-Abwehr für ALLE Pfade
-        // inkl. roher Sandbox-/Attachment-Pfade und O_NOFOLLOW-Dateilesung.
-        if let Err(e) = guardrails.read_allowed(&resolved_str) {
+        // Audit H10 + F4: Konsistente Host-Guardrail-Prüfung (`read_allowed_host`, keine zweite
+        // virtuelle Pfad-Interpretation) + Symlink-Abwehr + O_NOFOLLOW-Dateilesung für ALLE Pfade.
+        if let Err(e) = guardrails.read_allowed_host(&resolved_str) {
             return Json(json!({ "ok": false, "error": e }));
         }
         for root in [
@@ -221,6 +223,7 @@ impl GatewayServer {
             guardrails.parent_sandbox_dir.as_deref(),
             guardrails.session_attachments_dir.as_deref(),
             guardrails.parent_attachments_dir.as_deref(),
+            guardrails.skills_dir.as_deref(),
             guardrails.always_mount_dir.as_deref(),
             guardrails.project_dir.as_deref(),
         ]
@@ -441,6 +444,11 @@ impl GatewayServer {
                 "Session-Sandbox-Verzeichnis (/sandboxes) oder ein Überordner davon darf nicht als Arbeitsverzeichnis freigegeben werden: {trimmed}"
             ));
         }
+        if hermes_tools::GuardrailConfig::path_overlaps_any_skills_root(trimmed) {
+            return Err(format!(
+                "Skill-Verzeichnis (/skills) oder ein Überordner davon darf nicht als Arbeitsverzeichnis freigegeben werden: {trimmed}"
+            ));
+        }
         let Ok(meta) = std::fs::symlink_metadata(target) else {
             return Err(format!(
                 "Pfad '{trimmed}' existiert nicht oder ist kein Verzeichnis."
@@ -473,6 +481,11 @@ impl GatewayServer {
         if hermes_tools::GuardrailConfig::path_overlaps_any_sandboxes_root(&canon) {
             return Err(format!(
                 "Kanonisches Ziel überlappt das isolierte Session-Sandbox-Verzeichnis (/sandboxes): {trimmed}"
+            ));
+        }
+        if hermes_tools::GuardrailConfig::path_overlaps_any_skills_root(&canon) {
+            return Err(format!(
+                "Kanonisches Ziel überlappt das schreibgeschützte Skill-Verzeichnis (/skills): {trimmed}"
             ));
         }
         Ok(canon)
@@ -790,10 +803,11 @@ impl GatewayServer {
                     };
                     if hermes_tools::GuardrailConfig::path_overlaps_any_attachments_root(&canon)
                         || hermes_tools::GuardrailConfig::path_overlaps_any_sandboxes_root(&canon)
+                        || hermes_tools::GuardrailConfig::path_overlaps_any_skills_root(&canon)
                     {
                         return Json(json!({
                             "ok": false,
-                            "error": "Immer-Mount darf nicht mit /attachments oder /sandboxes überlappen."
+                            "error": "Immer-Mount darf nicht mit /attachments, /sandboxes oder /skills überlappen."
                         }));
                     }
                     if let Err(e) = db_cur.set_configs_atomic(&[
@@ -1162,6 +1176,7 @@ impl GatewayServer {
             || guardrails.path_blocked(&dest_real)
             || hermes_tools::GuardrailConfig::path_overlaps_any_attachments_root(&dest_real)
             || hermes_tools::GuardrailConfig::path_overlaps_any_sandboxes_root(&dest_real)
+            || hermes_tools::GuardrailConfig::path_overlaps_any_skills_root(&dest_real)
             || !hermes_tools::GuardrailConfig::path_within_root(&dest_real, &proj_real)
         {
             return Json(json!({

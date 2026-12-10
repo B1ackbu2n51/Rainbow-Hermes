@@ -494,7 +494,8 @@ pub fn decode_data_url(url: &str) -> Result<Vec<u8>, String> {
 
 pub(crate) fn read_file_bounded(path: &std::path::Path, limit: u64) -> std::io::Result<(Vec<u8>, bool)> {
     use std::io::Read;
-    let file = std::fs::File::open(path)?;
+    // Audit NEW-2: `O_NOFOLLOW` + Regular-File-Check gegen Symlink-TOCTOU & FIFO-Hang.
+    let file = crate::file_ops::open_file_read_no_symlink(path)?;
     let mut buf = Vec::new();
     file.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
     let exceeded = (buf.len() as u64) > limit;
