@@ -237,7 +237,7 @@
                         { key: 'agent.api_max_retries', label: 'API-Wiederholungsversuche', hint: 'Wiederholungsversuche bei Verbindungsfehlern.', type: 'number', def: '3' }
                     ]},
                     { id: 'tools', title: 'Tool-Zugriff & Enforcement', fields: [
-                        { key: 'toolsets', label: 'Aktivierte Toolsets', hint: 'Aktivierte Werkzeuggruppen.', type: 'text', def: 'core, filesystem, terminal, web, git' },
+                        { key: 'toolsets', label: 'Aktivierte Toolsets (Legacy-Override)', hint: 'Leer lassen — Einzelschalter & Presets unter Command Center → Fähigkeiten → Toolsets steuern die aktiven Werkzeuggruppen. Nur bei Bedarf als kommaseparierte Legacy-Liste setzen.', type: 'text', def: '' },
                         { key: 'skills.auto_preload', label: 'Automatische Skill-Vorauswahl (Auto-Preload)', hint: 'Wählt passende Skills anhand von Prompt & Projektpfad automatisch vor dem ersten Modell-Aufruf aus und lädt sie kompakt vor (KV-Cache-schonend).', type: 'boolean', def: true },
                         { key: 'skills.auto_preload_max', label: 'Max. vorgeladene Skills pro Turn', hint: 'Obergrenze automatisch vorgeladener Skills pro Nachricht (0–8, Standard: 3).', type: 'number', min: '0', max: '8', def: '3' }
                     ]},

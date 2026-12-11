@@ -139,6 +139,7 @@ impl GatewayServer {
                 .is_some_and(|v| v == "true");
 
         let schema_stats = hermes_agent::AgentLoop::estimate_toolset_schema_stats();
+        let memory_globally_enabled = hermes_agent::AgentLoop::is_memory_globally_enabled(&configs);
         let mut toolsets_map = serde_json::Map::new();
         let mut catalog = Vec::with_capacity(specs.len());
         let mut active_schema_tokens: usize = 0;
@@ -151,11 +152,17 @@ impl GatewayServer {
             toolsets_map.insert((*id).to_string(), Value::Bool(en));
             let (stat_tools, stat_bytes, stat_tokens) =
                 schema_stats.get(id).copied().unwrap_or((tools.len(), 0, 0));
-            if en && !tools.is_empty() {
+            let effectively_active = en && (*id != "memory" || memory_globally_enabled);
+            if effectively_active && !tools.is_empty() {
                 active_schema_tokens += stat_tokens;
                 total_active_tools += stat_tools;
             }
             let opt_in = hermes_tools::toolsets::OPT_IN_TOOLSETS.contains(id);
+            let (mut status, mut status_note) = Self::toolset_runtime_status(id);
+            if *id == "memory" && !memory_globally_enabled {
+                status = "requires-config";
+                status_note = "Hinweis: memory.memory_enabled ist in den Einstellungen deaktiviert (blockiert das Memory-Tool trotz aktivem Schalter)";
+            }
             catalog.push(json!({
                 "id": id,
                 "label": label,
@@ -168,8 +175,8 @@ impl GatewayServer {
                 "estimated_tokens": stat_tokens,
                 "opt_in": opt_in,
                 "is_alias": tools.is_empty(),
-                "status": Self::toolset_runtime_status(id).0,
-                "status_note": Self::toolset_runtime_status(id).1,
+                "status": status,
+                "status_note": status_note,
             }));
         }
 
@@ -260,34 +267,70 @@ impl GatewayServer {
         }))
     }
 
+    pub(crate) fn is_known_toolset_toggle_id(id: &str) -> bool {
+        hermes_tools::toolsets::MANAGED_PRESET_TOOLSET_IDS.contains(&id)
+            || matches!(id, "developer" | "timeline" | "mcp")
+    }
+
     pub(super) async fn toolsets_toggle_handler(
         State(state): State<AppState>,
         Json(payload): Json<ToolsetTogglePayload>,
-    ) -> Json<serde_json::Value> {
-        let key = format!("toolset.{}", payload.id);
+    ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+        use axum::http::StatusCode;
+
+        let id = payload.id.trim().to_ascii_lowercase();
+        if !Self::is_known_toolset_toggle_id(&id) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "success": false,
+                    "error": format!("Unbekannte oder ungültige Toolset-ID '{}'", payload.id.trim()),
+                })),
+            );
+        }
+        let key = format!("toolset.{id}");
         let val = if payload.enabled { "true" } else { "false" };
-        let _ = state.db.set_config(&key, val);
+        let db = state.db.current();
+        if let Err(e) = db.set_config(&key, val) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "success": false,
+                    "id": id,
+                    "enabled": payload.enabled,
+                    "error": format!("Toolset konnte nicht gespeichert werden: {e}"),
+                })),
+            );
+        }
         let _ = state.event_bus.send(
             json!({
                 "type": "toolsets_updated",
-                "id": payload.id,
+                "id": id,
                 "enabled": payload.enabled,
                 "timestamp": chrono::Utc::now().to_rfc3339()
             })
             .to_string(),
         );
-        Json(json!({ "success": true, "id": payload.id, "enabled": payload.enabled }))
+        (
+            StatusCode::OK,
+            Json(json!({ "success": true, "id": id, "enabled": payload.enabled })),
+        )
     }
 
     pub(super) async fn toolsets_preset_handler(
         State(state): State<AppState>,
         Json(payload): Json<ToolsetPresetPayload>,
-    ) -> Json<serde_json::Value> {
+    ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+        use axum::http::StatusCode;
+
         let Some(preset) = hermes_tools::toolsets::find_toolset_preset(&payload.preset) else {
-            return Json(json!({
-                "success": false,
-                "error": format!("Unbekanntes Toolset-Preset '{}'", payload.preset),
-            }));
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "success": false,
+                    "error": format!("Unbekanntes Toolset-Preset '{}'", payload.preset),
+                })),
+            );
         };
         let mut pairs: Vec<(String, String)> = Vec::with_capacity(
             hermes_tools::toolsets::MANAGED_PRESET_TOOLSET_IDS.len() + 1,
@@ -307,11 +350,16 @@ impl GatewayServer {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        if let Err(e) = db.set_configs_atomic(&pair_refs) {
-            return Json(json!({
-                "success": false,
-                "error": format!("Preset konnte nicht gespeichert werden: {e}"),
-            }));
+        // Alle verwalteten toolset.*-Schalter setzen und einen ggf. veralteten Legacy-Key `toolsets`
+        // in derselben atomaren SQLite-Transaktion entfernen.
+        if let Err(e) = db.set_configs_and_delete_atomic(&pair_refs, &["toolsets"]) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "success": false,
+                    "error": format!("Preset konnte nicht gespeichert werden: {e}"),
+                })),
+            );
         }
         let _ = db.record_audit_event(
             None,
@@ -342,14 +390,17 @@ impl GatewayServer {
                 est_tokens += *toks;
             }
         }
-        Json(json!({
-            "success": true,
-            "preset": preset.id,
-            "label": preset.label,
-            "enabled_toolsets": preset.enabled,
-            "tool_count": tool_count,
-            "estimated_tokens": est_tokens,
-        }))
+        (
+            StatusCode::OK,
+            Json(json!({
+                "success": true,
+                "preset": preset.id,
+                "label": preset.label,
+                "enabled_toolsets": preset.enabled,
+                "tool_count": tool_count,
+                "estimated_tokens": est_tokens,
+            })),
+        )
     }
 
     /* ----------------------------------------------------------------------

@@ -464,6 +464,9 @@
                 if (typeof loadToolsetsConfig === 'function' && document.getElementById('toolsets-status-badge')) {
                     loadToolsetsConfig();
                 }
+                if (window.HermesCapabilities && typeof window.HermesCapabilities.syncToolsetsFromEvent === 'function') {
+                    window.HermesCapabilities.syncToolsetsFromEvent(data);
+                }
                 if (window.HermesStatusMetrics && typeof window.HermesStatusMetrics.refreshApprovalStatus === 'function') {
                     window.HermesStatusMetrics.refreshApprovalStatus();
                 }

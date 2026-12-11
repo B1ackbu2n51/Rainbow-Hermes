@@ -71,10 +71,21 @@ impl StateDb {
     /// Schreibt mehrere Konfigurationswerte atomar in einer einzigen `BEGIN IMMEDIATE`-Transaktion
     /// (verhindert Teilzustände und Cross-Profile-Drifts bei Multi-Key-Updates wie Toolset-Presets).
     pub fn set_configs_atomic(&self, pairs: &[(&str, &str)]) -> Result<()> {
-        if pairs.is_empty() {
+        self.set_configs_and_delete_atomic(pairs, &[])
+    }
+
+    /// Schreibt `pairs` und löscht `delete_keys` atomar in einer einzigen `BEGIN IMMEDIATE`-Transaktion.
+    pub fn set_configs_and_delete_atomic(
+        &self,
+        pairs: &[(&str, &str)],
+        delete_keys: &[&str],
+    ) -> Result<()> {
+        if pairs.is_empty() && delete_keys.is_empty() {
             return Ok(());
         }
-        let encrypt_enabled = {
+        let encrypt_enabled = if pairs.is_empty() {
+            false
+        } else {
             let conn = self.read_conn();
             secrets::dpapi_supported() && Self::is_encrypt_secrets_enabled_locked(&conn)
         };
@@ -95,12 +106,20 @@ impl StateDb {
             let conn = self.conn.lock();
             conn.execute_batch("BEGIN IMMEDIATE")?;
             let tx_res: Result<()> = (|| {
-                let mut stmt = conn.prepare(
-                    r#"INSERT INTO configs (key, value) VALUES (?1, ?2)
-                       ON CONFLICT(key) DO UPDATE SET value = excluded.value"#,
-                )?;
-                for (key, stored) in &prepared {
-                    stmt.execute(params![key, stored])?;
+                if !prepared.is_empty() {
+                    let mut stmt = conn.prepare(
+                        r#"INSERT INTO configs (key, value) VALUES (?1, ?2)
+                           ON CONFLICT(key) DO UPDATE SET value = excluded.value"#,
+                    )?;
+                    for (key, stored) in &prepared {
+                        stmt.execute(params![key, stored])?;
+                    }
+                }
+                if !delete_keys.is_empty() {
+                    let mut del_stmt = conn.prepare("DELETE FROM configs WHERE key = ?1")?;
+                    for &dk in delete_keys {
+                        del_stmt.execute(params![dk])?;
+                    }
                 }
                 Ok(())
             })();
@@ -373,8 +392,10 @@ impl StateDb {
             }
         }
         if let Some(raw) = map.get("toolsets") {
+            // Nur fehlende `toolset.*`-Keys aus der Legacy-Allowlist ergänzen;
+            // explizit gespeicherte `toolset.<id>`-Einzelschalter gewinnen IMMER.
             for (k, v) in Self::expand_toolsets(raw) {
-                map.insert(k, v);
+                map.entry(k).or_insert(v);
             }
         }
     }
@@ -448,7 +469,7 @@ impl StateDb {
                 }
             }
         }
-        if key == "toolsets" {
+        if key == "toolsets" && value.split(',').any(|s| !s.trim().is_empty()) {
             for (k, v) in Self::expand_toolsets(value) {
                 push_unique(&k, v);
             }

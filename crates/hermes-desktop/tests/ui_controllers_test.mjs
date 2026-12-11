@@ -4916,4 +4916,377 @@ function loadController(ctx, filename) {
     assert.match(panelsSrc, /\/api\/artifacts\/sandbox-files/);
 }
 
+// ============================================================================
+// v0.5.20: Toolset Toggle Race-Protection, Serialized Queue, Error Rollback,
+//          Preset->Toggle Ordering, Epoch Guard, WS Sync & Settings Legacy Safety
+// ============================================================================
+await (async () => {
+    const toggleCalls = [];
+    const presetCalls = [];
+    const resolvers = [];
+    const getResolvers = [];
+    const notices = [];
+    let deferGets = false;
+    let catalogGetCount = 0;
+
+    let serverState = { git: true, web: true, kanban: false };
+    const makeCatalog = () => [
+        { id: 'git', label: 'Git', category: 'Dev', description: 'Git tools', enabled: serverState.git, tools: ['git_status'], tool_count: 1, estimated_tokens: 120, status: 'rust-native' },
+        { id: 'web', label: 'Web', category: 'Web', description: 'Web tools', enabled: serverState.web, tools: ['web_search'], tool_count: 1, estimated_tokens: 180, status: 'rust-native' },
+        { id: 'kanban', label: 'Kanban', category: 'Workflow', description: 'Kanban', enabled: serverState.kanban, tools: ['kanban_list'], tool_count: 1, estimated_tokens: 300, status: 'rust-native' },
+    ];
+
+    const mount = {
+        nodeType: 1,
+        isConnected: true,
+        scrollTop: 0,
+        parentElement: null,
+        innerHTML: '',
+        querySelector: () => null,
+    };
+
+    const ctx = createSandbox({
+        fetchImpl: (url, init) => {
+            const u = String(url);
+            if (u.endsWith('/api/toolsets')) {
+                catalogGetCount += 1;
+                const payload = {
+                    catalog: makeCatalog(),
+                    presets: [{ id: 'coding_lean', label: 'Coding', enabled_toolsets: ['git'], active: false, tool_count: 1, estimated_tokens: 120 }],
+                    active_schema_tokens: 300,
+                    total_active_tools: 2,
+                };
+                if (deferGets) {
+                    return new Promise((resolve) => getResolvers.push({ payload, resolve }));
+                }
+                return Promise.resolve({ ok: true, status: 200, json: async () => payload });
+            }
+            if (u.endsWith('/api/toolsets/toggle')) {
+                const body = JSON.parse(init.body);
+                toggleCalls.push(body);
+                return new Promise((resolve) => {
+                    resolvers.push({ kind: 'toggle', body, resolve });
+                });
+            }
+            if (u.endsWith('/api/toolsets/preset')) {
+                const body = JSON.parse(init.body);
+                presetCalls.push(body);
+                return new Promise((resolve) => {
+                    resolvers.push({ kind: 'preset', body, resolve });
+                });
+            }
+            return Promise.resolve({ ok: true, status: 200, json: async () => ({ success: true }) });
+        },
+    });
+    ctx.sandbox.API_BASE = 'http://127.0.0.1:8808';
+    ctx.sandbox.showButterbarNotice = (msg) => notices.push(msg);
+    ctx.sandbox.loadToolsetsConfig = () => {};
+    ctx.sandbox.document.getElementById = (id) => (id === 'capabilities-body' ? mount : null);
+
+    // Load real `saveToolsetEnabled` from app-panels.js to test the exact production desktop integration path!
+    const panelsSrcFull = fs.readFileSync(path.join(jsDir, 'app-panels.js'), 'utf8');
+    const saveTsMatch = panelsSrcFull.match(/async function saveToolsetEnabled\(id, enabled\) \{[\s\S]*?\n        \}/);
+    assert.ok(saveTsMatch, 'saveToolsetEnabled must exist in app-panels.js');
+    vm.runInContext(saveTsMatch[0], ctx.sandbox);
+
+    loadController(ctx, 'capabilities-panel.js');
+
+    const cap = ctx.sandbox.HermesCapabilities;
+    await cap.renderToolsetsTab(mount);
+    assert.equal(catalogGetCount, 1);
+    assert.match(mount.innerHTML, /checked data-toolset-id="git"/);
+    assert.match(mount.innerHTML, /checked data-toolset-id="web"/);
+
+    // 1) Rapid consecutive toggles (A then B) via real saveToolsetEnabled: optimistic keeps BOTH off & FIFO serializes
+    const p1 = cap.toggleToolset('git', false);
+    const p2 = cap.toggleToolset('web', false);
+    assert.doesNotMatch(mount.innerHTML, /checked data-toolset-id="git"/);
+    assert.doesNotMatch(mount.innerHTML, /checked data-toolset-id="web"/);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(toggleCalls.length, 1);
+    assert.deepEqual(toggleCalls[0], { id: 'git', enabled: false });
+
+    serverState.git = false;
+    resolvers.shift().resolve({ ok: true, status: 200, json: async () => ({ success: true, id: 'git', enabled: false }) });
+    await p1;
+    assert.doesNotMatch(mount.innerHTML, /checked data-toolset-id="git"/);
+    assert.doesNotMatch(mount.innerHTML, /checked data-toolset-id="web"/);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(toggleCalls.length, 2);
+    assert.deepEqual(toggleCalls[1], { id: 'web', enabled: false });
+
+    serverState.web = false;
+    resolvers.shift().resolve({ ok: true, status: 200, json: async () => ({ success: true, id: 'web', enabled: false }) });
+    await p2;
+
+    // 2) Server failure via real saveToolsetEnabled rolls back ONLY the failed toggle to last committed (`false`)
+    const pFail = cap.toggleToolset('kanban', true);
+    assert.match(mount.innerHTML, /checked data-toolset-id="kanban"/);
+    await new Promise((r) => setTimeout(r, 0));
+    resolvers.shift().resolve({ ok: false, status: 500, json: async () => ({ success: false, error: 'sqlite busy' }) });
+    await pFail;
+    assert.doesNotMatch(mount.innerHTML, /checked data-toolset-id="kanban"/);
+    assert.ok(notices.some((n) => n.includes('sqlite busy')));
+
+    // 3) Rapid double-click on SAME toggle (kanban false -> true [FAIL] -> false [OK]): #1 failure must NOT clobber #2
+    const pd1 = cap.toggleToolset('kanban', true);
+    const pd2 = cap.toggleToolset('kanban', false);
+    await new Promise((r) => setTimeout(r, 0));
+    resolvers.shift().resolve({ ok: false, status: 500, json: async () => ({ success: false, error: 'transient' }) });
+    await pd1;
+    await new Promise((r) => setTimeout(r, 0));
+    resolvers.shift().resolve({ ok: true, status: 200, json: async () => ({ success: true, id: 'kanban', enabled: false }) });
+    await pd2;
+    assert.doesNotMatch(mount.innerHTML, /checked data-toolset-id="kanban"/);
+
+    // 4) Rapid double-click on SAME toggle (kanban false -> true [OK] -> false [FAIL]): #2 rolls back to #1's committed `true`!
+    const pd3 = cap.toggleToolset('kanban', true);
+    const pd4 = cap.toggleToolset('kanban', false);
+    await new Promise((r) => setTimeout(r, 0));
+    serverState.kanban = true;
+    resolvers.shift().resolve({ ok: true, status: 200, json: async () => ({ success: true, id: 'kanban', enabled: true }) });
+    await pd3;
+    await new Promise((r) => setTimeout(r, 0));
+    resolvers.shift().resolve({ ok: false, status: 500, json: async () => ({ success: false, error: 'write err' }) });
+    await pd4;
+    assert.match(mount.innerHTML, /checked data-toolset-id="kanban"/);
+
+    // 5) Preset click followed immediately by toggle click: preset must NOT clobber queued toggle mid-queue!
+    const pPreset = cap.applyToolsetPreset('coding_lean');
+    const pAfterPreset = cap.toggleToolset('kanban', true);
+    assert.match(mount.innerHTML, /checked data-toolset-id="kanban"/);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(presetCalls.length, 1);
+    const getsBeforePresetResolve = catalogGetCount;
+    serverState = { git: true, web: false, kanban: false };
+    resolvers.shift().resolve({ ok: true, status: 200, json: async () => ({ success: true, preset: 'coding_lean', label: 'Coding', tool_count: 1, estimated_tokens: 120 }) });
+    await pPreset;
+    // Preset saw queued follower (toolsetsInFlight > 1), so NO mid-queue GET clobbered kanban!
+    assert.equal(catalogGetCount, getsBeforePresetResolve);
+    assert.match(mount.innerHTML, /checked data-toolset-id="kanban"/);
+    await new Promise((r) => setTimeout(r, 0));
+    serverState.kanban = true;
+    resolvers.shift().resolve({ ok: true, status: 200, json: async () => ({ success: true, id: 'kanban', enabled: true }) });
+    await pAfterPreset;
+    // After queue drains, tail resync fetches final server state (git=true, web=false, kanban=true)!
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(catalogGetCount, getsBeforePresetResolve + 1);
+    assert.match(mount.innerHTML, /checked data-toolset-id="git"/);
+    assert.doesNotMatch(mount.innerHTML, /checked data-toolset-id="web"/);
+    assert.match(mount.innerHTML, /checked data-toolset-id="kanban"/);
+
+    // 6) Stale overlapping GET started BEFORE a toggle click must NOT overwrite optimistic state when it resolves later
+    deferGets = true;
+    const pStaleGet = cap.renderToolsetsTab(mount, { silent: true });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(getResolvers.length, 1);
+    const pFastToggle = cap.toggleToolset('git', false);
+    assert.doesNotMatch(mount.innerHTML, /checked data-toolset-id="git"/);
+    // Resolve stale GET (which still had git=true) while toggle is in flight
+    const stale = getResolvers.shift();
+    stale.resolve({ ok: true, status: 200, json: async () => stale.payload });
+    await pStaleGet;
+    // Epoch guard must reject the stale GET -> git stays unchecked!
+    assert.doesNotMatch(mount.innerHTML, /checked data-toolset-id="git"/);
+    deferGets = false;
+    await new Promise((r) => setTimeout(r, 0));
+    serverState.git = false;
+    resolvers.shift().resolve({ ok: true, status: 200, json: async () => ({ success: true, id: 'git', enabled: false }) });
+    await pFastToggle;
+    await new Promise((r) => setTimeout(r, 0));
+    assert.doesNotMatch(mount.innerHTML, /checked data-toolset-id="git"/);
+
+    // 6b) renderToolsetsTab called WHILE a toggle is already in flight must NOT launch a racing pre-POST GET;
+    //     it defers cleanly until the queue drains and then syncs final post-POST server state!
+    const getsBeforeMidRender = catalogGetCount;
+    const pMidToggle = cap.toggleToolset('git', true);
+    assert.match(mount.innerHTML, /checked data-toolset-id="git"/);
+    await cap.renderToolsetsTab(mount);
+    assert.equal(catalogGetCount, getsBeforeMidRender, 'must not fire a racing GET while toolsetsInFlight > 0');
+    assert.match(mount.innerHTML, /checked data-toolset-id="git"/);
+    await new Promise((r) => setTimeout(r, 0));
+    serverState.git = true;
+    resolvers.shift().resolve({ ok: true, status: 200, json: async () => ({ success: true, id: 'git', enabled: true }) });
+    await pMidToggle;
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(catalogGetCount, getsBeforeMidRender + 1, 'deferred resync runs once after queue drains');
+    assert.match(mount.innerHTML, /checked data-toolset-id="git"/);
+    // Reset git back to false for Scenario 7 below
+    const pResetGit = cap.toggleToolset('git', false);
+    await new Promise((r) => setTimeout(r, 0));
+    serverState.git = false;
+    resolvers.shift().resolve({ ok: true, status: 200, json: async () => ({ success: true, id: 'git', enabled: false }) });
+    await pResetGit;
+
+    // 7) External WS sync: mid-flight diverging event triggers resync on drain; idle event updates UI immediately
+    const getsBeforeWs = catalogGetCount;
+    const pMid = cap.toggleToolset('web', true);
+    cap.syncToolsetsFromEvent({ type: 'toolsets_updated', id: 'git', enabled: true });
+    await new Promise((r) => setTimeout(r, 0));
+    serverState.git = true;
+    serverState.web = true;
+    resolvers.shift().resolve({ ok: true, status: 200, json: async () => ({ success: true, id: 'web', enabled: true }) });
+    await pMid;
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(catalogGetCount, getsBeforeWs + 1);
+    assert.match(mount.innerHTML, /checked data-toolset-id="git"/);
+    assert.match(mount.innerHTML, /checked data-toolset-id="web"/);
+
+    cap.syncToolsetsFromEvent({ type: 'toolsets_updated', id: 'git', enabled: false });
+    assert.doesNotMatch(mount.innerHTML, /checked data-toolset-id="git"/);
+
+    // 8) Detached mount (`isConnected: false`) does not throw or overwrite DOM during WS sync or failed rollback
+    mount.isConnected = false;
+    const htmlSnapshot = mount.innerHTML;
+    cap.syncToolsetsFromEvent({ type: 'toolsets_updated', id: 'git', enabled: true });
+    assert.equal(mount.innerHTML, htmlSnapshot);
+    const pDetachedFail = cap.toggleToolset('web', false);
+    await new Promise((r) => setTimeout(r, 0));
+    resolvers.shift().resolve({ ok: false, status: 500, json: async () => ({ success: false, error: 'offline' }) });
+    await pDetachedFail;
+    assert.equal(mount.innerHTML, htmlSnapshot);
+
+    // 9) Real runtime verification of settings-panel.js `toolsets` default === '' (no tautology regex!)
+    const setCtx = createSandbox();
+    loadController(setCtx, 'settings-panel.js');
+    const sections = setCtx.sandbox.createSettingsSections();
+    const advSec = sections.find((s) => s.id === 'advanced');
+    const toolsSub = advSec.subpages.find((sp) => sp.id === 'tools');
+    const toolsetsField = toolsSub.fields.find((f) => f.key === 'toolsets');
+    assert.ok(toolsetsField, 'advanced -> tools must contain legacy toolsets field');
+    assert.equal(toolsetsField.def, '', 'legacy toolsets default must be empty string');
+
+    // 10) Behavioral verification of REAL syncFieldDef + getFieldDef + loadSavedConfigs (focused vs unfocused
+    //     #setting-input-toolsets, zero swallowed ReferenceError!) + saveAllSettingsInCurrentView + saveConfigField
+    //     full rollback (including !hadPrevCache non-toolsets key!)
+    const cfgPosts = [];
+    let gatewayOfflineCalls = 0;
+    let nextCfgRes = { ok: true, status: 200, json: async () => ({ ok: true }) };
+    let nextGetConfigs = { 'skills.auto_preload_max': '3' };
+    const legacyInput = {
+        id: 'setting-input-toolsets',
+        type: 'text',
+        value: 'core, filesystem, terminal, web, git',
+        disabled: false,
+        getAttribute: (a) => (a === 'data-config-key' ? 'toolsets' : null),
+    };
+    const preloadInput = {
+        id: 'setting-input-skills-auto_preload_max',
+        type: 'number',
+        value: '5',
+        disabled: false,
+        getAttribute: (a) => (a === 'data-config-key' ? 'skills.auto_preload_max' : null),
+    };
+    const sandboxInput = {
+        id: 'setting-input-permissions-sandbox_mode',
+        type: 'select',
+        value: 'workspace',
+        disabled: false,
+        getAttribute: (a) => (a === 'data-config-key' ? 'permissions.sandbox_mode' : null),
+    };
+    const settingsBodyPane = {
+        querySelectorAll: () => [legacyInput, preloadInput],
+    };
+    const bulkCtx = createSandbox({
+        fetchImpl: (url, init) => {
+            const u = String(url);
+            if (u.endsWith('/api/config') && (!init || init.method !== 'POST')) {
+                return Promise.resolve({ ok: true, status: 200, json: async () => Object.assign({}, nextGetConfigs) });
+            }
+            if (u.endsWith('/api/config') && init && init.method === 'POST') {
+                cfgPosts.push(JSON.parse(init.body));
+                return Promise.resolve(nextCfgRes);
+            }
+            return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
+        },
+    });
+    bulkCtx.sandbox.API_BASE = 'http://127.0.0.1:8808';
+    bulkCtx.sandbox.THEMES = {};
+    bulkCtx.sandbox.activeSettingsSection = 'advanced';
+    bulkCtx.sandbox.activeSettingsSubpage = 'tools';
+    bulkCtx.sandbox.syncConfiguredApiModels = () => {};
+    bulkCtx.sandbox.syncParamPopoverFromConfig = () => {};
+    bulkCtx.sandbox.applyThemeMode = () => {};
+    bulkCtx.sandbox.applyTheme = () => {};
+    bulkCtx.sandbox.applySettingSideEffect = () => {};
+    bulkCtx.sandbox.applyPreset = () => {};
+    bulkCtx.sandbox.initDesktopPet = () => {};
+    bulkCtx.sandbox.renderSettingsContent = () => {};
+    bulkCtx.sandbox.refreshModelUiViews = () => {};
+    bulkCtx.sandbox.showButterbarNotice = () => {};
+    bulkCtx.sandbox.window.HermesConnectivity = {
+        markGatewayOnline: () => {},
+        markGatewayOffline: () => { gatewayOfflineCalls += 1; },
+    };
+    bulkCtx.sandbox.document.getElementById = (id) => {
+        if (id === 'settings-body-pane') return settingsBodyPane;
+        if (id === 'setting-input-toolsets') return legacyInput;
+        if (id === 'setting-input-permissions-sandbox_mode') return sandboxInput;
+        return null;
+    };
+    bulkCtx.sandbox.document.querySelector = (sel) => (sel === '[data-config-key="toolsets"]' ? legacyInput : null);
+    bulkCtx.sandbox.document.activeElement = null;
+    loadController(bulkCtx, 'settings-panel.js');
+    bulkCtx.sandbox.SETTINGS_SECTIONS = bulkCtx.sandbox.createSettingsSections();
+
+    const getDefFn = panelsSrcFull.match(/function getFieldDef\(key\) \{[\s\S]*?\n        \}/);
+    const syncDefFn = panelsSrcFull.match(/function syncFieldDef\(key, val, opts\) \{[\s\S]*?\n        \}/);
+    const loadCfgFn = panelsSrcFull.match(/async function loadSavedConfigs\(\) \{[\s\S]*?\n        \}/);
+    const bulkFn = panelsSrcFull.match(/async function saveAllSettingsInCurrentView\(\) \{[\s\S]*?\n        \}/);
+    const saveFieldFn = panelsSrcFull.match(/async function saveConfigField\(key, val, opts\) \{[\s\S]*?\n        \}/);
+    assert.ok(getDefFn && syncDefFn && loadCfgFn && bulkFn && saveFieldFn);
+    vm.runInContext(
+        getDefFn[0] + '\n' + syncDefFn[0] + '\n' + loadCfgFn[0] + '\n' + bulkFn[0] + '\n' + saveFieldFn[0],
+        bulkCtx.sandbox
+    );
+
+    // First verify focused guard: when user is actively typing in #setting-input-toolsets,
+    // loadSavedConfigs updates f.def to '' WITHOUT wiping their focused input!
+    bulkCtx.sandbox.syncFieldDef('toolsets', 'core, web');
+    legacyInput.value = 'web, term';
+    bulkCtx.sandbox.document.activeElement = legacyInput;
+    await bulkCtx.sandbox.loadSavedConfigs();
+    assert.equal(gatewayOfflineCalls, 0, 'loadSavedConfigs must complete cleanly without throwing');
+    assert.equal(bulkCtx.sandbox.getFieldDef('toolsets'), '');
+    assert.equal(legacyInput.value, 'web, term', 'focused #setting-input-toolsets must not be wiped');
+
+    // Now unfocused: simulate preset deleting `toolsets` on server -> loadSavedConfigs resets f.def AND input to ''!
+    bulkCtx.sandbox.syncFieldDef('toolsets', 'core, filesystem, terminal, web, git');
+    bulkCtx.sandbox.window.__configCache = { toolsets: 'core, filesystem, terminal, web, git' };
+    bulkCtx.sandbox.document.activeElement = null;
+    await bulkCtx.sandbox.loadSavedConfigs();
+    assert.equal(gatewayOfflineCalls, 0);
+    assert.equal(bulkCtx.sandbox.getFieldDef('toolsets'), '');
+    assert.equal(legacyInput.value, '');
+
+    // Bulk save now MUST save `skills.auto_preload_max=5` and MUST NOT POST legacy `toolsets`!
+    await bulkCtx.sandbox.saveAllSettingsInCurrentView();
+    assert.deepEqual(cfgPosts, [{ key: 'skills.auto_preload_max', value: '5' }]);
+
+    // saveConfigField failure for `!hadPrevCache` non-toolsets key rolls back BOTH f.def AND mounted input!
+    const origSandboxDef = bulkCtx.sandbox.getFieldDef('permissions.sandbox_mode');
+    sandboxInput.value = origSandboxDef;
+    delete bulkCtx.sandbox.window.__configCache['permissions.sandbox_mode'];
+    nextCfgRes = { ok: false, status: 400, json: async () => ({ ok: false, error: 'invalid sandbox mode' }) };
+    await bulkCtx.sandbox.saveConfigField('permissions.sandbox_mode', 'projct');
+    assert.equal(Object.prototype.hasOwnProperty.call(bulkCtx.sandbox.window.__configCache, 'permissions.sandbox_mode'), false);
+    assert.equal(bulkCtx.sandbox.getFieldDef('permissions.sandbox_mode'), origSandboxDef);
+    assert.equal(sandboxInput.value, origSandboxDef);
+
+    // saveConfigField failure must roll back window.__configCache so a subsequent Bulk Save retry works!
+    bulkCtx.sandbox.window.__configCache.toolsets = 'core, web';
+    legacyInput.value = '';
+    nextCfgRes = { ok: false, status: 500, json: async () => ({ ok: false, error: 'db locked' }) };
+    await bulkCtx.sandbox.saveConfigField('toolsets', '');
+    assert.equal(bulkCtx.sandbox.window.__configCache.toolsets, 'core, web');
+
+    // Retry via Bulk Save succeeds now because __configCache was rolled back!
+    cfgPosts.length = 0;
+    legacyInput.value = '';
+    nextCfgRes = { ok: true, status: 200, json: async () => ({ ok: true, deleted: true }) };
+    await bulkCtx.sandbox.saveAllSettingsInCurrentView();
+    assert.ok(cfgPosts.some((p) => p.key === 'toolsets' && p.value === ''));
+    assert.equal(Object.prototype.hasOwnProperty.call(bulkCtx.sandbox.window.__configCache, 'toolsets'), false);
+})();
+
 console.log('ui_controllers_test.mjs: all assertions passed');

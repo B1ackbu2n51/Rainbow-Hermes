@@ -642,6 +642,31 @@ impl GatewayServer {
         {
             return (StatusCode::OK, Json(json!({ "ok": true, "skipped_redacted": true })));
         }
+        // Leeren des Legacy-Keys `toolsets` (inkl. reiner Komma-/Whitespace-Eingaben) entfernt nur
+        // das veraltete Override-Feld, ohne explizite `toolset.*`-Einzelschalter zu überschreiben.
+        if req.key.trim() == "toolsets" && !req.value.split(',').any(|s| !s.trim().is_empty()) {
+            let db = state.db.current();
+            if let Err(e) = db.delete_config("toolsets") {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": e.to_string() })),
+                );
+            }
+            let _ = state.event_bus.send(
+                json!({
+                    "type": "config_synced",
+                    "key": "toolsets",
+                    "value": "",
+                    "synced_keys": ["toolsets"],
+                    "timestamp": chrono::Utc::now().to_rfc3339()
+                })
+                .to_string(),
+            );
+            return (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "deleted": true, "synced_keys": ["toolsets"] })),
+            );
+        }
         // WP-0.1: kanonische Zwillinge für UI-Alias-Keys persistieren (approvals.* → security.*, toolsets → toolset.*)
         let pairs = hermes_state::StateDb::config_write_pairs(&req.key, &req.value);
         for (k, v) in &pairs {
@@ -1815,7 +1840,7 @@ mod tests {
         let mut state = AppState::new(agent, std::sync::Arc::clone(&db), remote, port);
         let tok = "f02-http-config-test-token";
         state.api_token = Some(tok.to_string());
-        let router = GatewayServer::create_router(state);
+        let router = GatewayServer::create_router(state.clone());
         let handle = tokio::spawn(async move {
             let _ = axum::serve(
                 listener,
@@ -1888,7 +1913,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let mut state = AppState::new(agent, std::sync::Arc::clone(&db), remote, port);
         state.api_token = Some(tok.to_string());
-        let router = GatewayServer::create_router(state);
+        let router = GatewayServer::create_router(state.clone());
         let handle = tokio::spawn(async move {
             let _ = axum::serve(
                 listener,
@@ -1925,16 +1950,15 @@ mod tests {
         assert_eq!(db.get_config("toolset.desktop_ui").unwrap().as_deref(), Some("false"));
         assert_eq!(db.get_config("toolset.filesystem").unwrap().as_deref(), Some("true"));
 
-        let bad_preset: serde_json::Value = client
+        let bad_preset_resp = client
             .post(format!("{base}/api/toolsets/preset"))
             .bearer_auth(tok)
             .json(&serde_json::json!({ "preset": "does_not_exist" }))
             .send()
             .await
-            .unwrap()
-            .json()
-            .await
             .unwrap();
+        assert_eq!(bad_preset_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        let bad_preset: serde_json::Value = bad_preset_resp.json().await.unwrap();
         assert_eq!(bad_preset["success"], false);
 
         // P3: GET /api/debug/prompt-budget requires auth and returns structured breakdown
@@ -2009,6 +2033,152 @@ mod tests {
         assert_eq!(full_resp["success"], true);
         assert_eq!(db.get_config("toolset.profile").unwrap().as_deref(), Some("lean"));
         assert_eq!(db.get_config("toolset.kanban").unwrap().as_deref(), Some("true"));
+
+        // v0.5.20: Explicit POST /api/toolsets/toggle wins over legacy `toolsets` key,
+        // rejects unknown/reserved IDs (`profile`, traversal), and preset cleans stale `toolsets`.
+        db.set_config("toolsets", "core, filesystem, terminal, web, git").unwrap();
+        let tog_off = client
+            .post(format!("{base}/api/toolsets/toggle"))
+            .bearer_auth(tok)
+            .json(&serde_json::json!({ "id": "terminal", "enabled": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tog_off.status(), reqwest::StatusCode::OK);
+        let tog_off_body: serde_json::Value = tog_off.json().await.unwrap();
+        assert_eq!(tog_off_body["success"], true);
+
+        let tog_on = client
+            .post(format!("{base}/api/toolsets/toggle"))
+            .bearer_auth(tok)
+            .json(&serde_json::json!({ "id": "code", "enabled": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tog_on.status(), reqwest::StatusCode::OK);
+
+        let after_tog: serde_json::Value = client
+            .get(format!("{base}/api/toolsets"))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(after_tog["toolsets"]["terminal"], false);
+        assert_eq!(after_tog["toolsets"]["code"], true);
+
+        for bad_id in ["", "profile", "../evil", "nonexistent_toolset"] {
+            let bad_resp = client
+                .post(format!("{base}/api/toolsets/toggle"))
+                .bearer_auth(tok)
+                .json(&serde_json::json!({ "id": bad_id, "enabled": true }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST, "id={bad_id}");
+            let bad_json: serde_json::Value = bad_resp.json().await.unwrap();
+            assert_eq!(bad_json["success"], false);
+        }
+        assert_eq!(db.get_config("toolset.profile").unwrap().as_deref(), Some("lean"));
+
+        // Drift-Guard: every catalog ID returned by GET /api/toolsets must be accepted by is_known_toolset_toggle_id
+        for item in ts_body["catalog"].as_array().unwrap() {
+            let cid = item["id"].as_str().unwrap();
+            assert!(
+                GatewayServer::is_known_toolset_toggle_id(cid),
+                "catalog id '{cid}' missing from is_known_toolset_toggle_id allowlist"
+            );
+        }
+
+        // Clearing legacy `toolsets` via POST /api/config deletes the legacy key WITHOUT clobbering toolset.terminal=false
+        let clear_legacy = client
+            .post(format!("{base}/api/config"))
+            .bearer_auth(tok)
+            .json(&serde_json::json!({ "key": "toolsets", "value": "" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(clear_legacy.status(), reqwest::StatusCode::OK);
+        assert_eq!(db.get_config("toolsets").unwrap(), None);
+        assert_eq!(db.get_config("toolset.terminal").unwrap().as_deref(), Some("false"));
+
+        // Re-seed legacy `toolsets`, then verify memory.memory_enabled="False" (case-insensitive)
+        // surfaces requires-config hint and excludes memory tool tokens from active_schema_tokens.
+        db.set_config("toolsets", "core, filesystem, terminal, web, git").unwrap();
+        db.set_config("memory.memory_enabled", " False ").unwrap();
+        let mem_ts: serde_json::Value = client
+            .get(format!("{base}/api/toolsets"))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let mem_entry = mem_ts["catalog"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "memory")
+            .unwrap();
+        assert_eq!(mem_entry["status"], "requires-config");
+        assert!(mem_entry["status_note"].as_str().unwrap_or("").contains("memory.memory_enabled"));
+        let tokens_mem_off = mem_ts["active_schema_tokens"].as_u64().unwrap();
+        db.set_config("memory.memory_enabled", "true").unwrap();
+        let mem_ts_on: serde_json::Value = client
+            .get(format!("{base}/api/toolsets"))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(mem_ts_on["active_schema_tokens"].as_u64().unwrap() > tokens_mem_off);
+
+        // Preset cleans stale legacy `toolsets` key atomically alongside explicit toolset.* values.
+        let clean_preset = client
+            .post(format!("{base}/api/toolsets/preset"))
+            .bearer_auth(tok)
+            .json(&serde_json::json!({ "preset": "coding_lean" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(clean_preset.status(), reqwest::StatusCode::OK);
+        assert_eq!(db.get_config("toolsets").unwrap(), None);
+
+        // Scoped profile DB isolation: toggling a toolset under a scoped profile writes only to that profile DB.
+        let scoped_db = std::sync::Arc::new(hermes_state::StateDb::open_in_memory().unwrap());
+        let scoped_res = hermes_state::scope_profile_db(std::sync::Arc::clone(&scoped_db), async {
+            GatewayServer::toolsets_toggle_handler(
+                axum::extract::State(state.clone()),
+                axum::Json(super::super::types::ToolsetTogglePayload {
+                    id: "browser".to_string(),
+                    enabled: false,
+                }),
+            )
+            .await
+        })
+        .await;
+        assert_eq!(scoped_res.0, axum::http::StatusCode::OK);
+        assert_eq!(scoped_db.get_config("toolset.browser").unwrap().as_deref(), Some("false"));
+        // Default DB (`coding_lean` has git=true) must not be mutated when scoped profile disables git.
+        let scoped_res2 = hermes_state::scope_profile_db(std::sync::Arc::clone(&scoped_db), async {
+            GatewayServer::toolsets_toggle_handler(
+                axum::extract::State(state.clone()),
+                axum::Json(super::super::types::ToolsetTogglePayload {
+                    id: "git".to_string(),
+                    enabled: false,
+                }),
+            )
+            .await
+        })
+        .await;
+        assert_eq!(scoped_res2.0, axum::http::StatusCode::OK);
+        assert_eq!(scoped_db.get_config("toolset.git").unwrap().as_deref(), Some("false"));
+        assert_eq!(db.get_config("toolset.git").unwrap().as_deref(), Some("true"));
 
         handle.abort();
     }

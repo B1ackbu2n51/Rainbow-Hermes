@@ -783,6 +783,17 @@ impl AgentLoop {
         tools
     }
 
+    /// Gemeinsame Auswertung für `memory.memory_enabled` (trimmed, case-insensitiv) für Agent & Gateway.
+    pub fn is_memory_globally_enabled(configs: &HashMap<String, String>) -> bool {
+        configs
+            .get("memory.memory_enabled")
+            .map(|v| {
+                let t = v.trim();
+                !t.eq_ignore_ascii_case("false") && t != "0"
+            })
+            .unwrap_or(true)
+    }
+
     /// Assembles the per-run tool list from config (M-07 + WP-1.1).
     ///
     /// M-07: the `toolset.*` toggles filter the static schema — unchanged behavior.
@@ -797,6 +808,7 @@ impl AgentLoop {
             let id = key.strip_prefix("toolset.").unwrap_or(key);
             hermes_tools::toolsets::is_toolset_toggle_enabled(configs, id)
         };
+        let memory_globally_enabled = Self::is_memory_globally_enabled(configs);
         let mut allowed_tools: std::collections::HashSet<String> = Self::get_tools_schema()
             .iter()
             .filter(|t| match t["function"]["name"].as_str() {
@@ -813,13 +825,7 @@ impl AgentLoop {
                 Some("process_manage") => ts_enabled("toolset.process"),
                 Some("execute_code") => ts_enabled("toolset.code"),
                 Some("session_search") => ts_enabled("toolset.session_search"),
-                Some("memory") => {
-                    ts_enabled("toolset.memory")
-                        && configs
-                            .get("memory.memory_enabled")
-                            .map(|v| v != "false" && v != "0")
-                            .unwrap_or(true)
-                }
+                Some("memory") => ts_enabled("toolset.memory") && memory_globally_enabled,
                 Some("skills_list") | Some("skill_view") | Some("skill_manage") => {
                     ts_enabled("toolset.skills")
                 }
@@ -1113,10 +1119,7 @@ impl AgentLoop {
             })
         };
 
-        let memory_globally_enabled = configs
-            .get("memory.memory_enabled")
-            .map(|v| v != "false" && v != "0")
-            .unwrap_or(true);
+        let memory_globally_enabled = Self::is_memory_globally_enabled(configs);
 
         let mut allowed_tools: std::collections::HashSet<String> = Self::get_tools_schema()
             .iter()

@@ -2767,10 +2767,7 @@ async fn execute_tool_guarded_inner(
 
         "memory" => {
             let configs = db.get_all_configs_arc().unwrap_or_default();
-            let enabled = configs
-                .get("memory.memory_enabled")
-                .map(|v| v != "false" && v != "0")
-                .unwrap_or(true);
+            let enabled = crate::AgentLoop::is_memory_globally_enabled(&configs);
             if !enabled {
                 return (
                     "memory".to_string(),

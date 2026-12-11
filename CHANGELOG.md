@@ -3,6 +3,22 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.5.20] - 2026-12-11
+
+### Fixed & Hardened (Toolset-Persistenz, Toggle-Race-Schutz, Legacy-`toolsets`-Priorität & WebSocket-Live-Sync — 3-Runden-Audit `PASS`)
+- **Explizite `toolset.<id>`-Schalter gewinnen immer über Legacy-`toolsets` (`crates/hermes-state/src/configs.rs`, `crates/hermes-gateway/src/gateway_server/system_api.rs`, `crates/hermes-state/src/tests.rs`):**
+  - `StateDb::apply_config_aliases()` nutzt jetzt `map.entry(k).or_insert(v)` statt `map.insert(k, v)`, sodass explizit gespeicherte `toolset.<id>`-Einzelschalter niemals beim Laden vom Legacy-Key `toolsets` (auch nicht bei leerem `toolsets=""`) überschrieben werden.
+  - Das Leeren des Legacy-Felds `toolsets` (`""` oder reine Komma-/Whitespace-Werte) über `POST /api/config` entfernt den veralteten `toolsets`-Key sauber per `delete_config("toolsets")`, statt die 13 Legacy-Toolsets wieder auf `"true"` zurückzusetzen; `StateDb::config_write_pairs` expandiert `toolsets` nur noch bei tatsächlich enthaltenen Toolset-Namen.
+  - Neue atomare Transaktion `StateDb::set_configs_and_delete_atomic` schreibt bei 1-Klick-Presets (`POST /api/toolsets/preset`) alle 32 verwalteten `toolset.*`-Schalter und löscht einen veralteten Legacy-Key `toolsets` in derselben `BEGIN IMMEDIATE ... COMMIT`-Transaktion.
+- **Gehärtete Toolset-API & ehrliches `memory.memory_enabled`-Feedback (`crates/hermes-gateway/src/gateway_server/toolsets_connectors_api.rs`, `crates/hermes-agent/src/{tool_schemas.rs, tool_dispatch/mod.rs}`):**
+  - `POST /api/toolsets/toggle` nutzt profil-gescopte `state.db.current()`, validiert IDs strikt gegen die bekannte Allowlist (`is_known_toolset_toggle_id`, lehnt `profile`, leere/unbekannte IDs und Pfad-Traversal mit HTTP `400` ab) und liefert bei DB-Fehlern ehrlich HTTP `500` + `success: false` statt Fehler mit `let _ =` zu schlucken.
+  - `POST /api/toolsets/preset` gibt HTTP `400` für unbekannte Presets und HTTP `500` bei DB-Fehlern zurück.
+  - Einheitlicher Helper `AgentLoop::is_memory_globally_enabled` (trimmed, case-insensitiv) für `select_run_tools`, `select_run_tools_for_platform`, `tool_dispatch` und `GET /api/toolsets`: bei deaktiviertem `memory.memory_enabled` zeigt die `memory`-Karte einen klaren `requires-config`-Hinweis und zählt die blockierten Memory-Tool-Tokens nicht mehr als aktiv.
+- **Race-freies Frontend, striktes Rollback, Settings-Bulk-Save-Schutz & WS-Live-Sync (`capabilities-panel.js`, `app-panels.js`, `app-events.js`, `settings-panel.js`, `i18n-settings.js`, `ui_controllers_test.mjs`):**
+  - Optimistisches State-Update + strikte FIFO-Mutations-Queue (`toolsetsSaveChain`), pro-ID-Sequenz (`toolsetsPendingSeq`), `toolsetsLastCommitted` und `toolsetsMutationEpoch` verhindern jedes Zurückspringen bei schnellen Mehrfachklicks, Doppelklicks, Preset→Toggle-Folgen und überlappenden `GET /api/toolsets`-Aufrufen; Fehler rollen exakt auf den letzten bestätigten DB-Zustand zurück.
+  - `saveToolsetEnabled` und `saveConfigField` prüfen `!res.ok` / `success === false` / `ok === false` und rollen Cache + `f.def` + DOM bei Fehlern sauber zurück; `loadSavedConfigs` setzt gelöschte Legacy-`toolsets` mit Fokus-Schutz (`preserveFocused: true`) zurück; `saveAllSettingsInCurrentView` überspringt unveränderte Legacy-`toolsets` (Default jetzt `""`), sodass Bulk-Saves in den Einstellungen keine Einzelschalter mehr überschreiben.
+  - WebSocket-Events (`toolsets_updated`, `config_synced`) synchronisieren die Toolsets-Ansicht live über `HermesCapabilities.syncToolsetsFromEvent`.
+
 ## [0.5.19] - 2026-12-11
 
 ### Added, Upgraded & Hardened (Easy/Developer-Modus, 3-Schritte-Win32-Installer, Offline-Vorschau-Libs, saubere Vorbelegung & angepasste `hermes`-Skills — 3-Runden-Audit `PASS`)

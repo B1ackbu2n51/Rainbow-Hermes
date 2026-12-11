@@ -623,7 +623,20 @@
             }
         }
 
-        function syncFieldDef(key, val) {
+        function getFieldDef(key) {
+            if (typeof SETTINGS_SECTIONS === 'undefined' || !Array.isArray(SETTINGS_SECTIONS)) return undefined;
+            for (const sec of SETTINGS_SECTIONS) {
+                if (!sec.subpages) continue;
+                for (const sub of sec.subpages) {
+                    if (!sub.fields) continue;
+                    const f = sub.fields.find(fld => fld.key === key);
+                    if (f) return f.def;
+                }
+            }
+            return undefined;
+        }
+
+        function syncFieldDef(key, val, opts) {
             SETTINGS_SECTIONS.forEach(sec => {
                 if (sec.subpages) {
                     sec.subpages.forEach(sub => {
@@ -636,8 +649,9 @@
                     });
                 }
             });
+            const preserveFocused = !!(opts && opts.preserveFocused);
             const el = document.getElementById(`setting-input-${key.replace(/\./g, '-')}`);
-            if (el) {
+            if (el && (!preserveFocused || document.activeElement !== el)) {
                 if (el.type === 'checkbox') el.checked = (val === true || val === 'true');
                 else el.value = val;
             }
@@ -850,6 +864,26 @@
         }
 
         async function saveConfigField(key, val, opts) {
+            // Vorab-Snapshot für sauberes Rollback bei HTTP-/Validierungs-/Netzwerkfehlern
+            // (vor syncFieldDef & Approval-Alias-Updates sichern, damit der alte Wert erhalten bleibt).
+            window.__configCache = window.__configCache || {};
+            const hadPrevCache = Object.prototype.hasOwnProperty.call(window.__configCache, key);
+            const prevCachedVal = hadPrevCache ? window.__configCache[key] : undefined;
+            const prevFieldDef = getFieldDef(key);
+            const rollbackConfigCache = () => {
+                if (hadPrevCache) {
+                    window.__configCache[key] = prevCachedVal;
+                    syncFieldDef(key, prevCachedVal);
+                } else {
+                    delete window.__configCache[key];
+                    if (prevFieldDef !== undefined) {
+                        syncFieldDef(key, prevFieldDef);
+                    } else if (key === 'toolsets') {
+                        syncFieldDef(key, '');
+                    }
+                }
+            };
+
             // 1. In-Memory Definition aktualisieren
             syncFieldDef(key, val);
 
@@ -863,7 +897,6 @@
                     ['permissions.approval_mode', permVal],
                     ['approvals.mode', legacyVal],
                 ];
-                window.__configCache = window.__configCache || {};
                 for (const [tKey, tVal] of targets) {
                     syncFieldDef(tKey, tVal);
                     window.__configCache[tKey] = tVal;
@@ -898,8 +931,6 @@
                 } catch {}
             }
 
-            window.__configCache = window.__configCache || {};
-            window.__configCache[key] = String(val);
             // 3. Persistieren in SQLite (terminal.cwd über dedizierten /api/system/cwd Endpoint)
             try {
                 if (key === 'terminal.cwd') {
@@ -960,15 +991,24 @@
                     body: JSON.stringify({ key: key, value: String(val) })
                 });
                 const respData = await res.json().catch(() => null);
-                if (respData && respData.ok === false) {
+                if (!res.ok || (respData && respData.ok === false)) {
+                    rollbackConfigCache();
                     if (!(opts && opts.silent)) {
-                        showButterbarNotice(`⚠ ${respData.error || `Schlüssel '${key}' ist über HTTP gesperrt.`}`);
+                        showButterbarNotice(`⚠ ${(respData && respData.error) || `Fehler beim Speichern von '${key}' (HTTP ${res.status}).`}`);
                     }
                     return;
                 }
+                if (key === 'toolsets' && String(val).trim() === '') {
+                    delete window.__configCache['toolsets'];
+                    syncFieldDef('toolsets', '');
+                } else {
+                    window.__configCache[key] = String(val);
+                }
                 if (!(opts && opts.silent)) showButterbarNotice(`✔ Gespeichert: ${key}`);
             } catch {
-                if (!(opts && opts.silent)) showButterbarNotice(`Gespeichert (Lokal): ${key}`);
+                rollbackConfigCache();
+                if (!(opts && opts.silent)) showButterbarNotice(`⚠ Netzwerkfehler beim Speichern: ${key}`);
+                return;
             }
 
             // 4. UI-Reaktion & Side-Effects sofort anwenden
@@ -1058,6 +1098,13 @@
                     if (window.HermesConnectivity) window.HermesConnectivity.markGatewayOnline('config');
                     for (const [k, v] of Object.entries(configs)) {
                         syncFieldDef(k, v);
+                    }
+                    if (!Object.prototype.hasOwnProperty.call(configs, 'toolsets')) {
+                        syncFieldDef('toolsets', '', { preserveFocused: true });
+                        const legacyTsInput = document.querySelector('[data-config-key="toolsets"]');
+                        if (legacyTsInput && document.activeElement !== legacyTsInput) {
+                            legacyTsInput.value = '';
+                        }
                     }
                     if (configs['appearance.preset'] && THEMES[configs['appearance.preset']]) {
                         currentActiveTheme = configs['appearance.preset'];
@@ -2054,17 +2101,27 @@
         }
 
         async function saveToolsetEnabled(id, enabled) {
-            showButterbarNotice(`Tool ${id} wird ${enabled ? 'aktiviert' : 'deaktiviert'}...`);
+            const nextEnabled = !!enabled;
+            showButterbarNotice(`Tool ${id} wird ${nextEnabled ? 'aktiviert' : 'deaktiviert'}...`);
             try {
-                await fetch(`${API_BASE}/api/toolsets/toggle`, {
+                const res = await fetch(`${API_BASE}/api/toolsets/toggle`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ id, enabled })
+                    body: JSON.stringify({ id, enabled: nextEnabled })
                 });
-                showButterbarNotice(`✔ Toolset "${id}" gespeichert (${enabled ? 'aktiv' : 'inaktiv'})`);
+                const data = await res.json().catch(() => null);
+                if (!res.ok || !data || data.success === false) {
+                    const errMsg = (data && data.error) ? data.error : `HTTP ${res.status}`;
+                    showButterbarNotice(`⚠️ Fehler beim Speichern des Toolsets „${id}“: ${errMsg}`);
+                    return { ok: false, error: errMsg };
+                }
+                showButterbarNotice(`✔ Toolset "${id}" gespeichert (${nextEnabled ? 'aktiv' : 'inaktiv'})`);
                 loadToolsetsConfig();
-            } catch {
-                showButterbarNotice(`Fehler beim Speichern des Toolsets`);
+                return { ok: true, data };
+            } catch (e) {
+                const errMsg = (e && e.message) ? e.message : String(e || 'Netzwerkfehler');
+                showButterbarNotice(`⚠️ Fehler beim Speichern des Toolsets „${id}“: ${errMsg}`);
+                return { ok: false, error: errMsg };
             }
         }
 
@@ -5127,6 +5184,14 @@
 
                 if (key) {
                     let val = el.type === 'checkbox' ? (el.checked ? "true" : "false") : el.value;
+                    if (key === 'toolsets') {
+                        const cachedLegacy = (window.__configCache && typeof window.__configCache.toolsets === 'string')
+                            ? window.__configCache.toolsets
+                            : '';
+                        if (String(val).trim() === String(cachedLegacy).trim()) {
+                            continue;
+                        }
+                    }
                     try {
                         if (key === 'terminal.cwd') {
                             await saveConfigField(key, val, { silent: true });
@@ -5139,11 +5204,18 @@
                             body: JSON.stringify({ key, value: String(val) })
                         });
                         const respData = await res.json().catch(() => null);
-                        if (respData && respData.ok === false) {
+                        if (!res.ok || (respData && respData.ok === false)) {
                             continue;
                         }
                         count++;
-                        syncFieldDef(key, val);
+                        window.__configCache = window.__configCache || {};
+                        if (key === 'toolsets' && String(val).trim() === '') {
+                            delete window.__configCache['toolsets'];
+                            syncFieldDef('toolsets', '');
+                        } else {
+                            window.__configCache[key] = String(val);
+                            syncFieldDef(key, val);
+                        }
                         applySettingSideEffect(key, val);
                     } catch (e) {
                         console.error("Fehler beim Speichern von " + key, e);

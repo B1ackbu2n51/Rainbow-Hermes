@@ -357,10 +357,25 @@ mod config_alias_tests {
     }
 
     #[test]
-    fn toolsets_empty_resets_to_defaults() {
+    fn explicit_toolset_toggle_wins_over_legacy_toolsets_key() {
+        // Leerer Legacy-Key `toolsets=""` darf explizit deaktivierte Einzelschalter nie überschreiben.
         let mut mm = m(&[("toolsets", ""), ("toolset.terminal", "false")]);
         StateDb::apply_config_aliases(&mut mm);
-        assert_eq!(mm.get("toolset.terminal").unwrap(), "true");
+        assert_eq!(mm.get("toolset.terminal").unwrap(), "false");
+        assert_eq!(mm.get("toolset.web").unwrap(), "true");
+
+        // Auch eine gesetzte Legacy-Allowlist darf explizite Einzelschalter weder an- noch abschalten.
+        let mut mm2 = m(&[
+            ("toolsets", "core, web"),
+            ("toolset.web", "false"),
+            ("toolset.git", "true"),
+        ]);
+        StateDb::apply_config_aliases(&mut mm2);
+        assert_eq!(mm2.get("toolset.web").unwrap(), "false");
+        assert_eq!(mm2.get("toolset.git").unwrap(), "true");
+        // Fehlende Keys werden weiterhin aus der Legacy-Allowlist ergänzt.
+        assert_eq!(mm2.get("toolset.clarify").unwrap(), "true");
+        assert_eq!(mm2.get("toolset.code").unwrap(), "false");
     }
 
     #[test]
@@ -376,6 +391,28 @@ mod config_alias_tests {
         let kv: HashMap<String, String> = pairs.into_iter().collect();
         assert_eq!(kv.get("toolset.terminal").unwrap(), "true");
         assert_eq!(kv.get("toolset.web").unwrap(), "false");
+
+        // Leeres oder rein kommagetrenntes `toolsets` darf keine expliziten toolset.*-Toggles überschreiben.
+        let empty_pairs = StateDb::config_write_pairs("toolsets", "   ");
+        assert_eq!(empty_pairs.len(), 1);
+        assert_eq!(empty_pairs[0].0, "toolsets");
+        let comma_pairs = StateDb::config_write_pairs("toolsets", " , , ");
+        assert_eq!(comma_pairs.len(), 1);
+        assert_eq!(comma_pairs[0].0, "toolsets");
+    }
+
+    #[test]
+    fn set_configs_and_delete_atomic_writes_and_deletes_in_one_tx() -> anyhow::Result<()> {
+        let db = StateDb::open_in_memory()?;
+        db.set_config("toolsets", "core, web")?;
+        db.set_configs_and_delete_atomic(
+            &[("toolset.web", "false"), ("toolset.terminal", "true")],
+            &["toolsets"],
+        )?;
+        assert_eq!(db.get_config("toolsets")?, None);
+        assert_eq!(db.get_config("toolset.web")?.as_deref(), Some("false"));
+        assert_eq!(db.get_config("toolset.terminal")?.as_deref(), Some("true"));
+        Ok(())
     }
 }
 

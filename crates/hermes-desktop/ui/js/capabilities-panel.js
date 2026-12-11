@@ -25,6 +25,11 @@
         toolsetsActiveSchemaTokens: 0,
         toolsetsTotalActiveTools: 0,
         toolsetsFilter: '',
+        toolsetsPendingSeq: {},
+        toolsetsLastCommitted: {},
+        toolsetsInFlight: 0,
+        toolsetsNeedsResync: false,
+        toolsetsMutationEpoch: 0,
 
         mcpSubTab: 'installed', // 'installed' | 'catalog'
         mcpServers: [],
@@ -953,14 +958,75 @@
     // ========================================================================
     // B. DYNAMIC TOOLSETS (Katalog aus GET /api/toolsets mit echten Tool-Namen)
     // ========================================================================
-    async function renderToolsetsTab(container) {
+    let toolsetsSaveChain = Promise.resolve();
+
+    function isMountConnected(el) {
+        return !!(el && el.isConnected !== false);
+    }
+
+    function enqueueToolsetMutation(task) {
+        state.toolsetsInFlight += 1;
+        const run = toolsetsSaveChain.then(task, task);
+        toolsetsSaveChain = run.catch(() => {});
+        return run.finally(() => {
+            state.toolsetsMutationEpoch += 1;
+            state.toolsetsInFlight = Math.max(0, state.toolsetsInFlight - 1);
+            if (state.toolsetsInFlight === 0 && state.toolsetsNeedsResync) {
+                state.toolsetsNeedsResync = false;
+                if (isMountConnected(state.toolsetsMount)) {
+                    renderToolsetsTab(state.toolsetsMount, { silent: true });
+                }
+            }
+        });
+    }
+
+    function recomputeToolsetPresetBadges() {
+        const enabledSet = new Set(state.toolsetsCatalog.filter(t => t.enabled !== false).map(t => t.id));
+        state.toolsetsPresets.forEach(p => {
+            const want = Array.isArray(p.enabled_toolsets) ? p.enabled_toolsets : [];
+            p.active = want.every(w => enabledSet.has(w))
+                && state.toolsetsCatalog.every(t => t.is_alias || want.includes(t.id) === (t.enabled !== false));
+        });
+    }
+
+    async function renderToolsetsTab(container, opts) {
         container = container || state.toolsetsMount || document.getElementById('capabilities-body');
         if (!container) return;
+        const silent = !!(opts && opts.silent);
+        const fromPresetTail = !!(opts && opts.fromPresetTail);
+        const scrollChain = silent ? captureScrollChain(container) : null;
         state.toolsetsMount = container;
-        container.innerHTML = `<div style="padding:1rem; color:var(--text-secondary);">Lade Toolsets…</div>`;
+        // Wenn bereits eine Toggle-/Preset-Mutation läuft, keinen konkurrierenden Vorher-GET starten,
+        // sondern sauber nach Ablauf der Queue nachsynchronisieren.
+        if (!fromPresetTail && state.toolsetsInFlight > 0) {
+            state.toolsetsNeedsResync = true;
+            if (state.toolsetsCatalog.length > 0 && isMountConnected(container)) {
+                renderToolsetsView(container);
+                if (scrollChain) restoreScrollChain(scrollChain);
+            }
+            return;
+        }
+        if (!silent && isMountConnected(container)) {
+            container.innerHTML = `<div style="padding:1rem; color:var(--text-secondary);">Lade Toolsets…</div>`;
+        }
+        const myEpoch = ++state.toolsetsMutationEpoch;
         try {
             const res = await fetch(`${base()}/api/toolsets`);
+            if (!res.ok) {
+                throw new Error(`HTTP ${res.status}`);
+            }
             const data = await res.json();
+            // Veraltete GET-Antwort verwerfen, falls inzwischen ein neuer Toggle, Preset oder
+            // Reload gestartet/abgeschlossen wurde (verhindert Zurückspringen optimistischer UI-Zustände).
+            if (state.toolsetsMutationEpoch !== myEpoch || (!fromPresetTail && state.toolsetsInFlight > 0)) {
+                if (state.toolsetsInFlight > 0) {
+                    state.toolsetsNeedsResync = true;
+                }
+                return;
+            }
+            if (state.toolsetsInFlight === 0 || (fromPresetTail && state.toolsetsInFlight <= 1)) {
+                state.toolsetsNeedsResync = false;
+            }
             if (Array.isArray(data.catalog)) {
                 state.toolsetsCatalog = data.catalog;
             } else {
@@ -969,15 +1035,28 @@
                     .filter(k => typeof data[k] === 'boolean')
                     .map(k => ({ id: k, label: k, category: 'Core', description: '', enabled: data[k], tools: [] }));
             }
+            const committed = {};
+            for (const item of state.toolsetsCatalog) {
+                if (item && item.id) committed[item.id] = item.enabled !== false;
+            }
+            state.toolsetsLastCommitted = committed;
             state.toolsetsPresets = Array.isArray(data.presets) ? data.presets : [];
             state.toolsetsActiveSchemaTokens = Number(data.active_schema_tokens || 0) || 0;
             state.toolsetsTotalActiveTools = Number(data.total_active_tools || 0) || 0;
         } catch (e) {
-            container.innerHTML = `<div class="cap-card" style="color:#f87171;">Fehler beim Laden der Toolsets: ${esc(e.message || e)}</div>`;
+            if (fromPresetTail || state.toolsetsInFlight > 0) {
+                state.toolsetsNeedsResync = true;
+            }
+            if (!silent && state.toolsetsMutationEpoch === myEpoch && isMountConnected(container)) {
+                container.innerHTML = `<div class="cap-card" style="color:#f87171;">Fehler beim Laden der Toolsets: ${esc(e.message || e)}</div>`;
+            }
             return;
         }
 
-        renderToolsetsView(container);
+        if (isMountConnected(container)) {
+            renderToolsetsView(container);
+            if (scrollChain) restoreScrollChain(scrollChain);
+        }
     }
 
     function renderToolsetStatusBadge(ts) {
@@ -1145,53 +1224,155 @@
 
     async function toggleToolset(id, enabled) {
         const mount = state.toolsetsMount || document.getElementById('capabilities-body');
-        const scrollChain = captureScrollChain(mount);
-        try {
-            if (typeof saveToolsetEnabled === 'function') {
-                await saveToolsetEnabled(id, enabled);
-            } else {
-                await fetch(`${base()}/api/toolsets/toggle`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ id, enabled: !!enabled }),
-                });
-            }
-            const entry = state.toolsetsCatalog.find(t => t.id === id);
-            if (entry) entry.enabled = !!enabled;
-            // Preset-Active-Marker aktualisieren
-            const enabledSet = new Set(state.toolsetsCatalog.filter(t => t.enabled !== false).map(t => t.id));
-            state.toolsetsPresets.forEach(p => {
-                const want = Array.isArray(p.enabled_toolsets) ? p.enabled_toolsets : [];
-                p.active = want.every(w => enabledSet.has(w))
-                    && state.toolsetsCatalog.every(t => t.is_alias || want.includes(t.id) === (t.enabled !== false));
-            });
+        const nextEnabled = !!enabled;
+        const entry = state.toolsetsCatalog.find(t => t.id === id);
+        if (!Object.prototype.hasOwnProperty.call(state.toolsetsLastCommitted, id)) {
+            state.toolsetsLastCommitted[id] = entry ? (entry.enabled !== false) : !nextEnabled;
+        }
+        state.toolsetsMutationEpoch += 1;
+        const seq = (state.toolsetsPendingSeq[id] || 0) + 1;
+        state.toolsetsPendingSeq[id] = seq;
+
+        // Optimistisches State-Update VOR dem Netzwerk-Request, damit schnelle Mehrfachklicks
+        // nie durch Re-Renders älterer Requests optisch zurückspringen.
+        if (entry) entry.enabled = nextEnabled;
+        recomputeToolsetPresetBadges();
+        if (isMountConnected(mount)) {
+            const scrollChain = captureScrollChain(mount);
             renderToolsetsView(mount);
             restoreScrollChain(scrollChain);
-        } catch (e) {
-            notice(`⚠️ Toolset-Toggle fehlgeschlagen: ${e.message || e}`);
         }
+
+        return enqueueToolsetMutation(async () => {
+            try {
+                let ok = false;
+                let errMsg = '';
+                if (typeof saveToolsetEnabled === 'function') {
+                    const res = await saveToolsetEnabled(id, nextEnabled);
+                    if (res && typeof res === 'object') {
+                        ok = res.ok !== false;
+                        errMsg = res.error || '';
+                    } else {
+                        ok = res !== false;
+                    }
+                } else {
+                    const res = await fetch(`${base()}/api/toolsets/toggle`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ id, enabled: nextEnabled }),
+                    });
+                    const data = await res.json().catch(() => null);
+                    ok = !!(res.ok && data && data.success !== false);
+                    if (!ok) {
+                        errMsg = (data && data.error) ? data.error : `HTTP ${res.status}`;
+                    }
+                }
+                if (!ok) {
+                    throw new Error(errMsg || 'Speichern fehlgeschlagen');
+                }
+                state.toolsetsLastCommitted[id] = nextEnabled;
+                if (state.toolsetsPendingSeq[id] === seq) {
+                    const curEntry = state.toolsetsCatalog.find(t => t.id === id);
+                    if (curEntry && (curEntry.enabled !== false) !== nextEnabled) {
+                        curEntry.enabled = nextEnabled;
+                        recomputeToolsetPresetBadges();
+                        const curMount = state.toolsetsMount || document.getElementById('capabilities-body');
+                        if (isMountConnected(curMount)) {
+                            const scrollChain = captureScrollChain(curMount);
+                            renderToolsetsView(curMount);
+                            restoreScrollChain(scrollChain);
+                        }
+                    }
+                }
+            } catch (e) {
+                // Nur zurückrollen, wenn zwischenzeitlich kein neuerer Klick für dieselbe ID kam.
+                if (state.toolsetsPendingSeq[id] === seq) {
+                    const fallbackEnabled = !!state.toolsetsLastCommitted[id];
+                    const curEntry = state.toolsetsCatalog.find(t => t.id === id);
+                    if (curEntry) curEntry.enabled = fallbackEnabled;
+                    recomputeToolsetPresetBadges();
+                    const curMount = state.toolsetsMount || document.getElementById('capabilities-body');
+                    if (isMountConnected(curMount)) {
+                        const scrollChain = captureScrollChain(curMount);
+                        renderToolsetsView(curMount);
+                        restoreScrollChain(scrollChain);
+                    }
+                }
+                if (typeof saveToolsetEnabled !== 'function') {
+                    notice(`⚠️ Toolset-Toggle fehlgeschlagen: ${e.message || e}`);
+                }
+            }
+        });
     }
 
     async function applyToolsetPreset(presetId) {
-        const mount = state.toolsetsMount || document.getElementById('capabilities-body');
-        const scrollChain = captureScrollChain(mount);
-        try {
-            const res = await fetch(`${base()}/api/toolsets/preset`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ preset: presetId }),
-            });
-            const data = await res.json();
-            if (!res.ok || data.success === false) {
-                notice(`⚠️ Toolset-Preset fehlgeschlagen: ${data.error || res.status}`);
+        state.toolsetsMutationEpoch += 1;
+        return enqueueToolsetMutation(async () => {
+            const mount = state.toolsetsMount || document.getElementById('capabilities-body');
+            try {
+                const res = await fetch(`${base()}/api/toolsets/preset`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ preset: presetId }),
+                });
+                const data = await res.json().catch(() => null);
+                if (!res.ok || !data || data.success === false) {
+                    notice(`⚠️ Toolset-Preset fehlgeschlagen: ${(data && data.error) || `HTTP ${res.status}`}`);
+                    return;
+                }
+                notice(`✅ Preset „${data.label || presetId}“ aktiviert (${data.tool_count || 0} Tools · ${formatSchemaTokensCompact(data.estimated_tokens)})`);
+                if (state.toolsetsInFlight > 1) {
+                    // Weitere Mutationen warten bereits in der Queue — erst nach Ablauf synchronisieren.
+                    state.toolsetsNeedsResync = true;
+                } else if (isMountConnected(mount)) {
+                    await renderToolsetsTab(mount, { silent: true, fromPresetTail: true });
+                }
+            } catch (e) {
+                notice(`⚠️ Toolset-Preset fehlgeschlagen: ${e.message || e}`);
+            }
+        });
+    }
+
+    function syncToolsetsFromEvent(data) {
+        const mount = state.toolsetsMount;
+        if (!isMountConnected(mount)) return;
+        if (!data || typeof data !== 'object') return;
+        const isToolsetEvent = data.type === 'toolsets_updated';
+        const key = String(data.key || '');
+        const isRelevantConfigSync = data.type === 'config_synced'
+            && (key === 'toolsets' || key.startsWith('toolset.') || key === 'memory.memory_enabled');
+        if (!isToolsetEvent && !isRelevantConfigSync) return;
+
+        if (isToolsetEvent && data.id && typeof data.enabled === 'boolean') {
+            if (state.toolsetsInFlight > 0) {
+                const cur = state.toolsetsCatalog.find(t => t.id === data.id);
+                const isOwnToggle = Object.prototype.hasOwnProperty.call(state.toolsetsPendingSeq, data.id)
+                    && cur && (cur.enabled !== false) === data.enabled;
+                if (!isOwnToggle) {
+                    state.toolsetsNeedsResync = true;
+                }
                 return;
             }
-            notice(`✅ Preset „${data.label || presetId}“ aktiviert (${data.tool_count || 0} Tools · ${formatSchemaTokensCompact(data.estimated_tokens)})`);
-            await renderToolsetsTab(mount);
+            state.toolsetsLastCommitted[data.id] = data.enabled;
+            const entry = state.toolsetsCatalog.find(t => t.id === data.id);
+            if (!entry) {
+                renderToolsetsTab(mount, { silent: true });
+                return;
+            }
+            if ((entry.enabled !== false) === data.enabled) return;
+            entry.enabled = data.enabled;
+            recomputeToolsetPresetBadges();
+            const scrollChain = captureScrollChain(mount);
+            renderToolsetsView(mount);
             restoreScrollChain(scrollChain);
-        } catch (e) {
-            notice(`⚠️ Toolset-Preset fehlgeschlagen: ${e.message || e}`);
+            return;
         }
+
+        if (state.toolsetsInFlight > 0) {
+            state.toolsetsNeedsResync = true;
+            return;
+        }
+        renderToolsetsTab(mount, { silent: true });
     }
 
     // ========================================================================
@@ -2395,6 +2576,7 @@
         renderToolsetsTab,
         toggleToolset,
         applyToolsetPreset,
+        syncToolsetsFromEvent,
 
         renderMcpTab,
         switchMcpSubTab: (tab) => {
