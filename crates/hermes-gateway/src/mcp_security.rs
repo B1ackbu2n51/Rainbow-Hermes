@@ -361,14 +361,14 @@ impl McpSecurityPolicy {
             "docker" => {
                 let img = match self.sandbox_image.as_deref() {
                     Some(s) => validate_container_image(s)?,
-                    None => "node:22-alpine".to_string(),
+                    None => "node:26-alpine".to_string(),
                 };
                 Ok(SandboxBackend::Docker(img))
             }
             "podman" => {
                 let img = match self.sandbox_image.as_deref() {
                     Some(s) => validate_container_image(s)?,
-                    None => "node:22-alpine".to_string(),
+                    None => "node:26-alpine".to_string(),
                 };
                 Ok(SandboxBackend::Podman(img))
             }
@@ -1696,7 +1696,7 @@ mod tests {
 
         // 5. `docker` wrapper enforces `--network=none`, `--read-only`, `--cap-drop=ALL`, `--pids-limit=32`
         let (dbin, dargs) = wrap_mcp_stdio_command_for_backend(
-            &SandboxBackend::Docker("node:22-alpine".to_string()),
+            &SandboxBackend::Docker("node:26-alpine".to_string()),
             "node",
             &["server.js".to_string()],
             tmp.path(),

@@ -2819,3 +2819,152 @@ async fn v0518_sandbox_artifacts_bridge_and_live_status_enforce_guards() {
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn v0519_preview_libs_enforce_allowlist_and_rewrite_cdn_urls_offline() {
+    let (mut state, db) = make_state();
+    // Enforce loopback token to verify opaque-origin `<iframe sandbox="allow-scripts">` access
+    // is permitted ONLY for the 5 allowlisted read-only preview-libs and never for arbitrary paths.
+    db.set_config("gateway.require_loopback_token", "true").unwrap();
+    state.api_token = Some("v0519-secret-token".to_string());
+    let (base, handle) = spawn_loopback_gateway(state).await;
+    let client = no_redirect_client();
+
+    let nonce = hermes_gateway::web_ui::preview_libs_boot_nonce();
+
+    // 1. All 5 allowlisted offline preview libraries serve with nosniff + CORS `*` under boot nonce,
+    //    AND every relative `./...` ES module specifier resolves cleanly within the allowlist!
+    for lib in hermes_gateway::web_ui::ALLOWED_PREVIEW_LIB_FILES {
+        let resp = client
+            .get(format!("{base}/api/artifacts/preview-libs/{nonce}/{lib}"))
+            .header("Origin", "null")
+            .header("Sec-Fetch-Site", "cross-site")
+            .header("Sec-Fetch-Dest", "script")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "expected 200 for {lib}");
+        assert_eq!(
+            resp.headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+        let bytes = resp.bytes().await.unwrap();
+        assert!(bytes.len() > 1000);
+        let text = String::from_utf8_lossy(&bytes);
+        for pat in ["from\"./", "from './", "from \"./", "from'./"] {
+            let mut rest = text.as_ref();
+            while let Some(pos) = rest.find(pat) {
+                let after = &rest[pos + pat.len()..];
+                let quote = if pat.contains('"') { '"' } else { '\'' };
+                if let Some(end) = after.find(quote) {
+                    let target = &after[..end];
+                    assert!(
+                        hermes_gateway::web_ui::ALLOWED_PREVIEW_LIB_FILES.contains(&target)
+                            && hermes_gateway::web_ui::get_embedded_preview_lib(target).is_some(),
+                        "{lib} imports missing relative module './{target}'"
+                    );
+                }
+                rest = after;
+            }
+        }
+    }
+
+    // 2. Missing/wrong nonce, non-allowlisted path, non-script Sec-Fetch-Dest & foreign origin fail closed
+    let wrong_nonce = client
+        .get(format!(
+            "{base}/api/artifacts/preview-libs/00000000000000000000000000000000/mermaid.min.js"
+        ))
+        .header("Origin", "null")
+        .header("Sec-Fetch-Dest", "script")
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(wrong_nonce.status(), StatusCode::OK);
+
+    let non_script_dest = client
+        .get(format!("{base}/api/artifacts/preview-libs/{nonce}/mermaid.min.js"))
+        .header("Origin", "null")
+        .header("Sec-Fetch-Dest", "empty")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(non_script_dest.status(), StatusCode::FORBIDDEN);
+
+    let bad_file = client
+        .get(format!("{base}/api/artifacts/preview-libs/{nonce}/index.html"))
+        .header("Origin", "null")
+        .header("Sec-Fetch-Dest", "script")
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(bad_file.status(), StatusCode::OK);
+
+    let bad_origin = client
+        .get(format!("{base}/api/artifacts/preview-libs/{nonce}/mermaid.min.js"))
+        .header("Origin", "https://evil.example")
+        .header("Sec-Fetch-Dest", "script")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
+
+    // 3. Staged HTML rewrites known CDN links + bare local libs to nonce-scoped paths, preserves
+    //    JSON-escaped quotes (zero backslash breakout!), keeps UMD/ESM parity, and scopes CSP strictly
+    //    to exact host + `/api/artifacts/preview-libs/{nonce}/` (no wildcard ports!)
+    let stage_resp: Value = client
+        .post(format!("{base}/api/artifacts/preview-stage"))
+        .bearer_auth("v0519-secret-token")
+        .json(&json!({
+            "content": "<script type=\"importmap\">{\"imports\":{\"three\":\"https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.min.js\",\"oc\":\"https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/controls/OrbitControls.js\"}}</script><script src=\"/api/artifacts/preview-libs/mermaid.min.js\"></script><script src=\"https://cdn.jsdelivr.net/npm/p5@2.4.0/lib/p5.min.js\"></script><script src=\"https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.min.js\"></script><script>const src=\"A[\\\"https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/controls/OrbitControls.js?x=1\\\"]\";</script>"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stage_resp["ok"], true);
+    let url = stage_resp["url"].as_str().unwrap();
+    let render_resp = client
+        .get(format!("{base}{url}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(render_resp.status(), StatusCode::OK);
+    let csp = render_resp
+        .headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(csp.contains("connect-src 'none'"), "connect-src must stay none: {csp}");
+    assert!(
+        !csp.contains("127.0.0.1:*") && !csp.contains("localhost:*"),
+        "CSP must never allow wildcard local ports: {csp}"
+    );
+    assert!(
+        csp.contains(&format!("/api/artifacts/preview-libs/{nonce}/")),
+        "CSP must scope script-src to exact boot-nonce preview-libs prefix: {csp}"
+    );
+    let body = render_resp.text().await.unwrap();
+    assert!(body.contains(&format!("/api/artifacts/preview-libs/{nonce}/three.module.min.js")));
+    assert!(body.contains(&format!("/api/artifacts/preview-libs/{nonce}/OrbitControls.js")));
+    assert!(body.contains(&format!("/api/artifacts/preview-libs/{nonce}/mermaid.min.js")));
+    assert!(body.contains(&format!("/api/artifacts/preview-libs/{nonce}/p5.min.js")));
+    // Classic UMD `three.min.js` must NOT be corrupted into an ES module import
+    assert!(body.contains("https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.min.js"));
+    // Backslash escape before quote inside JSON string must remain intact (no string breakout!)
+    assert!(
+        body.contains(&format!("/api/artifacts/preview-libs/{nonce}/OrbitControls.js\\\"")),
+        "JSON backslash escape before quote was eaten! body={body}"
+    );
+
+    handle.abort();
+}

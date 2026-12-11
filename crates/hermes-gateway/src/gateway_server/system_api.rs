@@ -7,13 +7,14 @@ use axum::{
 use serde_json::json;
 use super::types::ConfigSetRequest;
 
-/// Offizieller SHA-256-Hash des Python-3.12.8-Windows-64-Bit-Installers (`python-3.12.8-amd64.exe`).
-/// Audit-S6: Fail-Closed-Integritätsprüfung vor Ausführung im Fallback-Installationspfad.
-pub(crate) const PYTHON_3128_AMD64_SHA256: &str =
-    "71bd44e6b0e91c17558963557e4cdb80b483de9b0a0a9717f06cf896f95ab598";
+/// Offizieller SHA-256-Hash des Python-3.14.11-Windows-64-Bit-Installers (`python-3.14.11-amd64.exe`).
+/// Audit-S6 / v0.5.19: Vereinheitlicht mit `hermes-installer` auf Python 3.14.11 (vollständige
+/// `cp314`-Wheel-Abdeckung für `onnxruntime`/`faster-whisper`/`piper-tts`; Fail-Closed-Integritätsprüfung).
+pub(crate) const PYTHON_31411_AMD64_SHA256: &str =
+    "6151191bc5710e215e92edd214056313415330105e563c8028b78054539dabae";
 
 /// Erzeugt das gehärtete PowerShell-Skript für den Windows-Python-Fallback-Installer:
-/// isoliertes eindeutiges Temp-Verzeichnis, zwingender SHA-256-Pin (`PYTHON_3128_AMD64_SHA256`),
+/// isoliertes eindeutiges Temp-Verzeichnis, zwingender SHA-256-Pin (`PYTHON_31411_AMD64_SHA256`),
 /// Windows-Authenticode-Signaturprüfung (Python Software Foundation) und Aufräumen im `finally`-Block.
 pub(crate) fn build_verified_python_install_script() -> String {
     format!(
@@ -22,20 +23,37 @@ pub(crate) fn build_verified_python_install_script() -> String {
          $dir = Join-Path $env:TEMP ('hermes-py-' + [Guid]::NewGuid().ToString('N')); \
          New-Item -ItemType Directory -Path $dir -Force | Out-Null; \
          try {{ \
-           $exe = Join-Path $dir 'python-3.12.8-amd64.exe'; \
-           Invoke-WebRequest -Uri 'https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe' -OutFile $exe; \
+           $exe = Join-Path $dir 'python-3.14.11-amd64.exe'; \
+           Invoke-WebRequest -UseBasicParsing -Uri 'https://www.python.org/ftp/python/3.14.11/python-3.14.11-amd64.exe' -OutFile $exe; \
            $got = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant(); \
            if ($got -ne '{sha256}') {{ throw ('SHA-256 mismatch: ' + $got) }}; \
            $sig = Get-AuthenticodeSignature -FilePath $exe; \
-           if ($sig.Status -ne 'Valid' -or -not ($sig.SignerCertificate.Subject -like '*Python Software Foundation*')) {{ \
+           if ($sig.Status -ne 'Valid' -or -not $sig.SignerCertificate -or $sig.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -ne 'Python Software Foundation') {{ \
              throw ('Authenticode verification failed: ' + $sig.Status) \
            }}; \
            Start-Process -FilePath $exe -ArgumentList '/quiet InstallAllUsers=0 PrependPath=1 Include_test=0 Include_pip=1' -Wait; \
          }} finally {{ \
            Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue \
          }}",
-        sha256 = PYTHON_3128_AMD64_SHA256
+        sha256 = PYTHON_31411_AMD64_SHA256
     )
+}
+
+fn resolve_system_powershell_exe() -> std::path::PathBuf {
+    if cfg!(windows) {
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let candidate = std::path::PathBuf::from(sys_root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+        std::path::PathBuf::from("powershell.exe")
+    } else {
+        std::path::PathBuf::from("powershell")
+    }
 }
 
 impl AppState {
@@ -799,15 +817,16 @@ impl GatewayServer {
                         "install",
                         "-e",
                         "--id",
-                        "Python.Python.3.12",
+                        "Python.Python.3.14",
                         "--accept-package-agreements",
                         "--accept-source-agreements",
                     ])
                     .status();
             }
+            let ps_exe = resolve_system_powershell_exe();
             if detect_py().is_none() {
                 let script = build_verified_python_install_script();
-                let _ = std::process::Command::new("powershell")
+                let _ = std::process::Command::new(&ps_exe)
                     .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
                     .status();
             }
@@ -829,7 +848,7 @@ impl GatewayServer {
                          }}; \
                          if ($changed) {{ [Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), 'User') }}"
                     );
-                    let _ = std::process::Command::new("powershell")
+                    let _ = std::process::Command::new(&ps_exe)
                         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
                         .status();
                 }
@@ -844,7 +863,7 @@ impl GatewayServer {
                 Json(json!({
                     "ok": false,
                     "installed": false,
-                    "error": "Python 3 konnte nicht automatisch installiert werden. Bitte Python 3.12 von python.org installieren."
+                    "error": "Python 3 konnte nicht automatisch installiert werden. Bitte Python 3.14 von python.org installieren."
                 }))
             }
         })
@@ -898,7 +917,7 @@ impl GatewayServer {
 
         // L-03: PowerShell-Aufruf nur auf Windows; andere Plattformen nutzen den UDP-Probe-Weg.
         if cfg!(target_os = "windows")
-            && let Ok(output) = std::process::Command::new("powershell")
+            && let Ok(output) = std::process::Command::new(resolve_system_powershell_exe())
                 .args([
                     "-NoProfile",
                     "-NonInteractive",

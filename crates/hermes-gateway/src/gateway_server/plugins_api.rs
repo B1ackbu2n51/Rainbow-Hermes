@@ -710,15 +710,26 @@ impl GatewayServer {
         let ghidra_ready = Self::ghidra_bridge_ready();
         let graphify_ready = Self::graphify_bridge_ready();
 
-        let mut installed = vec![
-            json!({
+        let show_timeline_plugin = configs
+            .get("build.variant")
+            .is_some_and(|v| v.eq_ignore_ascii_case("tl"))
+            || configs
+                .get("plugin.timeline-erp-sync.enabled")
+                .is_some_and(|v| v == "true")
+            || configs
+                .get("toolset.timeline")
+                .is_some_and(|v| v == "true");
+
+        let mut installed = Vec::new();
+        if show_timeline_plugin {
+            installed.push(json!({
                 "id": "timeline-erp-sync",
                 "name": "TimeLine ERP Sync & Source Companion",
                 "version": "1.0.0",
                 "author": "Antigravity & Hermes",
                 "description": "Dedizierte TimeLine V13/V14 Integration für WHO/BO, Custom-Deploy und ZUGFeRD.",
                 "category": "ERP & Business",
-                "enabled": configs.get("plugin.timeline-erp-sync.enabled").map(|v| v == "true").unwrap_or(true),
+                "enabled": configs.get("plugin.timeline-erp-sync.enabled").map(|v| v == "true").unwrap_or(false),
                 "is_installed": true,
                 "is_builtin": true,
                 "implemented": false,
@@ -728,7 +739,9 @@ impl GatewayServer {
                     "server_url": { "type": "string", "label": "TimeLine Server / Service-URL", "description": "REST- oder Service-Endpunkt der TimeLine-Instanz", "default": "http://localhost:8090" },
                     "zugferd_validation": { "type": "boolean", "label": "ZUGFeRD / XRechnung Validierung", "description": "EN16931 Schema-Checks bei Beleg-Workflows aktivieren", "default": true }
                 }
-            }),
+            }));
+        }
+        installed.extend([
             json!({
                 "id": "python-repl",
                 "name": "Python REPL Runner",
@@ -762,7 +775,7 @@ impl GatewayServer {
                 "status": if docker_available { "rust-native" } else { "requires-config" },
                 "config_schema": {
                     "runtime": { "type": "string", "label": "Container-Runtime", "description": "Verwendete Container-Engine", "enum": ["docker", "podman", "wsl2"], "default": "docker" },
-                    "default_image": { "type": "string", "label": "Standard-Image", "description": "Basis-Container-Image für isolierte Läufe", "default": "python:3.12-slim" },
+                    "default_image": { "type": "string", "label": "Standard-Image", "description": "Basis-Container-Image für isolierte Läufe", "default": "python:3.14-slim" },
                     "auto_remove": { "type": "boolean", "label": "Container automatisch aufräumen (--rm)", "description": "Nach Ausführung Container sofort löschen", "default": true }
                 }
             }),
@@ -788,7 +801,7 @@ impl GatewayServer {
                     "vram_poll_interval_sec": { "type": "number", "label": "Monitor-Intervall (Sekunden)", "description": "Aktualisierungsintervall für Modell- und VRAM-Status", "default": 10 }
                 }
             }),
-        ];
+        ]);
 
         let marketplace = vec![
             json!({
@@ -892,7 +905,6 @@ impl GatewayServer {
                             "dashboard_auth/basic"
                                 | "disk-cleanup"
                                 | "model-providers/ai-gateway"
-                                | "timeline-erp-sync"
                         )
                     });
                 let saved_settings = configs
@@ -1004,7 +1016,6 @@ impl GatewayServer {
                                         "dashboard_auth/basic"
                                             | "disk-cleanup"
                                             | "model-providers/ai-gateway"
-                                            | "timeline-erp-sync"
                                     )
                                 });
                             let saved_settings = configs

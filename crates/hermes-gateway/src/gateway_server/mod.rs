@@ -447,6 +447,10 @@ impl GatewayServer {
                 get(Self::artifacts_preview_render_handler),
             )
             .route(
+                "/api/artifacts/preview-libs/{nonce}/{file}",
+                get(Self::artifacts_preview_libs_handler),
+            )
+            .route(
                 "/api/artifacts/delete",
                 post(Self::artifacts_delete_handler),
             )

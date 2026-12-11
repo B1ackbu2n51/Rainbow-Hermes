@@ -1359,14 +1359,26 @@ function loadController(ctx, filename) {
     assert.match(capJs, /\/api\/system\/install-python/);
     assert.match(indexHtml, /installPythonForConsole\(\)/);
 
-    // 15d. Capability seed baseline exists and only enables the user's local selection (not all 146 skills / 122 plugins)
+    // 15d. Capability seed baseline exists, is clean of dev-machine leaks, enforces Toolset > Plugin > Skill priority
     assert.ok(fs.existsSync(seedPath), 'default-state/capability-seed.json must exist');
     const seed = JSON.parse(fs.readFileSync(seedPath, 'utf8'));
-    assert.equal(seed.version, 'local-baseline-v1');
+    assert.equal(seed.version, 'clean-baseline-v2');
+    assert.equal(seed.configs['ui.experience_mode'], 'easy');
+    assert.equal(seed.configs['appearance.default_layout'], 'default');
+    assert.equal(seed.configs['toolset.desktop_ui'], 'true');
+    assert.equal(seed.configs['toolset.markdown_docs'], 'true');
+    assert.equal(seed.configs['toolset.computer_use'], 'false');
+    assert.equal(seed.configs['plugin.timeline-erp-sync.enabled'], 'false');
+    assert.equal(seed.configs['skill.computer-use.enabled'], 'false');
+    assert.equal(seed.configs['skill.hermes-history-ingest.enabled'], 'false');
+    assert.equal(seed.configs['plugin.docker-sandbox.enabled'], undefined);
+    assert.equal(seed.configs['plugin.local-inference-accel.enabled'], undefined);
+    assert.equal(seed.configs['plugin.ghidra-reverse-engineering.enabled'], undefined);
+    assert.equal(seed.configs['plugin.wireshark-network-analyzer.enabled'], undefined);
     const skillKeys = Object.keys(seed.configs).filter((k) => k.startsWith('skill.') && k.endsWith('.enabled'));
     const enabledSkillKeys = skillKeys.filter((k) => seed.configs[k] === 'true');
     assert.ok(skillKeys.length >= 140, `expected >=140 skill entries, got ${skillKeys.length}`);
-    assert.equal(enabledSkillKeys.length, 43, 'must match the 43 enabled skills from local hermes.db');
+    assert.equal(enabledSkillKeys.length, 21, 'must match the 21 curated Rainbow-Hermes default skills');
     const pluginKeys = Object.keys(seed.configs).filter((k) => k.startsWith('plugin.') && k.endsWith('.enabled'));
     const disabledPluginKeys = pluginKeys.filter((k) => seed.configs[k] === 'false');
     assert.ok(disabledPluginKeys.length >= 100, `expected >=100 disabled plugins in baseline, got ${disabledPluginKeys.length}`);
@@ -2347,7 +2359,7 @@ function loadController(ctx, filename) {
 
     const purifyJs = fs.readFileSync(path.join(__dirname, '..', 'ui', 'vendor', 'purify.min.js'), 'utf8');
     assert.ok(!purifyJs.includes('3.1.6'), 'DOMPurify must not be vulnerable 3.1.6');
-    assert.ok(purifyJs.includes('3.5.0'), 'DOMPurify must be upgraded to 3.5.0');
+    assert.ok(purifyJs.includes('3.5.1'), 'DOMPurify must be upgraded to 3.5.1');
 }
 
 // ---------------------------------------------------------------------------

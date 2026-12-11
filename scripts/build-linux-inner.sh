@@ -94,6 +94,7 @@ EOF
         --exclude='./screenshots' \
         --exclude='./workspace' \
         --exclude='./backups' \
+        --exclude='*.db' \
         --exclude='*.db-shm' \
         --exclude='*.db-wal' \
         --exclude='*.db-journal' \
@@ -106,6 +107,17 @@ EOF
         fi
         if [ -d "$TL_ROOT/default-state-skills" ]; then
             tar -C "$TL_ROOT/default-state-skills" -cf - . | tar -C "$stage_dir/usr/share/rusty-hermes/default-state/skills" -xf -
+        fi
+        if [ -f "$stage_dir/usr/share/rusty-hermes/default-state/capability-seed.json" ]; then
+            sed -i \
+                -e 's/"build\.variant": "standard"/"build.variant": "tl"/g' \
+                -e 's/"plugin\.timeline-erp-sync\.enabled": "false"/"plugin.timeline-erp-sync.enabled": "true"/g' \
+                -e 's/"skill\.timeline-customization\.enabled": "false"/"skill.timeline-customization.enabled": "true"/g' \
+                -e 's/"toolset\.timeline": "false"/"toolset.timeline": "true"/g' \
+                "$stage_dir/usr/share/rusty-hermes/default-state/capability-seed.json"
+            if command -v python3 >/dev/null 2>&1; then
+                python3 -m json.tool "$stage_dir/usr/share/rusty-hermes/default-state/capability-seed.json" >/dev/null
+            fi
         fi
     else
         rm -rf "$stage_dir/usr/share/rusty-hermes/default-state/skills"/timeline-*
@@ -154,6 +166,9 @@ if [ "$LINUX_VARIANT" = "standard" ] || [ "$LINUX_VARIANT" = "both" ]; then
     test -x "$SMOKE_BIN/hermes-cli"
     test -x "$SMOKE_BIN/rusty_hermes"
     ! test -e "$SMOKE_BIN/hermes"
+    test -f "$SMOKE_HOME/.hermes/capability-seed.json"
+    ! test -e "$SMOKE_HOME/.hermes/hermes.db"
+    HOME="$SMOKE_HOME" "$SMOKE_BIN/rusty_hermes" config get ui.experience_mode | grep -q "easy"
     test -f "$SMOKE_HOME/.hermes/hermes.db"
     test -f "$SMOKE_HOME/.hermes/SOUL.md"
     test -f "$SMOKE_HOME/.hermes/AGENTS.md"

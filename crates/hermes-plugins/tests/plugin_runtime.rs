@@ -1073,7 +1073,7 @@ async fn rh43_04_plugin_enforces_os_network_policy_and_blocks_native_extension_l
     );
     assert_eq!(
         select_plugin_sandbox_backend_from_availability(true, false, false, false, true, None),
-        SandboxBackend::Podman("python:3.12-slim".into())
+        SandboxBackend::Podman("python:3.14-slim".into())
     );
     assert_eq!(
         select_plugin_sandbox_backend_from_availability(true, false, false, false, false, None),

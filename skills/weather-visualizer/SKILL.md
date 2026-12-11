@@ -30,7 +30,7 @@ Nutze `urllib.request` in Python gegen Open-Meteo (kostenlos, ohne API-Key, DWD-
 3. **Zieltag wählen:** Bei „heute“ → Tagesindex `0` (`hourly[0:24]`, `daily[0]`); bei „morgen“ → Tagesindex `1` (`hourly[24:48]`, `daily[1]`).
 4. **Template direkt in Python kopieren & Marker ersetzen** (Quelle: `<skill_dir>/template.html` im Ordner dieses Skills, Ziel: `<output_dir>/wetter-<ort-slug>.html` — z. B. im aktuellen Arbeitsverzeichnis oder System-Temp-Ordner `tempfile.gettempdir()`):
    - `<title>__TITLE__</title>`, `<h1>__H1__</h1>`
-   - Datenblöcke per Regex zwischen den Kommentarmarkern ersetzen (mit `"\n"` am Anfang/Ende):
+   - Datenblöcke per Regex zwischen den Kommentarmarkern ersetzen (genau doppelter Unterstrich `__`, z. B. `re.sub(r'/\*__DATA_HOURS_START__\*/.*?/\*__DATA_HOURS_END__\*/', '\n' + hours_js + '\n', html, flags=re.S)`):
      - `/*__DATA_HOURS_START__*/` … `/*__DATA_HOURS_END__*/` → `const HOURS=[{h,t,risk,p,w,d,dir}, ...];` (`dir` aus Grad via 8er-Kompass, `d` über WMO-Code-Dict)
      - `/*__DATA_DAYS_START__*/` … `/*__DATA_DAYS_END__*/` → `const DAYS=[{dow,date,tmax,tmin,p,note,flag?}, ...];`
      - `/*__HERO_START__*/` … `/*__HERO_END__*/` → `const HERO=[["🌡️","... °C","Temperatur (H/T)"],["☔","... %","Regenrisiko"],["💧","... l/m²","Niederschlag"],["💨","... km/h","Böen max."],["⏱️","... hPa","Luftdruck"]];`

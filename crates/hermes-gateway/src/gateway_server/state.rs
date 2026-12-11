@@ -1583,6 +1583,15 @@ impl AppState {
                 .is_some_and(|tok| {
                     tok.len() == 64 && tok.chars().all(|c| c.is_ascii_hexdigit())
                 });
+        // v0.5.19: Statisch allowlistete Offline-Vorschau-Bibliotheken (read-only, ohne Nutzerdaten)
+        // für <iframe sandbox="allow-scripts"> mit opaker `null`-Origin — geschützt durch 128-Bit-Boot-Nonce.
+        let is_preview_static_lib = req_method == axum::http::Method::GET
+            && req_path
+                .strip_prefix("/api/artifacts/preview-libs/")
+                .and_then(|rest| rest.split_once('/'))
+                .is_some_and(|(nonce, file)| {
+                    crate::web_ui::is_valid_preview_lib_request(nonce, file)
+                });
         let is_signed_external_ingress = (req_method == axum::http::Method::GET
             && req_path == "/api/platforms/whatsapp_cloud/webhook")
             || (req_method == axum::http::Method::POST
@@ -1612,20 +1621,29 @@ impl AppState {
                         "Forbidden: ungültiger Host-Header (DNS-Rebinding-Schutz)",
                     );
                 }
-                if let Some(origin) = req.headers().get("origin").and_then(|v| v.to_str().ok())
+                if !is_preview_static_lib {
+                    if let Some(origin) = req.headers().get("origin").and_then(|v| v.to_str().ok())
+                        && !Self::is_allowed_local_origin(origin)
+                    {
+                        return Self::forbidden_json(
+                            "Forbidden: fremde Origin blockiert (CSRF-Schutz)",
+                        );
+                    }
+                    if let Some(sfs) = req
+                        .headers()
+                        .get("sec-fetch-site")
+                        .and_then(|v| v.to_str().ok())
+                        && sfs.trim().eq_ignore_ascii_case("cross-site")
+                    {
+                        return Self::forbidden_json("Forbidden: Cross-Site-Request blockiert");
+                    }
+                } else if let Some(origin) = req.headers().get("origin").and_then(|v| v.to_str().ok())
+                    && origin.trim() != "null"
                     && !Self::is_allowed_local_origin(origin)
                 {
                     return Self::forbidden_json(
-                        "Forbidden: fremde Origin blockiert (CSRF-Schutz)",
+                        "Forbidden: fremde Origin für Vorschau-Bibliothek blockiert",
                     );
-                }
-                if let Some(sfs) = req
-                    .headers()
-                    .get("sec-fetch-site")
-                    .and_then(|v| v.to_str().ok())
-                    && sfs.trim().eq_ignore_ascii_case("cross-site")
-                {
-                    return Self::forbidden_json("Forbidden: Cross-Site-Request blockiert");
                 }
             }
             if is_login_post {
@@ -1640,7 +1658,7 @@ impl AppState {
                 }
                 return resp;
             }
-            if is_signed_external_ingress || is_staged_preview_render {
+            if is_signed_external_ingress || is_staged_preview_render || is_preview_static_lib {
                 return next.run(req).await;
             }
             if has_valid_remote_onetime_token {
@@ -1725,6 +1743,31 @@ impl AppState {
                 state.clear_auth_failures(peer.ip());
             }
             return resp;
+        }
+        if is_preview_static_lib {
+            if let Some(origin) = req.headers().get("origin").and_then(|v| v.to_str().ok())
+                && origin.trim() != "null"
+                && !Self::is_allowed_local_origin(origin)
+            {
+                let host_hdr = req
+                    .headers()
+                    .get("host")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .trim();
+                let origin_host = origin
+                    .trim()
+                    .strip_prefix("https://")
+                    .or_else(|| origin.trim().strip_prefix("http://"))
+                    .unwrap_or("")
+                    .trim_end_matches('/');
+                if host_hdr.is_empty() || !origin_host.eq_ignore_ascii_case(host_hdr) {
+                    return Self::forbidden_json(
+                        "Forbidden: fremde Origin für Vorschau-Bibliothek blockiert",
+                    );
+                }
+            }
+            return next.run(req).await;
         }
         if is_signed_external_ingress || is_staged_preview_render {
             return next.run(req).await;
@@ -2242,7 +2285,7 @@ mod token_gate_tests {
     async fn audit_s1_auth_rate_limiter_blocks_login_bruteforce_with_429_and_s6_python_script_pins_sha256() {
         // 1. Audit-S6: Verified Python fallback script pins SHA-256 + Authenticode + isolated temp dir
         let py_script = crate::gateway_server::system_api::build_verified_python_install_script();
-        assert!(py_script.contains(crate::gateway_server::system_api::PYTHON_3128_AMD64_SHA256));
+        assert!(py_script.contains(crate::gateway_server::system_api::PYTHON_31411_AMD64_SHA256));
         assert!(py_script.contains("Get-FileHash"));
         assert!(py_script.contains("Get-AuthenticodeSignature"));
         assert!(py_script.contains("Python Software Foundation"));

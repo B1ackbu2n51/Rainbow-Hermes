@@ -108,7 +108,7 @@ pub fn select_plugin_sandbox_backend_from_availability(
     use hermes_tools::sandbox::{SandboxBackend, validate_container_image};
     let img = container_image
         .and_then(|s| validate_container_image(s).ok())
-        .unwrap_or_else(|| "python:3.12-slim".to_string());
+        .unwrap_or_else(|| "python:3.14-slim".to_string());
     if !is_windows && has_bwrap {
         return SandboxBackend::Bwrap;
     }
@@ -202,7 +202,7 @@ pub fn parse_plugin_sandbox_backend(
                 Some(s) if !s.trim().is_empty() => {
                     validate_container_image(s).map_err(|e| anyhow!(e))?
                 }
-                _ => "python:3.12-slim".to_string(),
+                _ => "python:3.14-slim".to_string(),
             };
             Ok(SandboxBackend::Docker(img))
         }
@@ -211,7 +211,7 @@ pub fn parse_plugin_sandbox_backend(
                 Some(s) if !s.trim().is_empty() => {
                     validate_container_image(s).map_err(|e| anyhow!(e))?
                 }
-                _ => "python:3.12-slim".to_string(),
+                _ => "python:3.14-slim".to_string(),
             };
             Ok(SandboxBackend::Podman(img))
         }
@@ -985,7 +985,7 @@ pub fn wrap_plugin_command_for_backend(
                 "podman"
             };
             let safe_image = hermes_tools::sandbox::validate_container_image(image)
-                .unwrap_or_else(|_| "python:3.12-slim".to_string());
+                .unwrap_or_else(|_| "python:3.14-slim".to_string());
             let mut args = vec![
                 "run".to_string(),
                 "--rm".to_string(),

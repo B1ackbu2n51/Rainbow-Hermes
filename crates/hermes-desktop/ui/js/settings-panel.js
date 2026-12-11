@@ -8,7 +8,7 @@
             {
                 id: 'model', title: 'Modell', icon: '📦',
                 subpages: [
-                    { id: 'main', title: 'Hauptmodell', fields: [
+                    { id: 'main', title: 'Hauptmodell', easy: true, fields: [
                         { key: 'model', label: 'Standard-Modell', hint: 'Wird für neue Konversationen verwendet.', type: 'text', def: '' },
                         { key: 'model_context_length', label: 'Kontextfenster des Hauptmodells (Überschreibung)', hint: 'Überschreibt das Kontextfenster (0 für automatische Erkennung).', type: 'number', def: '0' },
                         { key: 'agent.max_tokens_sync_context', label: 'Max Tokens an Kontextlänge koppeln (max_tokens = Kontextlänge)', hint: 'Gleicht max_tokens standardmäßig automatisch mit der eingestellten Kontextlänge ab.', type: 'boolean', def: true },
@@ -34,7 +34,7 @@
                         { key: 'delegation.max_concurrent_children', label: 'Parallele Subagenten', hint: 'Maximal gleichzeitig aktive Subagenten.', type: 'number', def: '3' },
                         { key: 'delegation.child_timeout_seconds', label: 'Subagent-Timeout (s)', hint: 'Timeout pro Subagent in Sekunden.', type: 'number', def: '300' }
                     ]},
-                    { id: 'local-gguf', title: 'Benutzerdefinierte Endpunkte & Lokale Server', customRenderer: 'localModelsManagerPanel' }
+                    { id: 'local-gguf', title: 'Benutzerdefinierte Endpunkte & Lokale Server', easy: true, customRenderer: 'localModelsManagerPanel' }
                 ]
             },
             {
@@ -43,6 +43,7 @@
                     {
                         id: 'behavior',
                         title: 'Profile, Persona & Verhalten',
+                        easy: true,
                         keywords: 'profile profil soul soul.md agents agents.md user user.md memory memory.md persona persönlichkeit',
                         fields: [
                             { key: 'display.personality', label: 'Persönlichkeit (Stil)', hint: 'Standard-Assistenten-Stil für neue Konversationen.', type: 'select', options: ['Hermes', 'Helpful', 'Concise', 'Curious', 'Academic'], def: 'Hermes' },
@@ -59,12 +60,13 @@
             {
                 id: 'appearance', title: 'Darstellung', icon: '🎨',
                 subpages: [
-                    { id: 'general', title: 'Allgemein & UI-Skalierung', fields: [
+                    { id: 'general', title: 'Allgemein & UI-Skalierung', easy: true, fields: [
+                        { key: 'ui.experience_mode', label: 'Benutzermodus (Easy / Developer)', hint: 'Easy-Modus vereinfacht Einstellungen für KI-Einsteiger (ohne Konsole beim Start); Developer-Modus zeigt alle Profi-Optionen.', type: 'select', options: ['easy', 'developer'], def: 'easy' },
                         { key: 'ui.language', label: 'Oberflächensprache (Language)', hint: 'Sprache der Desktop-Oberfläche (Deutsch / Englisch; über Locale-Registry für weitere Sprachen erweiterbar).', type: 'select', options: ['de', 'en'], def: 'de' },
                         { key: 'appearance.mode', label: 'Theme-Modus', hint: 'Farbschema der Desktop-Oberfläche.', type: 'select', options: ['Dark', 'Light', 'System'], def: 'Dark' },
                         { key: 'appearance.vibrancy', label: 'Glass & Vibrancy Transparenz', hint: 'Aero/Mica Fenstertransparenz-Effekt.', type: 'boolean', def: true }
                     ]},
-                    { id: 'theme', title: `Design & ${count} Theme-Presets`, customRenderer: 'themeGrid' },
+                    { id: 'theme', title: `Design & ${count} Theme-Presets`, easy: true, customRenderer: 'themeGrid' },
                     { id: 'typography', title: 'Typografie & Schriften', fields: [
                         { key: 'appearance.font_sans', label: 'UI-Schriftart', hint: 'System-Schriftart für Menüs.', type: 'text', def: 'Segoe UI, system-ui' },
                         { key: 'appearance.font_mono', label: 'Code-Schriftart', hint: 'Monospace-Schriftart für Terminal & Codeblöcke.', type: 'text', def: 'JetBrains Mono, Consolas' }
@@ -76,7 +78,7 @@
                         { key: 'appearance.compact_mode', label: 'Kompakte Nachrichten', hint: 'Verringert Abstände zwischen Nachrichten.', type: 'boolean', def: false },
                         { key: 'appearance.vibe_hearts', label: 'Vibe Hearts Animationen', hint: 'Zeigt lebendige Reaktions-Herzen.', type: 'boolean', def: true }
                     ]},
-                    { id: 'pet', title: 'Begleiter (Pets)', fields: [
+                    { id: 'pet', title: 'Begleiter (Pets)', easy: true, fields: [
                         { key: 'pet.enabled', label: 'Desktop Pet anzeigen', hint: 'Zeigt den animierten Begleiter am Bildschirmrand an.', type: 'boolean', def: false },
                         { key: 'pet.species', label: 'Begleiter (Katze)', hint: 'Wähle deinen Begleiter: Kira, Jule, Luna oder Darcy.', type: 'select', options: ['kira', 'jule', 'luna', 'darcy'], def: 'kira' },
                         { key: 'pet.scale', label: 'Pet Größe', hint: 'Skalierung des Begleiters.', type: 'range', min: '0.5', max: '2.0', step: '0.1', def: '1.0' },
@@ -87,7 +89,7 @@
             {
                 id: 'workspace', title: 'Arbeitsbereich', icon: '🖥️',
                 subpages: [
-                    { id: 'projects', title: 'Projekte & Git-Erkennung', fields: [
+                    { id: 'projects', title: 'Projekte & Git-Erkennung', easy: true, fields: [
                         { key: 'terminal.cwd', label: 'Arbeitsverzeichnis', hint: 'Standard-Arbeitsverzeichnis für Terminal & Dateitools (leer = aktuelles Verzeichnis).', type: 'text', def: '' },
                         { key: 'desktop.repo_scan_enabled', label: 'Automatische Git-Repository-Erkennung', hint: 'Sucht lokale Ordner automatisch nach Git-Repositories ab.', type: 'boolean', def: true }
                     ]},
@@ -104,13 +106,13 @@
             {
                 id: 'safety', title: 'Sicherheit', icon: '🛡️',
                 subpages: [
-                    { id: 'effective-security', title: 'Effektive Sicherheitslage', keywords: 'ampel security status sandbox floor audit effective', customRenderer: 'effectiveSecurityPanel' },
-                    { id: 'approvals', title: 'Freigaben & Approvals', fields: [
+                    { id: 'effective-security', title: 'Effektive Sicherheitslage', easy: true, keywords: 'ampel security status sandbox floor audit effective', customRenderer: 'effectiveSecurityPanel' },
+                    { id: 'approvals', title: 'Freigaben & Approvals', easy: true, fields: [
                         { key: 'approvals.mode', label: 'Freigabemodus (Approvals)', hint: 'Freigabeverhalten für Shell- und Toolbefehle.', type: 'select', options: ['smart', 'manual', 'off'], def: 'smart' },
                         { key: 'approvals.timeout', label: 'Freigabe-Timeout (s)', hint: 'Wartezeit für manuelle Freigaben in Sekunden.', type: 'number', def: '120' },
                         { key: 'command_allowlist', label: 'Befehls-Allowlist', hint: 'Kommaseparierte Liste immer erlaubter Befehle.', type: 'text', def: 'git status, cargo test, dir, ls' }
                     ]},
-                    { id: 'privacy', title: 'Datenschutz & Privatsphäre', keywords: 'security profile strict standard prompt guard fail_closed fail-closed schutz', fields: [
+                    { id: 'privacy', title: 'Datenschutz & Privatsphäre', easy: true, keywords: 'security profile strict standard prompt guard fail_closed fail-closed schutz', fields: [
                         { key: 'security.profile', label: 'Sicherheitsprofil (Prompt Guard Fail-Closed)', hint: 'Zero-Trust CLI-geschützt (`rusty_hermes config set security.profile strict`). Im Profil "strict" sind Prompt Guard Fail-Closed, strenge Allowlist-Sperre und Live-Lease-Schutz dauerhaft aktiv.', type: 'select', options: ['standard', 'strict'], def: 'standard', cliOnly: true },
                         { key: 'security.prompt_guard.fail_closed', label: 'Prompt Guard Fail-Closed (Effektiver Status & CLI-Override)', hint: 'Im Sicherheitsprofil "strict" ist Fail-Closed automatisch aktiv. Das explizite Einzel-Flag ist Zero-Trust CLI-geschützt — nutze das Sicherheitsprofil oben für die bequeme Aktivierung über die Einstellungen.', type: 'boolean', def: false, cliOnly: true },
                         { key: 'security.redact_secrets', label: 'Secrets automatisch maskieren', hint: 'Erkannte API-Keys und Passwörter vor dem Modell maskieren.', type: 'boolean', def: true },
@@ -153,7 +155,7 @@
                         { key: 'terminal.sandbox_always_mount_mode', label: 'Optionaler Sandbox Immer-Mount (/shared)', hint: 'Bindet ein dediziertes Verzeichnis immer in die Sandbox ein (Standard: off; wahlweise ro = Nur Lesen oder rw = Lesen & Schreiben).', type: 'select', options: ['off', 'ro', 'rw'], def: 'off' },
                         { key: 'terminal.sandbox_always_mount_dir', label: 'Immer-Mount Verzeichnis (/shared)', hint: 'Host-Pfad für den optionalen Sandbox Immer-Mount (/shared). Nur aktiv, wenn der Modus oben auf ro oder rw steht.', type: 'text', def: '' },
                         { key: 'permissions.sandbox_backend', label: 'Sandbox-Backend (OS / WSL2 / Container)', hint: 'Ausführungs-Isolation für Shell-Befehle. Hinweis: Windows "os" nutzt nur Job Objects (Prozess-/RAM-Limits) und bietet KEINE Dateisystem- oder Netzwerk-Namespace-Isolation; für untrusted/autonome Shell-Workloads wsl_bwrap (WSL2 Bubblewrap) oder docker/podman verwenden (Zero-Trust: Änderung nur per CLI).', type: 'select', options: ['os', 'bwrap', 'wsl_bwrap', 'docker', 'podman'], def: 'os', cliOnly: true },
-                        { key: 'permissions.sandbox_image', label: 'Sandbox Container-Image (docker/podman)', hint: 'Container-Image für das docker-/podman-Sandbox-Backend. Empfohlen: hermes-sandbox:dev (bauen & aktivieren via `rusty_hermes sandbox build-image --activate`; weitere Presets: hermes-sandbox:minimal, python:3.12-slim, node:22-alpine, rust:1-bookworm — Zero-Trust: Änderung nur per CLI).', type: 'text', def: 'alpine:3.20', cliOnly: true },
+                        { key: 'permissions.sandbox_image', label: 'Sandbox Container-Image (docker/podman)', hint: 'Container-Image für das docker-/podman-Sandbox-Backend. Empfohlen: hermes-sandbox:dev (bauen & aktivieren via `rusty_hermes sandbox build-image --activate`; weitere Presets: hermes-sandbox:minimal, python:3.14-slim, node:26-alpine, rust:1-bookworm — Zero-Trust: Änderung nur per CLI).', type: 'text', def: 'alpine:3.23', cliOnly: true },
                         { key: 'permissions.sandbox_max_memory_mb', label: 'Max. Speicher pro Prozess (MB)', hint: 'Speicherlimit für Kindprozesse (0 = deaktiviert).', type: 'number', def: '2048' },
                         { key: 'permissions.sandbox_max_processes', label: 'Max. Kindprozesse (PIDs-Limit)', hint: 'Maximale gleichzeitige Prozesse pro Befehl (Fork-Bomb-Schutz).', type: 'number', def: '64' },
                         { key: 'permissions.blocked_paths', label: 'Gesperrte Pfade', hint: 'Verzeichnisse, auf die der Agent unter keinen Umständen zugreifen darf.', type: 'text', def: 'C:\\Windows, C:\\Program Files, C:\\Users\\*\\.ssh' },
@@ -212,12 +214,12 @@
                         { key: 'voice.voice_chat_mode', label: 'Sprachchat-Modus', hint: 'Chained (STT -> Hermes -> TTS) oder GPT-Live Vollduplex.', type: 'select', options: ['chained', 'gpt-live'], def: 'chained' },
                         { key: 'voice.max_recording_seconds', label: 'Max. Aufnahmedauer (s)', hint: 'Maximale Aufnahmedauer in Sekunden.', type: 'number', def: '60' }
                     ]},
-                    { id: 'transcription', title: 'Sprache zu Text (STT)', fields: [
+                    { id: 'transcription', title: 'Sprache zu Text (STT)', easy: true, fields: [
                         { key: 'stt.enabled', label: 'Sprache zu Text (STT)', hint: 'Aktiviert Sprachaufnahme im Composer.', type: 'boolean', def: true },
                         { key: 'stt.provider', label: 'STT-Anbieter', hint: 'Transkriptionsdienst.', type: 'select', options: ['local', 'groq', 'openai', 'elevenlabs'], def: 'local' },
                         { key: 'stt.local.model', label: 'Whisper-Modell (Lokal)', hint: 'Modellgröße für lokales faster-whisper (base wird vom Installer vorgeladen).', type: 'select', options: ['tiny', 'base', 'small', 'medium', 'large-v3'], def: 'base' }
                     ]},
-                    { id: 'speech', title: 'Text zu Sprache (TTS)', fields: [
+                    { id: 'speech', title: 'Text zu Sprache (TTS)', easy: true, fields: [
                         { key: 'voice.auto_tts', label: 'Antworten automatisch vorlesen (TTS)', hint: 'Antworten automatisch vorlesen.', type: 'boolean', def: false },
                         { key: 'tts.provider', label: 'TTS-Anbieter', hint: 'Synthese-Dienst (edge/piper/windows ohne API-Key; piper komplett offline).', type: 'select', options: ['edge', 'piper', 'windows', 'openai', 'elevenlabs'], def: 'edge' }
                     ]}
@@ -259,7 +261,7 @@
                     { id: 'accounts', title: 'Konten & Portal-Profil', fields: [
                         { key: 'providers.active_account', label: 'Aktiver Account', hint: 'Angemeldeter lokaler oder Community-Account.', type: 'text', def: 'Gast (Lokal)' }
                     ]},
-                    { id: 'keys', title: 'API-Schlüssel', fields: [
+                    { id: 'keys', title: 'API-Schlüssel', easy: true, fields: [
                         { key: 'CUSTOM_API_KEY', label: 'Eigener API-Schlüssel (OpenAI-kompatibel)', hint: 'Zugangsschlüssel für lokale Proxies oder Drittanbieter.', type: 'password', def: '' },
                         { key: 'DEEPSEEK_API_KEY', label: 'DeepSeek API Key', hint: 'Zugangsschlüssel für DeepSeek V3 / R1 (api.deepseek.com).', type: 'password', def: '' },
                         { key: 'ANTHROPIC_API_KEY', label: 'Anthropic API Key', hint: 'Claude 3.7 Sonnet / Opus Zugriff.', type: 'password', def: '' },
@@ -274,7 +276,7 @@
                         { key: 'LMSTUDIO_BASE_URL', label: 'LM Studio REST Basis-URL', hint: 'Lokale REST-URL für LM Studio (Standard: http://127.0.0.1:1234/v1).', type: 'text', def: 'http://127.0.0.1:1234/v1' }
                     ]},
                     { id: 'custom-endpoints', title: 'Benutzerdefinierte Endpunkte', customRenderer: 'customEndpoints' },
-                    { id: 'local', title: 'Lokale Inferenz-Server (:1234/:11434)', customRenderer: 'localInference' }
+                    { id: 'local', title: 'Lokale Inferenz-Server (:1234/:11434)', easy: true, customRenderer: 'localInference' }
                 ]
             },
             {
@@ -307,7 +309,7 @@
             {
                 id: 'notifications', title: 'Benachrichtigungen', icon: '🔔',
                 subpages: [
-                    { id: 'alerts', title: 'Desktop-Hinweise & Toasts', fields: [
+                    { id: 'alerts', title: 'Desktop-Hinweise & Toasts', easy: true, fields: [
                         { key: 'notify.desktop_enabled', label: 'Desktop-Benachrichtigungen', hint: 'Windows-Toast Benachrichtigungen bei Aufgabenvollendung.', type: 'boolean', def: true },
                         { key: 'notify.approval_required', label: 'Hinweis bei Freigabebedarf', hint: 'Benachrichtigt dich sofort, wenn ein Befehl Freigabe benötigt.', type: 'boolean', def: true }
                     ]},
@@ -364,8 +366,8 @@
             {
                 id: 'about', title: 'Version & Updates', icon: 'ℹ️',
                 subpages: [
-                    { id: 'updates', title: 'Updates & Version', customRenderer: 'updatesDisabledSection' },
-                    { id: 'uninstall', title: 'Deinstallieren & Bereinigen', customRenderer: 'uninstallSection' }
+                    { id: 'updates', title: 'Updates & Version', easy: true, customRenderer: 'updatesDisabledSection' },
+                    { id: 'uninstall', title: 'Deinstallieren & Bereinigen', easy: true, customRenderer: 'uninstallSection' }
                 ]
             }
         ];

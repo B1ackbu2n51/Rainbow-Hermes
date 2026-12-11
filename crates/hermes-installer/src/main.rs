@@ -22,7 +22,8 @@ pub(crate) use hermes_installer::{
     detect_prompt_guard_models, ensure_no_symlink_components, extract_exe_from_command_line,
     graphify_venv_bin, install_binaries_atomic, install_timestamp_tag, is_safe_purge_state_dir,
     is_safe_uninstall_dir, is_valid_existing_install_dir, make_reinstall_backup_dir,
-    normalize_prompt_guard_variant, normalize_sandbox_backend, normalize_security_profile,
+    normalize_experience_mode, normalize_prompt_guard_variant, normalize_sandbox_backend,
+    normalize_security_profile,
     parse_args, parse_node_version_output, should_overwrite_on_reinstall,
     should_skip_bundled_artifact, state_dest, strip_windows_verbatim_prefix, uninstaller_bin_name,
     validate_remote_server_url, validate_remote_token, voice_venv_dir, voice_venv_python,
@@ -90,6 +91,7 @@ pub(crate) struct InstallConfig {
     pub with_graphify: bool,
     pub with_prompt_guard: bool,
     pub prompt_guard_variant: String,
+    pub experience_mode: Option<String>,
     pub configure_sandbox: bool,
     pub security_profile: Option<String>,
     pub sandbox_backend: Option<String>,
@@ -355,6 +357,7 @@ pub(crate) fn perform_install(
         .state_root_override
         .clone()
         .unwrap_or_else(default_state_root);
+    let had_existing_db = state_root.join("hermes.db").is_file();
     let _ = fs::create_dir_all(&state_root);
     let mut state_written: u64 = 0;
     let mut state_skipped_unchanged: u64 = 0;
@@ -446,6 +449,9 @@ pub(crate) fn perform_install(
 
     // ── 4a. Geführte Sicherheits- & Sandbox-Einrichtung (UX-2) ─────────────────────
     setup_security_components(&state_root, &install_dir, cfg, on_progress);
+
+    // ── 4a2. Benutzermodus (Easy/Developer) & erkannte Tool-Plugins zerstörungsfrei setzen ─
+    apply_installer_preferences(&state_root, &install_dir, cfg, had_existing_db, on_progress);
 
     // ── 4b. Uninstaller-Kopie (`hermes-uninstaller[.exe]`) in `install_dir` bereitstellen ─
     let uninstaller_exe = install_dir.join(uninstaller_bin_name());
@@ -1093,6 +1099,33 @@ fn run_cli_install(cli: &InstallerArgs) -> Result<()> {
         }
     };
 
+    let chosen_experience_mode = if let Some(ref m) = cli.experience_mode {
+        Some(normalize_experience_mode(m).to_string())
+    } else if interactive_dir {
+        println!("\nWähle den Benutzermodus (jederzeit in den Einstellungen umschaltbar):");
+        if is_upgrade {
+            println!("  [0] Bestehenden Benutzermodus beibehalten (Update-Standard)");
+        }
+        println!("  [1] Easy-Modus (Empfohlen) — ruhiges Layout ohne Konsole & 3-Schritte-Schnellstart");
+        println!("  [2] Developer-Modus        — alle Settings, Sandbox-Details & Terminal-Deck");
+        let def_mode = if is_upgrade { "0" } else { "1" };
+        print!("Benutzermodus [{def_mode}]> ");
+        let _ = io::stdout().flush();
+        let mut mode_in = String::new();
+        let _ = io::stdin().lock().read_line(&mut mode_in);
+        let sel = mode_in.trim();
+        let sel = if sel.is_empty() { def_mode } else { sel };
+        if is_upgrade && sel == "0" {
+            None
+        } else if sel == "2" {
+            Some("developer".to_string())
+        } else {
+            Some("easy".to_string())
+        }
+    } else {
+        None
+    };
+
     let cfg = InstallConfig {
         install_dir: install_dir.clone(),
         state_root_override: None,
@@ -1103,6 +1136,7 @@ fn run_cli_install(cli: &InstallerArgs) -> Result<()> {
         with_graphify: cli.with_graphify,
         with_prompt_guard: cli.with_prompt_guard,
         prompt_guard_variant: cli.prompt_guard_variant.clone(),
+        experience_mode: chosen_experience_mode,
         configure_sandbox: !cli.no_security_setup,
         security_profile: cli.security_profile.clone(),
         sandbox_backend: cli.sandbox_backend.clone(),
@@ -1289,6 +1323,7 @@ fn main() -> Result<()> {
             && !cli.with_voice
             && !cli.with_graphify
             && !cli.with_prompt_guard
+            && cli.experience_mode.is_none()
             && cli.security_profile.is_none()
             && cli.sandbox_backend.is_none()
             && !cli.prompt_guard_fail_closed
@@ -1651,7 +1686,7 @@ fn install_ghidra_bundle(state_root: &Path, on_progress: &mut dyn FnMut(u8, &str
          $zip = Join-Path $tmpDir $leaf; \
          try {{ \
              Write-Host ('Lade ' + $leaf + ' herunter...'); \
-             Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip; \
+             Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -OutFile $zip; \
              if ($rel.body -match 'SHA-256[^0-9A-Fa-f]*([0-9A-Fa-f]{{64}})') {{ \
                  $expected = $Matches[1].ToLower(); \
                  $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLower(); \
@@ -2015,6 +2050,12 @@ fn ensure_node_on_user_path(node_exe: &Path, on_progress: &mut dyn FnMut(u8, &st
     on_progress(85, &format!("✔ {npm_hint}: {}", node_dir.display()));
 }
 
+/// v0.5.19: Offizieller SHA-256-Hash des Python-3.14.11-Windows-64-Bit-Installers (`python-3.14.11-amd64.exe`).
+/// Vereinheitlicht mit `hermes-gateway::system_api` (vollständige `cp314`-Wheel-Abdeckung inkl. `onnxruntime`).
+#[cfg(windows)]
+const PYTHON_31411_AMD64_SHA256: &str =
+    "6151191bc5710e215e92edd214056313415330105e563c8028b78054539dabae";
+
 #[cfg(windows)]
 fn install_python_for_console(on_progress: &mut dyn FnMut(u8, &str)) {
     if detect_python().is_none() {
@@ -2027,21 +2068,30 @@ fn install_python_for_console(on_progress: &mut dyn FnMut(u8, &str)) {
     if detect_python().is_none() {
         on_progress(
             81,
-            "⏳ Lade offiziellen Python 3.14.10 Installer (python.org) herunter...",
+            "⏳ Lade offiziellen Python 3.14.11 Installer (python.org, SHA-256-geprüft) herunter...",
         );
-        let script = "$ErrorActionPreference = 'Stop'; \
-                      [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
-                      $exe = Join-Path $env:TEMP 'python-3.14.10-amd64.exe'; \
-                      Invoke-WebRequest -Uri 'https://www.python.org/ftp/python/3.14.10/python-3.14.10-amd64.exe' -OutFile $exe; \
-                      $sig = Get-AuthenticodeSignature -FilePath $exe; \
-                      if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Python Software Foundation') { \
-                          Remove-Item $exe -Force -ErrorAction SilentlyContinue; \
-                          throw 'Python installer Authenticode signature verification failed'; \
-                      }; \
-                      Start-Process -FilePath $exe -ArgumentList '/quiet InstallAllUsers=0 PrependPath=1 Include_test=0 Include_pip=1' -Wait; \
-                      Remove-Item $exe -Force -ErrorAction SilentlyContinue";
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'; \
+             [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+             $dir = Join-Path $env:TEMP ('hermes-py-' + [Guid]::NewGuid().ToString('N')); \
+             New-Item -ItemType Directory -Path $dir -Force | Out-Null; \
+             try {{ \
+               $exe = Join-Path $dir 'python-3.14.11-amd64.exe'; \
+               Invoke-WebRequest -UseBasicParsing -Uri 'https://www.python.org/ftp/python/3.14.11/python-3.14.11-amd64.exe' -OutFile $exe; \
+               $got = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant(); \
+               if ($got -ne '{sha256}') {{ throw ('Python SHA-256 mismatch: ' + $got) }}; \
+               $sig = Get-AuthenticodeSignature -FilePath $exe; \
+               if ($sig.Status -ne 'Valid' -or -not $sig.SignerCertificate -or $sig.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -ne 'Python Software Foundation') {{ \
+                   throw 'Python installer Authenticode signature verification failed'; \
+               }}; \
+               Start-Process -FilePath $exe -ArgumentList '/quiet InstallAllUsers=0 PrependPath=1 Include_test=0 Include_pip=1' -Wait; \
+             }} finally {{ \
+               Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue \
+             }}",
+            sha256 = PYTHON_31411_AMD64_SHA256
+        );
         let _ = spawn_silent_command("powershell")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
             .stdin(std::process::Stdio::null())
             .status();
     }
@@ -2078,39 +2128,52 @@ fn install_node_for_console(state_root: &Path, on_progress: &mut dyn FnMut(u8, &
                 dest.display()
             ),
         );
+        const NODE_V26150_WIN_X64_SHA256: &str =
+            "879421a4c4fc4c77a55c8e12ac1e1dadb3c4d4a52292d89d86a853468ba97f53";
         let script = format!(
             "$ErrorActionPreference = 'Stop'; \
              [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
-             $ver = 'v26.13.1'; \
+             $ver = 'v26.15.0'; \
              try {{ \
                  $rel = Invoke-RestMethod -Uri 'https://nodejs.org/dist/index.json' -Headers @{{'User-Agent'='RustyHermesInstaller'}}; \
                  $lts = $rel | Where-Object {{ $_.lts -and $_.lts -ne $false }} | Select-Object -First 1; \
                  if ($lts -and $lts.version -and ([string]$lts.version -match '^v\\d+\\.\\d+\\.\\d+$')) {{ $ver = [string]$lts.version }} \
              }} catch {{}}; \
-             $zip = Join-Path $env:TEMP ('node-' + $ver + '-win-x64.zip'); \
              $tmp = Join-Path $env:TEMP ('hermes-node-' + [guid]::NewGuid().ToString('N')); \
+             New-Item -ItemType Directory -Path $tmp -Force | Out-Null; \
+             $archiveName = 'node-' + $ver + '-win-x64.zip'; \
+             $zip = Join-Path $tmp $archiveName; \
+             $extractDir = Join-Path $tmp 'extract'; \
              $dest = '{ps_dest}'; \
              try {{ \
-                 $archiveName = 'node-' + $ver + '-win-x64.zip'; \
                  Write-Host ('Lade ' + $archiveName + ' & SHASUMS256.txt herunter...'); \
-                 $sums = (Invoke-WebRequest -Uri ('https://nodejs.org/dist/' + $ver + '/SHASUMS256.txt') -UseBasicParsing).Content; \
-                 $expectedLine = ($sums -split '\\r?\\n') | Where-Object {{ $_ -match ('^([0-9a-fA-F]{{64}})\\s+\\*?' + [regex]::Escape($archiveName) + '\\s*$') }} | Select-Object -First 1; \
-                 if (-not $expectedLine) {{ throw ('SHA-256 Eintrag fehlt fuer ' + $archiveName) }}; \
-                 $expectedHash = ($expectedLine -split '\\s+')[0].Trim().ToLower(); \
-                 Invoke-WebRequest -Uri ('https://nodejs.org/dist/' + $ver + '/' + $archiveName) -OutFile $zip; \
+                 if ($ver -eq 'v26.15.0') {{ \
+                     $expectedHash = '{pinned_sha}'; \
+                 }} else {{ \
+                     $sums = (Invoke-WebRequest -Uri ('https://nodejs.org/dist/' + $ver + '/SHASUMS256.txt') -UseBasicParsing).Content; \
+                     $expectedLine = ($sums -split '\\r?\\n') | Where-Object {{ $_ -match ('^([0-9a-fA-F]{{64}})\\s+\\*?' + [regex]::Escape($archiveName) + '\\s*$') }} | Select-Object -First 1; \
+                     if (-not $expectedLine) {{ throw ('SHA-256 Eintrag fehlt fuer ' + $archiveName) }}; \
+                     $expectedHash = ($expectedLine -split '\\s+')[0].Trim().ToLower(); \
+                 }}; \
+                 Invoke-WebRequest -UseBasicParsing -Uri ('https://nodejs.org/dist/' + $ver + '/' + $archiveName) -OutFile $zip; \
                  $actualHash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLower(); \
                  if ($actualHash -ne $expectedHash) {{ throw ('Node.js SHA-256 Pruefung fehlgeschlagen: ' + $actualHash + ' != ' + $expectedHash) }}; \
-                 Expand-Archive -Path $zip -DestinationPath $tmp -Force; \
-                 $inner = Get-ChildItem $tmp -Directory | Select-Object -First 1; \
+                 Expand-Archive -Path $zip -DestinationPath $extractDir -Force; \
+                 $inner = Get-ChildItem $extractDir -Directory | Select-Object -First 1; \
                  if (-not $inner) {{ throw 'Entpacktes Node.js-Verzeichnis fehlt' }}; \
+                 $nodeExe = Join-Path $inner.FullName 'node.exe'; \
+                 $sig = Get-AuthenticodeSignature -FilePath $nodeExe; \
+                 if ($sig.Status -ne 'Valid' -or -not $sig.SignerCertificate -or $sig.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -ne 'OpenJS Foundation') {{ \
+                     throw ('Node.js Authenticode-Pruefung fehlgeschlagen: ' + $sig.Status) \
+                 }}; \
                  $parent = Split-Path -Parent $dest; \
                  if ($parent) {{ New-Item -ItemType Directory -Path $parent -Force | Out-Null }}; \
                  if (Test-Path $dest) {{ Remove-Item -Path $dest -Recurse -Force }}; \
                  Move-Item -Path $inner.FullName -Destination $dest -Force; \
              }} finally {{ \
-                 Remove-Item $zip -Force -ErrorAction SilentlyContinue; \
-                 Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue; \
-             }}"
+                 Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue; \
+             }}",
+            pinned_sha = NODE_V26150_WIN_X64_SHA256
         );
         let _ = spawn_silent_command("powershell")
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
@@ -2651,7 +2714,7 @@ fn setup_prompt_guard_optional(
             &format!("⏳ Lade Llama Prompt Guard 2 ({v}) Safetensors (Meta Llama 4 Community License · HF meta-llama / gravitee-io Mirror)…"),
         );
         #[cfg(windows)]
-        let mut cmd = spawn_silent_command(hermes_bin.to_string_lossy().as_ref());
+        let mut cmd = spawn_silent_command(&hermes_bin);
         #[cfg(not(windows))]
         let mut cmd = Command::new(&hermes_bin);
         let output = cmd
@@ -3091,7 +3154,7 @@ fn setup_security_components(
         Some(msg)
     } else if matches!(resolved_backend.as_str(), "docker" | "podman") {
         Some(
-            "Standard-Basis alpine:3.20 (für bash/git/python3/node/gcc später ausführen: rusty_hermes sandbox build-image --activate)"
+            "Standard-Basis alpine:3.23 (für bash/git/python3/node/gcc später ausführen: rusty_hermes sandbox build-image --activate)"
                 .to_string(),
         )
     } else {
@@ -3105,6 +3168,88 @@ fn setup_security_components(
         sandbox_image_note.as_deref(),
     ) {
         on_progress(95, &line);
+    }
+}
+
+/// Persists non-destructive experience mode (`ui.experience_mode`) and auto-enables
+/// optional tool plugins/skills ONLY when the respective host binary was actually detected
+/// (on fresh install) or explicitly installed by the user during this setup run.
+fn apply_installer_preferences(
+    state_root: &Path,
+    install_dir: &Path,
+    cfg: &InstallConfig,
+    had_existing_db: bool,
+    on_progress: &mut dyn FnMut(u8, &str),
+) {
+    if cfg.no_extras && cfg.experience_mode.is_none() {
+        return;
+    }
+    let hermes_bin = install_dir.join(cli_bin_name());
+    if !hermes_bin.is_file() {
+        return;
+    }
+
+    let mut pairs: Vec<(&'static str, String)> = Vec::new();
+    if let Some(ref raw_mode) = cfg.experience_mode {
+        let norm = normalize_experience_mode(raw_mode);
+        pairs.push(("ui.experience_mode", norm.to_string()));
+        if !had_existing_db {
+            pairs.push(("appearance.default_layout", "default".to_string()));
+        }
+    } else if !had_existing_db {
+        pairs.push(("ui.experience_mode", "easy".to_string()));
+        pairs.push(("appearance.default_layout", "default".to_string()));
+    }
+
+    if (!had_existing_db || cfg.with_ghidra) && detect_ghidra_dir(state_root).is_some() {
+        pairs.push(("plugin.ghidra-decompiler.installed", "true".to_string()));
+        pairs.push(("plugin.ghidra-decompiler.enabled", "true".to_string()));
+        pairs.push(("skill.ghidra.enabled", "true".to_string()));
+    }
+    if (!had_existing_db || cfg.with_graphify) && detect_graphify(state_root).is_some() {
+        pairs.push(("plugin.graphify-knowledge-graph.installed", "true".to_string()));
+        pairs.push(("plugin.graphify-knowledge-graph.enabled", "true".to_string()));
+        pairs.push(("skill.graphify.enabled", "true".to_string()));
+    }
+    if (!had_existing_db || cfg.with_wireshark) && detect_tshark().is_some() {
+        pairs.push(("skill.network-wireshark.enabled", "true".to_string()));
+    }
+
+    let mut ok_count = 0usize;
+    for (key, value) in &pairs {
+        #[cfg(windows)]
+        let mut cmd = spawn_silent_command(&hermes_bin);
+        #[cfg(not(windows))]
+        let mut cmd = Command::new(&hermes_bin);
+        if cmd
+            .args(["config", "set", key, value])
+            .env("RUSTY_HERMES_HOME", state_root)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            ok_count += 1;
+        }
+    }
+    if ok_count > 0 {
+        let mode_label = cfg
+            .experience_mode
+            .as_deref()
+            .map(normalize_experience_mode)
+            .or_else(|| (!had_existing_db).then_some("easy"));
+        if let Some(mode) = mode_label {
+            on_progress(
+                95,
+                &format!(
+                    "✔ Benutzermodus '{mode}' & erkannte Komponenten-Optionen ({ok_count} Einträge) gespeichert."
+                ),
+            );
+        } else {
+            on_progress(
+                95,
+                &format!("✔ Erkannte Komponenten-Optionen ({ok_count} Einträge) aktualisiert."),
+            );
+        }
     }
 }
 
@@ -3275,7 +3420,7 @@ fn install_node_linux(state_root: &Path, install_dir: &Path, on_progress: &mut d
         }
         VER="$(fetch_to_stdout 'https://nodejs.org/dist/index.json' 2>/dev/null | tr '}' '\n' | grep '"lts":"' | head -n1 | sed -n 's/.*"version":"\([^"]*\)".*/\1/p' || true)"
         if ! printf '%s\n' "$VER" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
-            VER="v26.13.1"
+            VER="v26.15.0"
         fi
         TMP_DIR="$(mktemp -d)"
         cleanup() { rm -rf "$TMP_DIR"; }
@@ -3283,8 +3428,14 @@ fn install_node_linux(state_root: &Path, install_dir: &Path, on_progress: &mut d
         TAR_NAME="node-${VER}-linux-${HERMES_NODE_ARCH}.tar.xz"
         TAR_PATH="$TMP_DIR/node.tar.xz"
         SUM_PATH="$TMP_DIR/SHASUMS256.txt"
-        fetch_to_file "https://nodejs.org/dist/${VER}/SHASUMS256.txt" "$SUM_PATH"
-        EXPECTED_HASH="$(awk -v tar="$TAR_NAME" '$2 == tar || $2 == ("*" tar) { print tolower($1); exit }' "$SUM_PATH")"
+        if [ "$VER" = "v26.15.0" ] && [ "$HERMES_NODE_ARCH" = "x64" ]; then
+            EXPECTED_HASH="8cca2e7a67e8e7d21ba7929638b18c5ad1c77a3229c1105b687dd1522b7c3fc6"
+        elif [ "$VER" = "v26.15.0" ] && [ "$HERMES_NODE_ARCH" = "arm64" ]; then
+            EXPECTED_HASH="9e5b85bcf94d014fa1790a3215f9d72974ad5832fa9f9b9459fa01d415fd30af"
+        else
+            fetch_to_file "https://nodejs.org/dist/${VER}/SHASUMS256.txt" "$SUM_PATH"
+            EXPECTED_HASH="$(awk -v tar="$TAR_NAME" '$2 == tar || $2 == ("*" tar) { print tolower($1); exit }' "$SUM_PATH")"
+        fi
         if ! printf '%s\n' "$EXPECTED_HASH" | grep -Eq '^[0-9a-f]{64}$'; then
             echo "Node.js SHA-256 entry missing for $TAR_NAME" >&2
             exit 1
@@ -3431,7 +3582,7 @@ fn setup_optional_tools(
 #[cfg(test)]
 mod wp71b_tests {
     use super::*;
-    use hermes_installer::cleanup_stale_old_binaries;
+    use hermes_installer::{cleanup_stale_old_binaries, describe_experience_mode_choice};
 
     fn args(v: impl IntoIterator<Item = &'static str>) -> Vec<String> {
         v.into_iter().map(|s| s.to_string()).collect()
@@ -3567,7 +3718,54 @@ mod wp71b_tests {
         }
 
         let is_tl = option_env!("HERMES_BUILD_VARIANT") == Some("tl");
+        let seed_raw = std::str::from_utf8(find_bytes("capability-seed.json"))
+            .expect("capability-seed.json UTF-8");
+        assert!(seed_raw.contains("\"clean-baseline-v2\""));
+        assert!(seed_raw.contains("\"ui.experience_mode\": \"easy\""));
+        assert!(seed_raw.contains("\"appearance.default_layout\": \"default\""));
+        assert!(seed_raw.contains("\"toolset.desktop_ui\": \"true\""));
+        assert!(seed_raw.contains("\"toolset.markdown_docs\": \"true\""));
+        assert!(seed_raw.contains("\"toolset.computer_use\": \"false\""));
+        assert!(seed_raw.contains("\"skill.computer-use.enabled\": \"false\""));
+        assert!(seed_raw.contains("\"skill.hermes-history-ingest.enabled\": \"false\""));
+        for leaked in [
+            "Blacky Developer",
+            "qwen3.8-27b",
+            "sessions.sess-",
+            "docker-sandbox",
+            "local-inference-accel\"",
+            "ghidra-reverse-engineering",
+            "wireshark-network-analyzer",
+            "\"approvals.mode\": \"off\"",
+            "terminal-deck",
+        ] {
+            assert!(
+                !seed_raw.contains(leaked),
+                "capability-seed.json must not contain leaked/phantom entry {leaked:?}"
+            );
+        }
+        assert!(
+            !EMBEDDED_STATE.iter().any(|(rel, _)| rel.ends_with(".db")),
+            "installer must never embed stale pre-populated SQLite .db snapshots"
+        );
+        assert!(
+            !EMBEDDED_STATE.iter().any(|(rel, _)| {
+                rel.starts_with("skills/ghidra/ghidra/")
+                    || rel.starts_with("skills/graphify/graphify/")
+            }),
+            "duplicate nested ghidra/ghidra or graphify/graphify skill dirs must not exist"
+        );
+        let hermes_skill = std::str::from_utf8(find_bytes(
+            "skills/autonomous-ai-agents/hermes-agent/SKILL.md",
+        ))
+        .expect("hermes-agent SKILL.md UTF-8");
+        assert!(hermes_skill.contains("Rainbow Hermes"));
+        assert!(!hermes_skill.contains("templates/clock.mjs"));
+        assert!(!hermes_skill.contains("WinError 10106"));
+
         if is_tl {
+            assert!(seed_raw.contains("\"plugin.timeline-erp-sync.enabled\": \"true\""));
+            assert!(seed_raw.contains("\"toolset.timeline\": \"true\""));
             for req in [
                 "skills/timeline-13-coding/SKILL.md",
                 "skills/timeline-13-coding/scripts/kb_query.py",
@@ -3575,6 +3773,8 @@ mod wp71b_tests {
                 assert!(!find_bytes(req).is_empty(), "empty TL embedded skill file: {req}");
             }
         } else {
+            assert!(seed_raw.contains("\"plugin.timeline-erp-sync.enabled\": \"false\""));
+            assert!(seed_raw.contains("\"toolset.timeline\": \"false\""));
             assert!(
                 !EMBEDDED_STATE.iter().any(|(rel, _)| rel.starts_with("skills/timeline-")),
                 "standard release must not embed private timeline-* skills"
@@ -3645,6 +3845,16 @@ mod wp71b_tests {
         let d = parse_args(&args(["prog", "--prompt-guard-variant=both"]));
         assert!(d.with_prompt_guard);
         assert_eq!(d.prompt_guard_variant, "both");
+
+        let e = parse_args(&args(["prog", "--experience-mode", "developer"]));
+        assert_eq!(e.experience_mode.as_deref(), Some("developer"));
+        let f = parse_args(&args(["prog", "--experience-mode=dev"]));
+        assert_eq!(f.experience_mode.as_deref(), Some("developer"));
+        let g = parse_args(&args(["prog", "--easy-mode"]));
+        assert_eq!(g.experience_mode.as_deref(), Some("easy"));
+        assert!(describe_experience_mode_choice("easy").contains("Easy-Modus"));
+        assert!(describe_experience_mode_choice("developer").contains("Developer-Modus"));
+        assert!(describe_experience_mode_choice("keep").contains("bisherigen"));
     }
 
     #[test]

@@ -15,11 +15,21 @@
 
 | File | Project / Version | Copyright / Author | License |
 |---|---|---|---|
-| `purify.min.js` | DOMPurify `3.5.0` | Cure53 and contributors | Apache-2.0 OR MPL-2.0 |
-| `highlight.min.js`, `github-dark.min.css` | Highlight.js `11.9.0` | Ivan Sagalaev & contributors | BSD-3-Clause |
-| `marked.min.js` | marked `12.0.2` | Copyright (c) 2011-2024, Christopher Jeffrey | MIT |
+| `purify.min.js` | DOMPurify `3.5.1` | Cure53 and contributors | Apache-2.0 OR MPL-2.0 |
+| `highlight.min.js`, `github-dark.min.css` | Highlight.js `11.12.0` | Ivan Sagalaev & contributors | BSD-3-Clause |
+| `marked.min.js` | marked `18.4.1` | Copyright (c) 2011-2026, Christopher Jeffrey | MIT |
 | `xterm.min.js`, `xterm.css`, `xterm-addon-fit.min.js` | xterm.js | Copyright (c) 2014 The xterm.js authors / Christopher Jeffrey | MIT |
 | `qrcode.min.js` | QR Code Generator for JavaScript | Kazuhiko Arase | MIT |
+
+### Offline Sandbox Preview Libraries (`crates/hermes-desktop/ui/preview-libs/`)
+
+Served read-only under `/api/artifacts/preview-libs/<boot_nonce>/<file>` exclusively as `<script>` resources for isolated opaque-origin `<iframe sandbox="allow-scripts">` artifact previews (with `connect-src 'none'` and exact-host/path-scoped `script-src`):
+
+| File | Project / Version | Copyright / Author | License & Source |
+|---|---|---|---|
+| `three.module.min.js`, `three.core.min.js`, `OrbitControls.js` | Three.js `r187` (`0.187.0`) | Mr.doob & Three.js authors | MIT (`OrbitControls.js` and `three.module.min.js` local relative module specifiers adjusted for offline bundle) |
+| `mermaid.min.js` | Mermaid `12.4.1` | Knut Sveidqvist & Mermaid contributors | MIT |
+| `p5.min.js` | p5.js `2.4.0` | Processing Foundation & p5.js contributors | **LGPL-2.1-only** (unmodified upstream build loaded dynamically as a standalone browser script inside the isolated preview iframe; full license text shipped in [`licenses/LGPL-2.1.txt`](licenses/LGPL-2.1.txt); corresponding upstream source code: <https://github.com/processing/p5.js/releases/tag/v2.4.0>) |
 
 ---
 
@@ -40,15 +50,15 @@ Depending on selected installer options or user configuration, Rainbow Hermes in
 |---|---|---|
 | **Rust / Cargo Toolchain** | Native compilation of the 17-crate workspace | MIT / Apache-2.0 |
 | **Microsoft Edge WebView2 Runtime** | Desktop GUI rendering engine on Windows | Microsoft WebView2 Runtime License |
-| **Python 3.14** | Optional `.venv` for `execute_code` kernel, Faster-Whisper STT, Graphify MCP & Python plugin bridge | PSF-2.0 |
-| **Node.js** (Active LTS fallback `v26.13.1`) | Optional external MCP servers (`npx`) and UI controller test runner (`ui_controllers_test.mjs`) | MIT |
+| **Python 3.14.11** (`cp314` wheel parity for `onnxruntime`/`faster-whisper`/`piper-tts`, SHA-256 + Authenticode verified) | Optional `.venv` for `execute_code` kernel, Faster-Whisper STT, Graphify MCP & Python plugin bridge | PSF-2.0 |
+| **Node.js** (Active LTS fallback `v26.15.0`) | Optional external MCP servers (`npx`) and UI controller test runner (`ui_controllers_test.mjs`) | MIT |
 | **SQLite** (bundled via `rusqlite` / `libsqlite3-sys`) | Local WAL + FTS5 session, memory, and configuration storage | Public Domain |
 | **Faster-Whisper** & **PyAV** | Optional local speech-to-text transcription (`--with-voice`) | MIT (`faster-whisper`), BSD-3-Clause (`av`) |
 | **Piper TTS** & **Thorsten-Voice** (`de_DE-thorsten-medium`) | Optional local offline German text-to-speech (`--with-voice`, SHA-256 verified) | MIT (`piper-tts`), CC0-1.0 (`de_DE-thorsten-medium` / Thorsten-Voice) |
 | **Edge TTS** (`edge-tts`) | Optional cloud neural TTS inside the isolated voice Python `.venv` (`--with-voice`) | LGPL-3.0 (external Python package, not linked into Rust binaries) |
 | **Graphify** & **MCP Python SDK** | Optional knowledge-graph analysis and MCP stdio server (`--with-graphify`) | MIT |
 | **Wireshark / tshark** & **Ghidra** | Optional standalone security/reverse-engineering tools (`--with-wireshark`, `--with-ghidra`) | GPL-2.0 (`Wireshark`), Apache-2.0 (`Ghidra`) — external user-opted installs, never linked into Rainbow Hermes |
-| **Docker / Podman & Alpine Linux (`alpine:3.20`)** | Optional container sandbox runtime (`Dockerfile.sandbox` → `hermes-sandbox:dev`/`minimal`, built locally via `rusty_hermes sandbox build-image --activate` or `--build-sandbox-image`) | Apache-2.0 (`Docker`/`Podman`), MIT & respective APK package licenses (`Alpine Linux`) — never bundled into Rust binaries |
+| **Docker / Podman & Alpine Linux (`alpine:3.23`)** | Optional container sandbox runtime (`Dockerfile.sandbox` → `hermes-sandbox:dev`/`minimal`, built locally via `rusty_hermes sandbox build-image --activate` or `--build-sandbox-image`) | Apache-2.0 (`Docker`/`Podman`), MIT & respective APK package licenses (`Alpine Linux`) — never bundled into Rust binaries |
 | **Local LLM Backends** (optional, user-installed) | LM Studio (Proprietary / Freeware), Ollama (MIT), vLLM (Apache-2.0) | Respective vendor licenses |
 
 ---

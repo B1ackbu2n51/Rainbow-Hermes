@@ -4213,7 +4213,40 @@
             showButterbarNotice(`Vorschlag angewendet: ${val}`);
         }
 
+        function getExperienceMode() {
+            const raw = String((window.__configCache && window.__configCache['ui.experience_mode']) || 'easy').trim().toLowerCase();
+            return raw === 'developer' ? 'developer' : 'easy';
+        }
+        window.getExperienceMode = getExperienceMode;
+
+        function setExperienceMode(mode, opts) {
+            const clean = String(mode || '').trim().toLowerCase() === 'developer' ? 'developer' : 'easy';
+            window.__configCache = window.__configCache || {};
+            window.__configCache['ui.experience_mode'] = clean;
+            if (typeof saveConfigField === 'function') {
+                saveConfigField('ui.experience_mode', clean, { silent: true });
+            } else if (typeof applySettingSideEffect === 'function') {
+                applySettingSideEffect('ui.experience_mode', clean);
+            } else if (typeof renderSettingsNav === 'function') {
+                renderSettingsNav();
+            }
+            if (!(opts && opts.silent) && typeof showButterbarNotice === 'function') {
+                showButterbarNotice(clean === 'developer'
+                    ? '🛠️ Developer-Modus aktiv — alle Profi-Einstellungen sichtbar'
+                    : '✨ Easy-Modus aktiv — aufgeräumte Einsteiger-Ansicht');
+            }
+        }
+        window.setExperienceMode = setExperienceMode;
+
         function jumpToSetting(secId, subId, fieldKey) {
+            const targetSec = SETTINGS_SECTIONS.find(s => s.id === secId);
+            const targetSub = targetSec && targetSec.subpages && targetSec.subpages.find(p => p.id === subId);
+            if (getExperienceMode() === 'easy' && targetSub && !targetSub.easy) {
+                setExperienceMode('developer', { silent: true });
+                if (typeof showButterbarNotice === 'function') {
+                    showButterbarNotice('🛠️ Für diese Option automatisch auf Developer-Modus umgeschaltet');
+                }
+            }
             activeSettingsSection = secId;
             activeSettingsSubpage = subId;
             renderSettingsNav();
@@ -4312,7 +4345,36 @@
                 }
             }
 
-            SETTINGS_SECTIONS.forEach(sec => {
+            const expMode = getExperienceMode();
+            const isEasy = expMode === 'easy';
+            html += `
+                <div style="display:flex; flex-direction:column; gap:0.35rem; padding:0.45rem 0.5rem; margin-bottom:0.55rem; background:var(--bg-card); border:1px solid var(--border); border-radius:8px;">
+                    <div style="font-size:0.66rem; font-weight:700; color:var(--text-secondary); text-transform:uppercase; letter-spacing:0.04em;">Benutzermodus</div>
+                    <div style="display:grid; grid-template-columns:1fr 1fr; gap:4px;">
+                        <button type="button" class="btn-outline ${isEasy ? 'active' : ''}" style="font-size:0.71rem; padding:4px 6px; ${isEasy ? 'border-color:var(--accent); color:var(--accent); font-weight:700;' : ''}" data-on-click="setExperienceMode('easy')" title="Aufgeräumte Oberfläche für KI-Einsteiger">✨ Easy</button>
+                        <button type="button" class="btn-outline ${!isEasy ? 'active' : ''}" style="font-size:0.71rem; padding:4px 6px; ${!isEasy ? 'border-color:var(--accent); color:var(--accent); font-weight:700;' : ''}" data-on-click="setExperienceMode('developer')" title="Alle Einstellungen & Entwickler-Optionen">🛠️ Developer</button>
+                    </div>
+                </div>
+            `;
+
+            const visibleSections = isEasy
+                ? SETTINGS_SECTIONS.map(sec => {
+                    const subs = (sec.subpages || []).filter(p => p.easy);
+                    return subs.length ? Object.assign({}, sec, { subpages: subs }) : null;
+                }).filter(Boolean)
+                : SETTINGS_SECTIONS;
+
+            if (isEasy && !q) {
+                const curSec = visibleSections.find(s => s.id === activeSettingsSection);
+                if (!curSec) {
+                    activeSettingsSection = visibleSections[0] ? visibleSections[0].id : 'model';
+                    activeSettingsSubpage = visibleSections[0]?.subpages?.[0]?.id || 'main';
+                } else if (!curSec.subpages.some(p => p.id === activeSettingsSubpage)) {
+                    activeSettingsSubpage = curSec.subpages[0].id;
+                }
+            }
+
+            (q ? SETTINGS_SECTIONS : visibleSections).forEach(sec => {
                 const secMatches = !q
                     || sec.title.toLowerCase().includes(q)
                     || (sec.subpages && sec.subpages.some(p => p.title.toLowerCase().includes(q) || String(p.keywords || '').toLowerCase().includes(q)))
@@ -4330,14 +4392,23 @@
                     sec.subpages.forEach(sub => {
                         const isSubActive = sub.id === activeSettingsSubpage;
                         const subTitle = sub.title;
+                        const devTag = (isEasy && !sub.easy) ? ' <span style="font-size:0.62rem; opacity:0.75;">[Dev]</span>' : '';
                         html += `
                             <div class="subpage-item ${isSubActive ? 'active' : ''}" data-sec-id="${escComposerAttr(sec.id)}" data-sub-id="${escComposerAttr(sub.id)}" data-on-click="selectSettingsSubpage(this.dataset.secId, this.dataset.subId)">
-                                • ${escapeHtml(subTitle)}
+                                • ${escapeHtml(subTitle)}${devTag}
                             </div>
                         `;
                     });
                 }
             });
+            if (isEasy && !q) {
+                html += `
+                    <div style="margin-top:0.75rem; padding:0.5rem 0.6rem; border:1px dashed var(--border); border-radius:8px; font-size:0.71rem; color:var(--text-secondary); line-height:1.4;">
+                        <div style="margin-bottom:0.35rem;">Sandbox, Guardrails, MCP, Terminal-Deck &amp; KV-Cache findest du im Developer-Modus.</div>
+                        <button type="button" class="btn-outline" style="width:100%; font-size:0.72rem; padding:4px 8px;" data-on-click="setExperienceMode('developer')">🛠️ Developer-Modus öffnen</button>
+                    </div>
+                `;
+            }
             nav.innerHTML = html;
             renderSettingsContent(activeSettingsSection, activeSettingsSubpage);
         }
@@ -4345,7 +4416,8 @@
         function selectSettingsSection(secId) {
             activeSettingsSection = secId;
             const sec = SETTINGS_SECTIONS.find(s => s.id === secId);
-            activeSettingsSubpage = (sec && sec.subpages && sec.subpages[0]) ? sec.subpages[0].id : 'main';
+            const subs = (sec && sec.subpages) ? (getExperienceMode() === 'easy' ? sec.subpages.filter(p => p.easy) : sec.subpages) : [];
+            activeSettingsSubpage = subs[0] ? subs[0].id : ((sec && sec.subpages && sec.subpages[0]) ? sec.subpages[0].id : 'main');
             renderSettingsNav();
         }
 

@@ -1825,11 +1825,19 @@ const WIZARD_STEPS = [
     { id: 'cache', short: '5. KV-Cache & Start', title: '⚡ Schritt 5/5 — KV-Cache, Compaction & Einsatzbereitschaft', subtitle: 'Optimiert Prefix-Cache & Fazit-Compaction und übernimmt alle Parameter in SQLite.' },
 ];
 
+const WIZARD_EASY_STEPS = [
+    { id: 'easy-mode-model', short: '1. Modus & Modell', title: '✨ Schritt 1/3 — Benutzermodus & KI-Modell', subtitle: 'Wähle Easy- oder Developer-Modus und dein bevorzugtes KI-Modell.' },
+    { id: 'easy-workspace', short: '2. Ordner & Schutz', title: '📁 Schritt 2/3 — Arbeitsordner & Sicherheit', subtitle: 'Lege optional deinen Arbeitsordner fest — sichere Standards sind bereits aktiv.' },
+    { id: 'easy-ready', short: '3. Startklar', title: '🚀 Schritt 3/3 — Einsatzbereit & Loslegen', subtitle: 'Überblick über dein Setup — mit einem Klick starten (ohne Konsole im Standard-Layout).' },
+];
+
 const WIZARD_DEFAULTS = {
+    'ui.experience_mode': 'easy',
+    'appearance.default_layout': 'default',
     'model': '',
     'LMSTUDIO_BASE_URL': 'http://127.0.0.1:1234/v1',
     'OLLAMA_BASE_URL': 'http://127.0.0.1:11434/v1',
-    'sessions.default_path': 'C:\\AI',
+    'sessions.default_path': '',
     'permissions.sandbox_max_memory_mb': '2048',
     'permissions.sandbox_max_processes': '64',
     'checkpoints.enabled': 'true',
@@ -2094,11 +2102,137 @@ function wizardRenderToggle(key, label, hint) {
     `;
 }
 
+function wizardIsEasyMode() {
+    return String(wizardVal('ui.experience_mode') || 'easy').trim().toLowerCase() !== 'developer';
+}
+
+function wizardActiveSteps() {
+    return wizardIsEasyMode() ? WIZARD_EASY_STEPS : WIZARD_STEPS;
+}
+
+function wizardSelectExperienceMode(mode) {
+    const clean = String(mode || '').trim().toLowerCase() === 'developer' ? 'developer' : 'easy';
+    wizardState.draft['ui.experience_mode'] = clean;
+    wizardState.dirtyKeys.add('ui.experience_mode');
+    if (clean === 'easy') {
+        wizardState.draft['appearance.default_layout'] = 'default';
+        wizardState.dirtyKeys.add('appearance.default_layout');
+    }
+    const steps = wizardActiveSteps();
+    if (wizardState.step >= steps.length) wizardState.step = steps.length - 1;
+    renderOnboardingStep();
+}
+
+function wizardRenderModePickerCard() {
+    const isEasy = wizardIsEasyMode();
+    return `
+        <div class="wizard-card">
+            <div class="wizard-card-title">🧭 Benutzermodus wählen (jederzeit in den Einstellungen umschaltbar)</div>
+            <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:0.55rem; margin-top:0.35rem;">
+                <button type="button" class="btn-outline ${isEasy ? 'active' : ''}" style="text-align:left; padding:0.65rem 0.75rem; display:flex; flex-direction:column; gap:0.2rem; align-items:flex-start; ${isEasy ? 'border-color:var(--accent); background:rgba(56,189,248,0.1);' : ''}" data-on-click="wizardSelectExperienceMode('easy')">
+                    <strong style="font-size:0.82rem; color:var(--text-primary);">✨ Easy-Modus (Empfohlen für Einsteiger)</strong>
+                    <span style="font-size:0.71rem; color:var(--text-secondary); line-height:1.35; white-space:normal;">Aufgeräumte Einstellungen, 3-Schritte-Schnellstart und ruhiges Standard-Layout ohne Konsole.</span>
+                </button>
+                <button type="button" class="btn-outline ${!isEasy ? 'active' : ''}" style="text-align:left; padding:0.65rem 0.75rem; display:flex; flex-direction:column; gap:0.2rem; align-items:flex-start; ${!isEasy ? 'border-color:var(--accent); background:rgba(56,189,248,0.1);' : ''}" data-on-click="wizardSelectExperienceMode('developer')">
+                    <strong style="font-size:0.82rem; color:var(--text-primary);">🛠️ Developer-Modus (Alle Optionen)</strong>
+                    <span style="font-size:0.71rem; color:var(--text-secondary); line-height:1.35; white-space:normal;">Alle 5 Schritte, Sandbox-/CLI-Härtung, Guardrails, MCP, KV-Cache-Tuning &amp; Terminal-Deck.</span>
+                </button>
+            </div>
+        </div>
+    `;
+}
+
 function wizardRenderStepContent(stepIdx, readiness) {
     const eff = wizardState.live.effective || {};
     const sb = wizardState.live.sandbox || {};
     const sec = wizardState.live.secrets || {};
     const cfg = wizardState.live.config || {};
+
+    if (wizardIsEasyMode()) {
+        if (stepIdx === 0) {
+            const models = wizardCollectModels();
+            const curModel = wizardVal('model').trim();
+            const backends = wizardState.live.backends || [];
+            const onlineList = backends.filter((b) => b && b.online);
+            const backendBadges = backends.length
+                ? backends.map((b) => `<span class="wizard-badge ${b.online ? 'green' : 'neutral'}">${b.online ? '●' : '○'} ${escapeHtml(b.name || b.url || 'Server')}</span>`).join(' ')
+                : '<span class="wizard-badge neutral">Kein lokaler Server aktiv (LM Studio / Ollama oder Cloud-Key nutzbar)</span>';
+            const modelOptions = models.map((m) => `<option value="${wizardEscAttr(m.id)}" ${m.id === curModel ? 'selected' : ''}>${escapeHtml(m.id)}${m.tag ? ` (${escapeHtml(m.tag)})` : ''}</option>`).join('');
+            return `
+                ${wizardRenderModePickerCard()}
+                <div class="wizard-card level-${readiness.system.level}">
+                    <div class="wizard-card-title">
+                        🤖 Dein KI-Modell
+                        <span class="wizard-badge ${onlineList.length > 0 ? 'green' : 'amber'}">${onlineList.length} lokal erkannt</span>
+                    </div>
+                    <div style="display:flex; flex-wrap:wrap; gap:0.35rem; align-items:center;">${backendBadges}</div>
+                    <div class="wizard-row" style="margin-top:0.3rem;">
+                        <div class="wizard-row-col">
+                            <div class="wizard-label">Standardmodell</div>
+                            <div class="wizard-hint">Wähle ein erkanntes lokales Modell oder gib den Modellnamen ein (kann jederzeit oben links gewechselt werden).</div>
+                        </div>
+                        <div style="display:flex; gap:0.4rem; flex-wrap:wrap; align-items:center;">
+                            ${models.length ? `<select class="input-select" data-wiz-key="model" data-on-change="wizardHandleControl(this)" style="max-width:240px;">${modelOptions}</select>` : ''}
+                            <input type="text" class="input-text" style="width:210px;" placeholder="z. B. qwen4-35b-a3b" value="${wizardEscAttr(curModel)}" data-wiz-key="model" data-on-input="wizardHandleControl(this)">
+                            <button type="button" class="btn-outline" style="font-size:0.73rem; padding:4px 8px;" data-on-click="wizardRefreshLiveData()">🔍 Neu scannen</button>
+                        </div>
+                    </div>
+                </div>
+            `;
+        }
+        if (stepIdx === 1) {
+            const cwdOk = Boolean(wizardState.live.cwd && wizardState.live.cwd.exists);
+            return `
+                <div class="wizard-card">
+                    <div class="wizard-card-title">
+                        📁 Arbeitsordner (Optional)
+                        <span class="wizard-badge ${cwdOk ? 'green' : 'neutral'}">${cwdOk ? '✔ Ordner bereit' : 'Optional'}</span>
+                    </div>
+                    <div class="wizard-row">
+                        <div class="wizard-row-col">
+                            <div class="wizard-label">Ordner für deine Dateien &amp; Projekte</div>
+                            <div class="wizard-hint">In der Sandbox liest Rainbow Hermes deinen Ordner sicher schreibgeschützt und legt neue Dateien zuerst in <code>/sandbox</code> ab.</div>
+                        </div>
+                        <div style="display:flex; gap:0.4rem; flex:1; min-width:240px;">
+                            <input type="text" id="wizard-cwd-input" class="input-text" style="flex:1;" value="${wizardEscAttr(wizardState.cwdDraft)}" data-wiz-key="terminal.cwd" data-on-input="wizardHandleControl(this)">
+                            <button type="button" class="btn-outline" style="font-size:0.74rem; padding:4px 10px;" data-on-click="wizardSetCwd()">✔ Setzen</button>
+                        </div>
+                    </div>
+                </div>
+                <div class="wizard-card level-${readiness.sandbox.level}">
+                    <div class="wizard-card-title">
+                        🛡️ Automatischer Grundschutz aktiv
+                        <span class="wizard-badge ${readiness.sandbox.level}">${escapeHtml(eff.sandbox_backend || sb.sandbox_backend || 'os')} · ${escapeHtml(eff.security_profile || 'standard')}</span>
+                    </div>
+                    <div class="wizard-hint" style="line-height:1.45;">
+                        • Zerstörerische Befehle, Passwörter &amp; Systemordner sind automatisch geschützt.<br>
+                        • Vor riskanten Aktionen auf deinem PC fragt Rainbow Hermes immer um Erlaubnis.<br>
+                        • Für tiefere Sandbox-/Prompt-Guard-Einstellungen kannst du jederzeit oben in den <b>Developer-Modus</b> wechseln.
+                    </div>
+                </div>
+            `;
+        }
+        const easyItems = [readiness.system, readiness.sandbox, readiness.approvals];
+        return `
+            <div class="wizard-card">
+                <div class="wizard-card-title">✅ Alles bereit für den Start!</div>
+                <div class="wizard-readiness-grid">
+                    ${easyItems.map((it) => `
+                        <div class="wizard-readiness-item">
+                            <div style="display:flex; align-items:center; justify-content:space-between; gap:0.4rem;">
+                                <span style="font-size:0.76rem; font-weight:700; color:var(--text-primary);">${escapeHtml(it.label)}</span>
+                                <span class="wizard-badge ${it.level}">${it.level === 'green' ? '✔ Bereit' : (it.level === 'amber' ? '⚠ Hinweis' : '✖ Offen')}</span>
+                            </div>
+                            <div class="wizard-hint" style="font-size:0.7rem;">${escapeHtml(it.detail)}</div>
+                        </div>
+                    `).join('')}
+                </div>
+                <div class="wizard-hint" style="margin-top:0.5rem;">
+                    Du startest im aufgeräumten <b>Easy-Modus</b> ohne Konsole im Standard-Layout. Über <b>Einstellungen → Benutzermodus</b> schaltest du jederzeit alle Developer-Funktionen frei.
+                </div>
+            </div>
+        `;
+    }
 
     if (stepIdx === 0) {
         const models = wizardCollectModels();
@@ -2114,6 +2248,7 @@ function wizardRenderStepContent(stepIdx, readiness) {
             : '%USERPROFILE%\\Downloads\\Rainbow-Hermes-Exports';
         const modelOptions = models.map((m) => `<option value="${wizardEscAttr(m.id)}" ${m.id === curModel ? 'selected' : ''}>${escapeHtml(m.id)}${m.tag ? ` (${escapeHtml(m.tag)})` : ''}</option>`).join('');
         return `
+            ${wizardRenderModePickerCard()}
             <div class="wizard-card level-${readiness.system.level}">
                 <div class="wizard-card-title">
                     📡 Erkannte Inferenz-Backends
@@ -2179,7 +2314,7 @@ function wizardRenderStepContent(stepIdx, readiness) {
 
     if (stepIdx === 1) {
         const backend = String(eff.sandbox_backend || sb.sandbox_backend || 'os');
-        const sbImage = String(eff.sandbox_image || sb.sandbox_image || 'alpine:3.20');
+        const sbImage = String(eff.sandbox_image || sb.sandbox_image || 'alpine:3.23');
         const sbIsContainer = backend.toLowerCase() === 'docker' || backend.toLowerCase() === 'podman';
         const sbImagePresent = sb.sandbox_image_present;
         const sbImageMinimal = Boolean(sb.sandbox_image_is_minimal_default);
@@ -2433,7 +2568,9 @@ function wizardRenderStepContent(stepIdx, readiness) {
 }
 
 function renderOnboardingStep() {
-    const stepMeta = WIZARD_STEPS[wizardState.step] || WIZARD_STEPS[0];
+    const steps = wizardActiveSteps();
+    if (wizardState.step >= steps.length) wizardState.step = steps.length - 1;
+    const stepMeta = steps[wizardState.step] || steps[0];
     const titleEl = document.getElementById('onboarding-title');
     const subEl = document.getElementById('onboarding-text');
     const stepperEl = document.getElementById('onboarding-stepper');
@@ -2447,10 +2584,12 @@ function renderOnboardingStep() {
     if (subEl) subEl.textContent = stepMeta.subtitle;
 
     const readiness = wizardComputeReadiness();
-    const stepReadiness = [readiness.system, readiness.sandbox, readiness.shield, readiness.approvals, readiness.cache];
+    const stepReadiness = wizardIsEasyMode()
+        ? [readiness.system, readiness.sandbox, readiness.approvals]
+        : [readiness.system, readiness.sandbox, readiness.shield, readiness.approvals, readiness.cache];
 
     if (stepperEl) {
-        stepperEl.innerHTML = WIZARD_STEPS.map((st, idx) => {
+        stepperEl.innerHTML = steps.map((st, idx) => {
             const stLevel = (stepReadiness[idx] && stepReadiness[idx].level) || 'neutral';
             const cls = idx === wizardState.step ? 'active' : (stLevel === 'green' ? 'ready' : '');
             return `<button type="button" class="onboarding-step-pill ${cls}" data-wiz-step="${idx}" data-on-click="wizardGoStep(this.dataset.wizStep)"><span class="onboarding-step-dot ${stLevel}"></span>${escapeHtml(st.short)}</button>`;
@@ -2468,7 +2607,7 @@ function renderOnboardingStep() {
         nextBtn.disabled = wizardState.saving;
         nextBtn.textContent = wizardState.saving
             ? '⏳ Speichere…'
-            : (wizardState.step === WIZARD_STEPS.length - 1 ? '💾 Einstellungen übernehmen & starten' : 'Weiter →');
+            : (wizardState.step === steps.length - 1 ? '💾 Einstellungen übernehmen & starten' : 'Weiter →');
     }
     if (dirtyEl) {
         const cnt = wizardState.dirtyKeys.size;
@@ -2502,7 +2641,8 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
 function wizardGoStep(idx) {
     const n = Number(idx);
     if (!Number.isFinite(n)) return;
-    wizardState.step = Math.max(0, Math.min(WIZARD_STEPS.length - 1, Math.trunc(n)));
+    const steps = wizardActiveSteps();
+    wizardState.step = Math.max(0, Math.min(steps.length - 1, Math.trunc(n)));
     renderOnboardingStep();
 }
 
@@ -2514,7 +2654,8 @@ function wizardPrevStep() {
 }
 
 async function wizardNextStep() {
-    if (wizardState.step < WIZARD_STEPS.length - 1) {
+    const steps = wizardActiveSteps();
+    if (wizardState.step < steps.length - 1) {
         wizardState.step++;
         renderOnboardingStep();
     } else {
@@ -2723,12 +2864,16 @@ async function wizardSaveAndFinish() {
         if (wizardState.dirtyKeys.has('terminal.cwd') && wizardState.cwdDraft.trim()) {
             await wizardSetCwd();
         }
+        const easyKeys = new Set(['ui.experience_mode', 'appearance.default_layout', 'model']);
+        const isEasy = wizardIsEasyMode();
         for (const [key, defVal] of Object.entries(WIZARD_DEFAULTS)) {
+            if (isEasy && !easyKeys.has(key) && !wizardState.dirtyKeys.has(key)) continue;
             const val = wizardVal(key);
             const curSaved = liveCfg[key];
             const needsSave = wizardState.dirtyKeys.has(key)
                 || (curSaved === undefined && val !== '')
-                || (curSaved !== undefined && String(curSaved) !== String(val) && wizardState.dirtyKeys.has(key));
+                || (key === 'ui.experience_mode' && String(curSaved || '') !== String(val))
+                || (isEasy && key === 'appearance.default_layout' && String(curSaved || '') !== 'default');
             if (!needsSave) continue;
             if (key === 'model' && !val.trim()) continue;
             if (typeof saveConfigField === 'function') {
@@ -2744,6 +2889,12 @@ async function wizardSaveAndFinish() {
         }
         if (typeof loadSavedConfigs === 'function') {
             await loadSavedConfigs();
+        }
+        if (typeof applySettingSideEffect === 'function') {
+            applySettingSideEffect('ui.experience_mode', wizardVal('ui.experience_mode'));
+            if (isEasy) {
+                applySettingSideEffect('appearance.default_layout', 'default');
+            }
         }
         if (window.HermesBackendHub && typeof window.HermesBackendHub.refreshEffectiveSecurityPanel === 'function') {
             window.HermesBackendHub.refreshEffectiveSecurityPanel();
@@ -2779,6 +2930,7 @@ window.wizardMigrateSecrets = wizardMigrateSecrets;
 window.wizardCopyCli = wizardCopyCli;
 window.wizardSendCliToTerminal = wizardSendCliToTerminal;
 window.wizardRefreshLiveData = wizardRefreshLiveData;
+window.wizardSelectExperienceMode = wizardSelectExperienceMode;
 window.wizardSaveAndFinish = wizardSaveAndFinish;
 
 // ── HUD Quick Entry (4.10) + WP-8.3a: Floating-HUD-Upgrades ───────────────────────

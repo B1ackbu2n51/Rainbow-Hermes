@@ -267,7 +267,7 @@
 
             const sbOs = String(sb.os || 'unbekannt');
             const sbBackend = String(sb.sandbox_backend || sb.backend || 'os');
-            const sbImage = String(sb.sandbox_image || 'alpine:3.20');
+            const sbImage = String(sb.sandbox_image || 'alpine:3.23');
             const sbImageMinimal = Boolean(sb.sandbox_image_is_minimal_default);
             const sbImagePresent = sb.sandbox_image_present;
             const sbIsContainer = sbBackend === 'docker' || sbBackend === 'podman';
@@ -375,7 +375,7 @@
                                 OS: <b>${escHtml(sbOs)}</b> · Aktives Backend: <code>${escHtml(sbBackend)}</code>${sbIsContainer ? ` · Image: <code>${escHtml(sbImage)}</code>` : ''} · Dateisystem-Namespace: <b>${sbFsIso ? 'Ja' : 'Nein'}</b> · Netzwerk-Namespace: <b>${sbNetIso ? 'Ja' : 'Nein'}</b>
                             </div>
                             <div class="card-hint" style="font-size:0.71rem; margin-top:0.2rem;">
-                                Container-Presets (CLI): <code>hermes-sandbox:dev</code> (bash/git/python3/node/gcc/make/jq/rg) · <code>hermes-sandbox:minimal</code> (~120 MB) · <code>python:3.12-slim</code> · <code>node:22-alpine</code> · <code>rust:1-bookworm</code>
+                                Container-Presets (CLI): <code>hermes-sandbox:dev</code> (bash/git/python3/node/gcc/make/jq/rg) · <code>hermes-sandbox:minimal</code> (~120 MB) · <code>python:3.14-slim</code> · <code>node:26-alpine</code> · <code>rust:1-bookworm</code>
                             </div>
                             ${sbProbeErrorBanner}
                             ${sbContainerHint}

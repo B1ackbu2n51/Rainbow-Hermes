@@ -9,7 +9,7 @@
 #   --rm --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges
 #   --user=65534:65534 --tmpfs /tmp:rw,noexec,nosuid,size=64m
 
-FROM docker.io/library/alpine:3.20 AS minimal
+FROM docker.io/library/alpine:3.23 AS minimal
 
 RUN apk add --no-cache \
         bash \

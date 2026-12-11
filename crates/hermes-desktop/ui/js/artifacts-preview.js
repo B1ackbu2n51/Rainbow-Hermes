@@ -32,10 +32,22 @@
     // runs under its own isolated opaque-origin CSP (inline Canvas/Voxel-Cat/Chart scripts work while
     // parent Desktop UI keeps strict `script-src 'self'` without `'unsafe-inline'`, and iframe stays
     // opaque `null`-origin with `connect-src 'none'`).
+    function hashPreviewHtmlKey(str) {
+        let h1 = 0x811c9dc5;
+        let h2 = 5381;
+        for (let i = 0; i < str.length; i++) {
+            const c = str.charCodeAt(i);
+            h1 ^= c;
+            h1 = Math.imul(h1, 0x01000193) >>> 0;
+            h2 = (((h2 << 5) + h2) ^ c) >>> 0;
+        }
+        return `${str.length}:${h1.toString(16)}:${h2.toString(16)}`;
+    }
+
     async function mountSandboxedHtmlFrame(ifr, rawHtml) {
         if (!ifr) return;
         const html = String(rawHtml || '');
-        const key = `${html.length}:${html.slice(0, 96)}:${html.slice(-96)}`;
+        const key = hashPreviewHtmlKey(html);
         const cachedUrl = stagedHtmlUrlCache.get(key);
         if (cachedUrl) {
             ifr.removeAttribute('srcdoc');
@@ -475,8 +487,8 @@
                 try { highlighted = hljs.highlight(entry.code, { language: entry.lang, ignoreIllegals: true }).value; } catch (_) {}
             }
             bodyHtml = `<pre style="flex:1; margin:0; overflow:auto; background:var(--bg-input); border:1px solid var(--border); border-radius:6px; padding:0.75rem; font-family:'JetBrains Mono', Consolas, monospace; font-size:0.75rem; line-height:1.45; color:var(--text-primary);"><code>${highlighted}</code></pre>`;
-        } else if (entry.kind === 'html') {
-            bodyHtml = `<iframe id="artifact-sandbox-iframe" sandbox="allow-scripts" style="flex:1; min-height:360px; width:100%; border:1px solid var(--border); border-radius:6px; background:#ffffff;"></iframe>`;
+        } else if (entry.kind === 'html' || entry.kind === 'mermaid') {
+            bodyHtml = `<iframe id="artifact-sandbox-iframe" sandbox="allow-scripts" style="flex:1; min-height:360px; width:100%; border:1px solid var(--border); border-radius:6px; background:${entry.kind === 'mermaid' ? 'var(--bg-card)' : '#ffffff'};"></iframe>`;
         } else if (entry.kind === 'svg') {
             const safeSvg = (typeof DOMPurify !== 'undefined')
                 ? DOMPurify.sanitize(entry.code, { USE_PROFILES: { svg: true, svgFilters: true }, ALLOW_DATA_ATTR: false })
@@ -542,9 +554,14 @@
             void refreshSandboxFiles();
         }
 
-        if (state.viewMode === 'rendered' && entry.kind === 'html') {
+        if (state.viewMode === 'rendered' && (entry.kind === 'html' || entry.kind === 'mermaid')) {
             const ifr = document.getElementById('artifact-sandbox-iframe');
-            if (ifr) void mountSandboxedHtmlFrame(ifr, injectThemeVarsIntoHtml(entry.code));
+            if (ifr) {
+                const payloadHtml = entry.kind === 'mermaid'
+                    ? buildMermaidPreviewHtml(entry.code)
+                    : injectThemeVarsIntoHtml(entry.code);
+                void mountSandboxedHtmlFrame(ifr, payloadHtml);
+            }
         }
         syncPreviewSnapshot({
             open: true,
@@ -567,6 +584,24 @@
         if (entry && entry.sourceUrl) {
             navigateUrl(entry.sourceUrl);
         }
+    }
+
+    function buildMermaidPreviewHtml(code) {
+        const isDark = (typeof document !== 'undefined' && document.documentElement)
+            ? document.documentElement.getAttribute('data-theme-mode') !== 'light'
+            : true;
+        const safeJson = JSON.stringify(String(code || ''))
+            .replace(/</g, '\\u003c')
+            .replace(/>/g, '\\u003e')
+            .replace(/&/g, '\\u0026')
+            .replace(/\u2028/g, '\\u2028')
+            .replace(/\u2029/g, '\\u2029');
+        const bg = isDark ? '#0f172a' : '#ffffff';
+        const fg = isDark ? '#e2e8f0' : '#0f172a';
+        const mTheme = isDark ? 'dark' : 'default';
+        const sOpen = '<' + 'script';
+        const sClose = '</' + 'script>';
+        return `<!DOCTYPE html><html><head><meta charset="utf-8"><style>html,body{margin:0;padding:14px;background:${bg};color:${fg};font-family:system-ui,-apple-system,sans-serif;min-height:100vh;box-sizing:border-box;}#m-stage{display:flex;align-items:center;justify-content:center;min-height:calc(100vh - 28px);}#m-stage svg{max-width:100%;height:auto;}.m-err{padding:12px;border:1px solid #ef4444;border-radius:8px;background:rgba(239,68,68,0.12);color:#fca5a5;font-family:monospace;font-size:12px;white-space:pre-wrap;max-width:100%;overflow:auto;}</style>${sOpen} src="/api/artifacts/preview-libs/mermaid.min.js">${sClose}</head><body><div id="m-stage">⏳ Rendere Mermaid-Diagramm…</div>${sOpen}>(async function(){const stage=document.getElementById('m-stage');const src=${safeJson};try{if(typeof mermaid==='undefined')throw new Error('Mermaid Offline-Bundle nicht geladen.');mermaid.initialize({startOnLoad:false,securityLevel:'strict',theme:'${mTheme}'});const out=await mermaid.render('hermes_mmd_' + Date.now(), src);stage.innerHTML=out&&out.svg?out.svg:'<div class="m-err">Leeres Mermaid-Diagramm</div>';}catch(e){const d=document.createElement('div');d.className='m-err';d.textContent='Mermaid-Renderfehler: '+(e&&e.message?e.message:String(e))+'\\n\\n'+src;stage.innerHTML='';stage.appendChild(d);}})();${sClose}</body></html>`;
     }
 
     function loadSampleSandbox() {

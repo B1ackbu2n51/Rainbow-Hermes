@@ -14,6 +14,59 @@ use rust_embed::Embed;
 #[folder = "../hermes-desktop/ui/"]
 struct Asset;
 
+/// v0.5.19: Strenge statische Allowlist für offline eingebettete Sandbox-Vorschau-Bibliotheken
+/// (`GET /api/artifacts/preview-libs/{nonce}/{file}`, ausschließlich read-only Open-Source-JS-Bundles).
+pub const ALLOWED_PREVIEW_LIB_FILES: &[&str] = &[
+    "three.module.min.js",
+    "three.core.min.js",
+    "OrbitControls.js",
+    "mermaid.min.js",
+    "p5.min.js",
+];
+
+/// Per-Prozess 128-Bit-CSPRNG-Hex-Nonce für `/api/artifacts/preview-libs/{nonce}/{file}`
+/// (verhindert Cross-Site-Localhost-Fingerprinting auf Loopback und erlaubt sichere LAN-Vorschauen).
+pub fn preview_libs_boot_nonce() -> &'static str {
+    use ring::rand::{SecureRandom, SystemRandom};
+    use std::sync::OnceLock;
+    static NONCE: OnceLock<String> = OnceLock::new();
+    NONCE
+        .get_or_init(|| {
+            let mut buf = [0u8; 16];
+            if SystemRandom::new().fill(&mut buf).is_err() {
+                let u = uuid::Uuid::new_v4();
+                buf.copy_from_slice(u.as_bytes());
+            }
+            let mut out = String::with_capacity(32);
+            for b in buf {
+                use std::fmt::Write;
+                let _ = write!(&mut out, "{b:02x}");
+            }
+            out
+        })
+        .as_str()
+}
+
+pub fn is_valid_preview_lib_request(nonce: &str, filename: &str) -> bool {
+    let expected = preview_libs_boot_nonce().as_bytes();
+    let got = nonce.as_bytes();
+    if got.len() != expected.len() {
+        return false;
+    }
+    let diff = got
+        .iter()
+        .zip(expected.iter())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+    diff == 0 && ALLOWED_PREVIEW_LIB_FILES.contains(&filename)
+}
+
+pub fn get_embedded_preview_lib(filename: &str) -> Option<std::borrow::Cow<'static, [u8]>> {
+    if !ALLOWED_PREVIEW_LIB_FILES.contains(&filename) {
+        return None;
+    }
+    Asset::get(&format!("preview-libs/{filename}")).map(|f| f.data)
+}
+
 const UI_CSP: &str = "default-src 'self' http://127.0.0.1:* http://localhost:*; script-src 'self' http://127.0.0.1:* http://localhost:*; style-src 'self' 'unsafe-inline' http://127.0.0.1:* http://localhost:*; img-src 'self' data: blob: http://127.0.0.1:* http://localhost:*; font-src 'self' data: http://127.0.0.1:* http://localhost:*; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:*; frame-src 'self' blob: data: http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
 fn apply_ui_security_headers(res: &mut Response) {

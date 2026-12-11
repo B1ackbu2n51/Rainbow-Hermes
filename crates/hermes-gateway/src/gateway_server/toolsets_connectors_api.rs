@@ -128,12 +128,25 @@ impl GatewayServer {
             ("timeline", "TimeLine ERP Adapter Tools", "Legacy / Alias", "Erhaltener Schalter für TimeLine-Spezialfunktionen.", &[]),
         ];
 
+        let show_timeline_toolset = configs
+            .get("build.variant")
+            .is_some_and(|v| v.eq_ignore_ascii_case("tl"))
+            || configs
+                .get("toolset.timeline")
+                .is_some_and(|v| v == "true")
+            || configs
+                .get("plugin.timeline-erp-sync.enabled")
+                .is_some_and(|v| v == "true");
+
         let schema_stats = hermes_agent::AgentLoop::estimate_toolset_schema_stats();
         let mut toolsets_map = serde_json::Map::new();
         let mut catalog = Vec::with_capacity(specs.len());
         let mut active_schema_tokens: usize = 0;
         let mut total_active_tools: usize = 0;
         for (id, label, category, description, tools) in specs {
+            if *id == "timeline" && !show_timeline_toolset {
+                continue;
+            }
             let en = is_enabled(id);
             toolsets_map.insert((*id).to_string(), Value::Bool(en));
             let (stat_tools, stat_bytes, stat_tokens) =

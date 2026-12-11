@@ -35,6 +35,29 @@ pub fn normalize_security_profile(raw: &str) -> &'static str {
     }
 }
 
+/// Normalizes `--experience-mode` (`easy` | `developer`; default `easy`).
+pub fn normalize_experience_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "developer" | "dev" | "pro" | "expert" | "advanced" => "developer",
+        _ => "easy",
+    }
+}
+
+/// Concise German explanation of the selected Experience Mode for the Setup Wizard.
+pub fn describe_experience_mode_choice(mode_id: &str) -> &'static str {
+    match mode_id {
+        "keep" => {
+            "Behält deinen bisherigen Benutzermodus und dein Layout in hermes.db unverändert bei. Perfekt für schnelle Updates ohne Änderungen an deiner gewohnten Oberfläche."
+        }
+        "developer" => {
+            "Developer-Modus (Alle Optionen): Zeigt sämtliche Einstellungen (Sandbox-Feinjustierung, Guardrails, MCP, KV-Cache, Terminal-Backend) und das vollständige 5-Schritte-Onboarding. Empfohlen für Power-User & Entwickler."
+        }
+        _ => {
+            "Easy-Modus (Empfohlen für den Einstieg): Startet mit ruhigem Chat-Layout ohne offene Konsole, aufgeräumten Kern-Einstellungen und einem kurzen 3-Schritte-Schnellstart. Alle Developer-Optionen lassen sich jederzeit mit 1 Klick in den Einstellungen freischalten."
+        }
+    }
+}
+
 /// Normalizes `--sandbox-backend` (`auto` | `os` | `wsl_bwrap` | `bwrap` | `docker` | `podman`; default `auto`).
 pub fn normalize_sandbox_backend(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -429,6 +452,7 @@ pub struct InstallerArgs {
     pub with_graphify: bool,
     pub with_prompt_guard: bool,
     pub prompt_guard_variant: String,
+    pub experience_mode: Option<String>,
     pub security_profile: Option<String>,
     pub sandbox_backend: Option<String>,
     pub prompt_guard_fail_closed: bool,
@@ -462,6 +486,7 @@ pub fn parse_args(args: &[String]) -> InstallerArgs {
     let mut with_graphify = false;
     let mut with_prompt_guard = false;
     let mut prompt_guard_variant = "86m".to_string();
+    let mut experience_mode: Option<String> = None;
     let mut security_profile: Option<String> = None;
     let mut sandbox_backend: Option<String> = None;
     let mut prompt_guard_fail_closed = false;
@@ -517,6 +542,15 @@ pub fn parse_args(args: &[String]) -> InstallerArgs {
         } else if let Some(val) = args[i].strip_prefix("--prompt-guard-variant=") {
             with_prompt_guard = true;
             prompt_guard_variant = normalize_prompt_guard_variant(val).to_string();
+        } else if args[i] == "--experience-mode" && i + 1 < args.len() {
+            experience_mode = Some(normalize_experience_mode(&args[i + 1]).to_string());
+            i += 1;
+        } else if let Some(val) = args[i].strip_prefix("--experience-mode=") {
+            experience_mode = Some(normalize_experience_mode(val).to_string());
+        } else if args[i] == "--easy-mode" {
+            experience_mode = Some("easy".to_string());
+        } else if args[i] == "--developer-mode" || args[i] == "--dev-mode" {
+            experience_mode = Some("developer".to_string());
         } else if args[i] == "--security-profile" && i + 1 < args.len() {
             security_profile = Some(normalize_security_profile(&args[i + 1]).to_string());
             i += 1;
@@ -575,6 +609,7 @@ pub fn parse_args(args: &[String]) -> InstallerArgs {
         with_graphify,
         with_prompt_guard,
         prompt_guard_variant,
+        experience_mode,
         security_profile,
         sandbox_backend,
         prompt_guard_fail_closed,

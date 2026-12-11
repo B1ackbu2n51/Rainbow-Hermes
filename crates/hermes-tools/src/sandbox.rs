@@ -552,7 +552,7 @@ impl SandboxLimits {
 }
 
 pub const SANDBOX_DOCKERFILE: &str = include_str!("../../../Dockerfile.sandbox");
-pub const DEFAULT_BASE_SANDBOX_IMAGE: &str = "alpine:3.20";
+pub const DEFAULT_BASE_SANDBOX_IMAGE: &str = "alpine:3.23";
 pub const DEFAULT_BUILT_SANDBOX_IMAGE: &str = "hermes-sandbox:dev";
 pub const MINIMAL_BUILT_SANDBOX_IMAGE: &str = "hermes-sandbox:minimal";
 pub const CONTAINER_SHELL_WRAPPER: &str =
@@ -570,31 +570,31 @@ const SANDBOX_IMAGE_PRESETS: &[SandboxImagePreset] = &[
     SandboxImagePreset {
         image: DEFAULT_BUILT_SANDBOX_IMAGE,
         label: "Hermes Dev-Sandbox (Empfohlen)",
-        summary: "Alpine 3.20 + bash, git, python3, nodejs, npm, gcc/make, jq, ripgrep, fd, patch, sqlite (~350–500 MB)",
+        summary: "Alpine 3.23 + bash, git, python3, nodejs, npm, gcc/make, jq, ripgrep, fd, patch, sqlite (~350–500 MB)",
         builtin_variant: Some("dev"),
     },
     SandboxImagePreset {
         image: MINIMAL_BUILT_SANDBOX_IMAGE,
         label: "Hermes Minimal-Sandbox",
-        summary: "Alpine 3.20 + bash, git, python3, jq, ripgrep, fd, patch, sqlite ohne Node/GCC (~120 MB)",
+        summary: "Alpine 3.23 + bash, git, python3, jq, ripgrep, fd, patch, sqlite ohne Node/GCC (~120 MB)",
         builtin_variant: Some("minimal"),
     },
     SandboxImagePreset {
         image: DEFAULT_BASE_SANDBOX_IMAGE,
-        label: "Basis Alpine 3.20",
+        label: "Basis Alpine 3.23",
         summary: "Nacktes BusyBox/sh-Minimalimage (kein git/python/node/bash)",
         builtin_variant: None,
     },
     SandboxImagePreset {
-        image: "python:3.12-slim",
-        label: "Python 3.12 Slim",
-        summary: "Debian Slim mit Python 3.12 (für Python-Workloads)",
+        image: "python:3.14-slim",
+        label: "Python 3.14 Slim",
+        summary: "Debian Slim mit Python 3.14 (für Python-Workloads)",
         builtin_variant: None,
     },
     SandboxImagePreset {
-        image: "node:22-alpine",
-        label: "Node.js 22 Alpine",
-        summary: "Alpine mit Node.js 22 & npm (für JS/TS-Workloads)",
+        image: "node:26-alpine",
+        label: "Node.js 26 LTS Alpine",
+        summary: "Alpine mit Node.js 26 LTS & npm (für JS/TS-Workloads)",
         builtin_variant: None,
     },
     SandboxImagePreset {
@@ -1654,9 +1654,9 @@ pub(crate) fn sanitize_container_image(raw: &str) -> String {
             tracing::warn!(
                 target: "hermes_tools.sandbox",
                 image = raw.trim(),
-                "Ungültiges Container-Image in permissions.sandbox_image — Fallback auf alpine:3.20"
+                "Ungültiges Container-Image in permissions.sandbox_image — Fallback auf alpine:3.23"
             );
-            "alpine:3.20".to_string()
+            DEFAULT_BASE_SANDBOX_IMAGE.to_string()
         }
     }
 }
@@ -1670,7 +1670,7 @@ impl SandboxBackend {
         let image = configs
             .get("permissions.sandbox_image")
             .map(|s| sanitize_container_image(s))
-            .unwrap_or_else(|| "alpine:3.20".to_string());
+            .unwrap_or_else(|| DEFAULT_BASE_SANDBOX_IMAGE.to_string());
         match raw.as_str() {
             "bwrap" | "bubblewrap" => Self::Bwrap,
             "wsl-bwrap" | "wsl_bwrap" => Self::WslBwrap,
@@ -6078,7 +6078,7 @@ mod tests {
         ] {
             assert_eq!(
                 sanitize_container_image(bad),
-                "alpine:3.20",
+                DEFAULT_BASE_SANDBOX_IMAGE,
                 "bad container image '{bad}' must fall back cleanly"
             );
         }
@@ -6088,7 +6088,7 @@ mod tests {
         cfgs.insert("permissions.sandbox_image".into(), "--privileged".into());
         assert_eq!(
             SandboxBackend::from_configs(&cfgs),
-            SandboxBackend::Docker("alpine:3.20".into())
+            SandboxBackend::Docker(DEFAULT_BASE_SANDBOX_IMAGE.into())
         );
         assert!(validate_container_image("ubuntu:24.04").is_ok());
         assert!(validate_container_image("--privileged").is_err());
@@ -7013,7 +7013,7 @@ print(json.dumps(res))
 
     #[test]
     fn v0510_embedded_dockerfile_and_presets_validate_strictly() {
-        assert!(SANDBOX_DOCKERFILE.contains("FROM docker.io/library/alpine:3.20 AS minimal"));
+        assert!(SANDBOX_DOCKERFILE.contains("FROM docker.io/library/alpine:3.23 AS minimal"));
         assert!(SANDBOX_DOCKERFILE.contains("FROM minimal AS dev"));
         assert!(SANDBOX_DOCKERFILE.contains("safe.directory"));
         assert!(SANDBOX_DOCKERFILE.contains("build-base"));

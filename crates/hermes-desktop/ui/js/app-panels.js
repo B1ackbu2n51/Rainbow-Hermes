@@ -809,6 +809,12 @@
                     document.head.appendChild(styleEl);
                 }
                 styleEl.textContent = `pre, code, .code-block, .terminal-output, #memory-editor-textarea, .persona-doc-editor, .h-subagent-transcript-pre { font-family: ${monoVal}, monospace; }`;
+            } else if (key === 'ui.experience_mode') {
+                const mode = String(val || 'easy').trim().toLowerCase() === 'developer' ? 'developer' : 'easy';
+                window.__configCache = window.__configCache || {};
+                window.__configCache['ui.experience_mode'] = mode;
+                document.documentElement.dataset.experienceMode = mode;
+                if (typeof renderSettingsNav === 'function') renderSettingsNav();
             } else if (key === 'appearance.default_layout') {
                 if (val && typeof applyPreset === 'function') applyPreset(String(val));
             } else if (key === 'appearance.vibe_hearts') {
@@ -1111,8 +1117,13 @@
                     ['appearance.font_sans', 'appearance.font_mono', 'appearance.vibe_hearts', 'gateway.ws_status', 'appearance.compact_mode', 'appearance.vibrancy', 'display.show_reasoning', 'display.group_tool_calls'].forEach(k => {
                         if (configs[k] !== undefined) applySettingSideEffect(k, configs[k]);
                     });
-                    if (configs['appearance.default_layout'] && configs['appearance.default_layout'] !== 'default') {
-                        applySettingSideEffect('appearance.default_layout', configs['appearance.default_layout']);
+                    applySettingSideEffect('ui.experience_mode', configs['ui.experience_mode'] || 'easy');
+                    const startupLayout = String(configs['appearance.default_layout'] || 'default').trim() || 'default';
+                    if (startupLayout !== 'default') {
+                        applySettingSideEffect('appearance.default_layout', startupLayout);
+                    } else if (typeof applyPreset === 'function') {
+                        // v0.5.19: Standard-Layout startet sauber ohne geöffnete Konsole.
+                        applyPreset('default');
                     }
                     if (window.HermesSubagents) {
                         const curTab = typeof chatTabs !== 'undefined' ? chatTabs[activeChatTabIndex] : null;

@@ -104,7 +104,8 @@ fn main() {
                     walk_state(&p, base, prefix, skip_timeline, out);
                 } else if let Ok(rel) = p.strip_prefix(base) {
                     let rel_norm = format!("{}{}", prefix, rel.to_string_lossy().replace('\\', "/"));
-                    if rel_norm.ends_with(".db-shm")
+                    if rel_norm.ends_with(".db")
+                        || rel_norm.ends_with(".db-shm")
                         || rel_norm.ends_with(".db-wal")
                         || rel_norm.ends_with(".db-journal")
                     {
@@ -160,9 +161,35 @@ fn main() {
         }
     }
 
+    let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
+
+    if is_tl {
+        let base_seed_path = state_dir.join("capability-seed.json");
+        if let Ok(raw_seed) = std::fs::read_to_string(&base_seed_path) {
+            let tl_seed = raw_seed
+                .replace("\"build.variant\": \"standard\"", "\"build.variant\": \"tl\"")
+                .replace(
+                    "\"plugin.timeline-erp-sync.enabled\": \"false\"",
+                    "\"plugin.timeline-erp-sync.enabled\": \"true\"",
+                )
+                .replace(
+                    "\"skill.timeline-customization.enabled\": \"false\"",
+                    "\"skill.timeline-customization.enabled\": \"true\"",
+                )
+                .replace(
+                    "\"toolset.timeline\": \"false\"",
+                    "\"toolset.timeline\": \"true\"",
+                );
+            let tl_seed_out = Path::new(&out_dir).join("capability-seed-tl.json");
+            std::fs::write(&tl_seed_out, tl_seed)
+                .expect("OUT_DIR/capability-seed-tl.json nicht schreibbar");
+            println!("cargo:rerun-if-changed={}", base_seed_path.display());
+            file_map.insert("capability-seed.json".to_string(), tl_seed_out);
+        }
+    }
+
     let files: Vec<(String, PathBuf)> = file_map.into_iter().collect();
 
-    let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
     let mut rs = String::from(
         "// Auto-generiert von build.rs — Default-State-Bundle (default-state/).\n\
          pub const EMBEDDED_STATE: &[(&str, &[u8])] = &[\n",

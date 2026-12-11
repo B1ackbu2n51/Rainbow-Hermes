@@ -268,16 +268,227 @@ impl GatewayServer {
         .into_response()
     }
 
+    /// v0.5.19: Rewrites well-known CDN script/importmap URLs (and bare `/api/artifacts/preview-libs/<file>`
+    /// paths) for Three.js, OrbitControls, Mermaid.js and p5.js inside staged preview HTML to the locally
+    /// embedded read-only nonce-scoped `/api/artifacts/preview-libs/<boot_nonce>/<file>` endpoint so
+    /// previews work 100% offline with `connect-src 'none'`.
+    /// Linear non-backtracking scan (zero ReDoS), strict URL/backslash rejection (zero JS string breakout),
+    /// and strict ESM/UMD parity (never maps classic UMD `three.min.js` to ESM or ESM `mermaid.esm.min.mjs` to IIFE).
+    pub(crate) fn rewrite_preview_cdn_urls_to_local(html: &str) -> String {
+        fn is_safe_url_tail(tail: &str) -> bool {
+            tail.chars().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(
+                        c,
+                        '-' | '_' | '.' | '~' | '/' | '?' | '&' | '=' | '%' | '+' | ':' | '@' | '#'
+                    )
+            })
+        }
+
+        fn map_cdn_url_to_file(url: &str) -> Option<&'static str> {
+            if url.contains('\\')
+                || url
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '"' | '\'' | '<' | '>' | '`'))
+            {
+                return None;
+            }
+            let lower = url.to_ascii_lowercase();
+            let is_known_cdn = lower.starts_with("https://cdn.jsdelivr.net/")
+                || lower.starts_with("https://unpkg.com/")
+                || lower.starts_with("https://cdnjs.cloudflare.com/")
+                || lower.starts_with("https://esm.sh/");
+            if !is_known_cdn {
+                return None;
+            }
+            let (path_no_query, query_or_frag) = match lower.find(['?', '#']) {
+                Some(pos) => (&lower[..pos], &lower[pos..]),
+                None => (lower.as_str(), ""),
+            };
+            if !query_or_frag.is_empty() && !is_safe_url_tail(query_or_frag) {
+                return None;
+            }
+            if path_no_query.ends_with("/orbitcontrols.js")
+                || path_no_query.ends_with("/orbitcontrols.min.js")
+            {
+                return Some("OrbitControls.js");
+            }
+            if path_no_query.ends_with("/three.core.min.js")
+                || path_no_query.ends_with("/three.core.js")
+            {
+                return Some("three.core.min.js");
+            }
+            if path_no_query.ends_with("/three.module.min.js")
+                || path_no_query.ends_with("/three.module.js")
+            {
+                return Some("three.module.min.js");
+            }
+            if path_no_query.ends_with("/mermaid.min.js") || path_no_query.ends_with("/mermaid.js")
+            {
+                return Some("mermaid.min.js");
+            }
+            if path_no_query.ends_with("/p5.min.js") || path_no_query.ends_with("/p5.js") {
+                return Some("p5.min.js");
+            }
+            None
+        }
+
+        let nonce = crate::web_ui::preview_libs_boot_nonce();
+
+        // Pass 1: Rewrite case-insensitive `https://...` known CDN URLs to nonce-scoped local libs.
+        let lower_html = html.to_ascii_lowercase();
+        let pass1 = if lower_html.contains("https://") {
+            let mut out = String::with_capacity(html.len() + 64);
+            let mut pos = 0usize;
+            while let Some(rel_idx) = lower_html[pos..].find("https://") {
+                let start = pos + rel_idx;
+                out.push_str(&html[pos..start]);
+                let tail = &html[start..];
+                let end = tail
+                    .find(|c: char| {
+                        c.is_whitespace()
+                            || matches!(
+                                c,
+                                '"' | '\'' | '\\' | '<' | '>' | ')' | '`' | ';' | ',' | '}' | ']'
+                            )
+                    })
+                    .unwrap_or(tail.len());
+                let candidate = &tail[..end];
+                if let Some(file) = map_cdn_url_to_file(candidate) {
+                    out.push_str("/api/artifacts/preview-libs/");
+                    out.push_str(nonce);
+                    out.push('/');
+                    out.push_str(file);
+                } else {
+                    out.push_str(candidate);
+                }
+                pos = start + end;
+            }
+            out.push_str(&html[pos..]);
+            out
+        } else {
+            html.to_string()
+        };
+
+        // Pass 2: Inject the per-boot nonce into bare `/api/artifacts/preview-libs/<allowlisted-file>`
+        // references (used by Mermaid preview HTML & agent-authored offline previews).
+        const BARE_PREFIX: &str = "/api/artifacts/preview-libs/";
+        if !pass1.contains(BARE_PREFIX) {
+            return pass1;
+        }
+        let mut out = String::with_capacity(pass1.len() + 64);
+        let mut rest = pass1.as_str();
+        while let Some(idx) = rest.find(BARE_PREFIX) {
+            out.push_str(&rest[..idx]);
+            let after_prefix = &rest[idx + BARE_PREFIX.len()..];
+            let end = after_prefix
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '"' | '\'' | '\\' | '<' | '>' | ')' | '`' | ';' | ',' | '}' | ']' | '?' | '#'
+                        )
+                })
+                .unwrap_or(after_prefix.len());
+            let token = &after_prefix[..end];
+            if crate::web_ui::ALLOWED_PREVIEW_LIB_FILES.contains(&token) {
+                out.push_str(BARE_PREFIX);
+                out.push_str(nonce);
+                out.push('/');
+                out.push_str(token);
+            } else {
+                out.push_str(BARE_PREFIX);
+                out.push_str(token);
+            }
+            rest = &after_prefix[end..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// Validates an HTTP `Host` header value for safe interpolation into a CSP `script-src` origin.
+    fn sanitize_host_for_preview_csp(raw: &str) -> Option<&str> {
+        let host = raw.trim();
+        if host.is_empty() || host.len() > 128 {
+            return None;
+        }
+        if host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+        {
+            Some(host)
+        } else {
+            None
+        }
+    }
+
+    /// v0.5.19: Serves strictly allowlisted embedded offline preview libraries
+    /// (`GET /api/artifacts/preview-libs/{nonce}/{file}`) for opaque-origin `<iframe sandbox="allow-scripts">`
+    /// documents (128-bit per-boot nonce, `Sec-Fetch-Dest: script`, read-only, zero filesystem access,
+    /// `nosniff`, CORS `*` for ES modules).
+    pub(super) async fn artifacts_preview_libs_handler(
+        headers: axum::http::HeaderMap,
+        axum::extract::Path((nonce, file)): axum::extract::Path<(String, String)>,
+    ) -> axum::response::Response {
+        use axum::http::{HeaderValue, StatusCode, header};
+        use axum::response::IntoResponse;
+
+        if !crate::web_ui::is_valid_preview_lib_request(&nonce, &file) {
+            return (StatusCode::NOT_FOUND, "Unbekannte Vorschau-Bibliothek").into_response();
+        }
+        if let Some(dest) = headers
+            .get("sec-fetch-dest")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            && !dest.is_empty()
+            && !dest.eq_ignore_ascii_case("script")
+        {
+            return (
+                StatusCode::FORBIDDEN,
+                "Vorschau-Bibliotheken sind ausschließlich als Skript ladbar.",
+            )
+                .into_response();
+        }
+        let Some(bytes) = crate::web_ui::get_embedded_preview_lib(&file) else {
+            return (StatusCode::NOT_FOUND, "Unbekannte Vorschau-Bibliothek").into_response();
+        };
+        let mut resp = axum::response::Response::new(axum::body::Body::from(bytes));
+        let h = resp.headers_mut();
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/javascript; charset=utf-8"),
+        );
+        h.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        h.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=3600"),
+        );
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        );
+        h.insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+        resp
+    }
+
     /// Serves staged artifact HTML (`GET /api/artifacts/preview-render/{token}`) with an isolated
-    /// sandbox CSP (`connect-src 'none'`, `frame-ancestors 'self'`, `script-src 'unsafe-inline' 'unsafe-eval' blob: data:`)
+    /// sandbox CSP (`connect-src 'none'`, `frame-ancestors 'self'`, exact host + nonce-scoped
+    /// `/api/artifacts/preview-libs/{nonce}/` path prefix — zero wildcard localhost ports!)
     /// meant exclusively for `<iframe sandbox="allow-scripts">` (opaque `null` origin, no `allow-same-origin`).
     pub(super) async fn artifacts_preview_render_handler(
+        headers: axum::http::HeaderMap,
         axum::extract::Path(token): axum::extract::Path<String>,
     ) -> axum::response::Response {
         use axum::http::{HeaderValue, StatusCode, header};
         use axum::response::IntoResponse;
 
-        let Some(html) = lookup_sandboxed_preview_html(&token) else {
+        let Some(raw_html) = lookup_sandboxed_preview_html(&token) else {
             return (
                 StatusCode::NOT_FOUND,
                 [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
@@ -285,7 +496,22 @@ impl GatewayServer {
             )
                 .into_response();
         };
-        const ARTIFACT_PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data:; style-src 'unsafe-inline' data:; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+        let html = Self::rewrite_preview_cdn_urls_to_local(&raw_html);
+        let nonce = crate::web_ui::preview_libs_boot_nonce();
+        let script_src = if let Some(host) = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .and_then(Self::sanitize_host_for_preview_csp)
+        {
+            format!(
+                "'unsafe-inline' 'unsafe-eval' blob: data: http://{host}/api/artifacts/preview-libs/{nonce}/ https://{host}/api/artifacts/preview-libs/{nonce}/"
+            )
+        } else {
+            "'unsafe-inline' 'unsafe-eval' blob: data:".to_string()
+        };
+        let csp = format!(
+            "default-src 'none'; script-src {script_src}; style-src 'unsafe-inline' data:; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+        );
         let mut resp = axum::response::Response::new(axum::body::Body::from(html));
         resp.headers_mut().insert(
             header::CONTENT_TYPE,
@@ -299,10 +525,10 @@ impl GatewayServer {
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store, max-age=0"),
         );
-        resp.headers_mut().insert(
-            header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static(ARTIFACT_PREVIEW_CSP),
-        );
+        if let Ok(csp_val) = HeaderValue::from_str(&csp) {
+            resp.headers_mut()
+                .insert(header::CONTENT_SECURITY_POLICY, csp_val);
+        }
         resp
     }
 
