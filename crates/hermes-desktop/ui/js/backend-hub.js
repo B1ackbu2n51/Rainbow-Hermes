@@ -331,12 +331,25 @@
             const sbNetBadge = sbNetIso
                 ? `<span class="badge-status" style="background:rgba(34,197,94,0.16); color:#4ade80;">✔ Netzwerk isoliert</span>`
                 : `<span class="badge-status" style="background:rgba(245,158,11,0.18); color:#fbbf24;">⚠ Keine Netzwerk-Isolation</span>`;
+            const sbProbe = sb && sb.live_probe ? sb.live_probe : null;
+            const sbProbeFailed = Boolean(sbProbe && !sbProbe.ok && sbProbe.state !== 'unchecked');
             const sbImageBadge = sbIsContainer
                 ? (sbImagePresent === true
                     ? `<span class="wizard-badge green">🐳 Image lokal bereit</span>`
                     : (sbImagePresent === false
                         ? `<span class="wizard-badge amber">⚠ Image fehlt lokal</span>`
-                        : `<span class="wizard-badge neutral">🐳 Daemon nicht geprüft</span>`))
+                        : (sbProbeFailed
+                            ? `<span class="wizard-badge red">⚠ ${escHtml(sbProbe.summary || 'Docker-Fehler')}</span>`
+                            : `<span class="wizard-badge neutral">🐳 Daemon nicht geprüft</span>`)))
+                : (sbProbeFailed
+                    ? `<span class="wizard-badge red">⚠ ${escHtml(sbProbe.summary || 'Sandbox-Fehler')}</span>`
+                    : '');
+            const sbProbeErrorBanner = sbProbeFailed
+                ? `<div style="margin-top:0.45rem; padding:0.55rem 0.7rem; border-radius:8px; border:1px solid rgba(239,68,68,0.5); background:rgba(239,68,68,0.1); font-size:0.75rem; line-height:1.45; color:#fca5a5;">
+                        <b>⚠ Live-Status-Fehler (${escHtml(sbProbe.backend_label || sbBackend)}):</b> ${escHtml(sbProbe.summary || '')}
+                        ${sbProbe.error_detail ? `<div style="font-family:monospace; font-size:0.7rem; margin-top:0.25rem; opacity:0.9;">${escHtml(sbProbe.error_detail)}</div>` : ''}
+                        ${sbProbe.remediation_hint ? `<div style="color:var(--text-secondary); margin-top:0.25rem;">${escHtml(sbProbe.remediation_hint)}</div>` : ''}
+                   </div>`
                 : '';
             const sbContainerHint = sbIsContainer && (sbImageMinimal || sbImagePresent === false)
                 ? `<div style="margin-top:0.45rem; padding:0.55rem 0.7rem; border-radius:8px; border:1px solid rgba(56,189,248,0.4); background:rgba(56,189,248,0.1); font-size:0.75rem; line-height:1.45;">
@@ -364,6 +377,7 @@
                             <div class="card-hint" style="font-size:0.71rem; margin-top:0.2rem;">
                                 Container-Presets (CLI): <code>hermes-sandbox:dev</code> (bash/git/python3/node/gcc/make/jq/rg) · <code>hermes-sandbox:minimal</code> (~120 MB) · <code>python:3.12-slim</code> · <code>node:22-alpine</code> · <code>rust:1-bookworm</code>
                             </div>
+                            ${sbProbeErrorBanner}
                             ${sbContainerHint}
                             ${sbWarnBanner}
                         </div>

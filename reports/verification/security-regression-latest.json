@@ -4,15 +4,15 @@
   "desktop_csp_gates": {
     "csp_ast_validator_present": true,
     "csp_eval_or_function_found": false,
-    "delegated_data_on_handlers": 861,
+    "delegated_data_on_handlers": 885,
     "dompurify_missing_allow_data_attr_false": 0,
     "inline_event_attrs_found": 0,
     "with_global_tauri_false": true
   },
-  "git_commit": "4b34a7b7ed56cc128a4c8a90815067a6ce23ba6d",
+  "git_commit": "115b488e62105d7fbe3f3e8f63b181ab500145bd",
   "git_dirty": true,
-  "git_sha": "4b34a7b7ed",
-  "git_tree_sha": "e01206679e195c0123eba7de353655e9f901f1ee",
+  "git_sha": "115b488e62",
+  "git_tree_sha": "26c3aead96a3eaf10aa3e319daf4a24adcc0f666",
   "hygiene": {
     "agents_md_ceiling": 12000,
     "agents_md_chars": 11702,
@@ -38,28 +38,28 @@
   "schema_version": "1.2",
   "unified_tests": {
     "per_crate": {
-      "hermes-agent": 1056,
+      "hermes-agent": 1057,
       "hermes-auth": 147,
       "hermes-cli": 268,
       "hermes-desktop": 82,
       "hermes-dev-tools": 92,
-      "hermes-gateway": 1073,
+      "hermes-gateway": 1076,
       "hermes-installer": 106,
       "hermes-platforms": 574,
       "hermes-plugins": 180,
       "hermes-pm": 185,
       "hermes-providers": 342,
       "hermes-skills": 131,
-      "hermes-state": 252,
+      "hermes-state": 253,
       "hermes-testkit": 51,
-      "hermes-tools": 1091,
+      "hermes-tools": 1092,
       "hermes-tui": 158,
       "hermes-types": 60
     },
     "security_suites": {
       "adversarial_redteam_suite": 77,
       "alignment_gate": 3,
-      "critical_boundaries_audit": 84,
+      "critical_boundaries_audit": 85,
       "memory_and_multiagent_reliability_suite": 14,
       "prompt_guard_unit": 28,
       "security_fuzz_differential_redteam_suite": 20,
@@ -67,7 +67,7 @@
       "untrusted_shield_unit": 6
     },
     "test_macro_definitions": 0,
-    "total_literal_rust_tests": 5848
+    "total_literal_rust_tests": 5854
   },
   "unsafe_inventory": {
     "per_crate": {
@@ -81,14 +81,14 @@
       "hermes-pm": 6,
       "hermes-state": 39,
       "hermes-testkit": 9,
-      "hermes-tools": 153
+      "hermes-tools": 159
     },
-    "prod_unsafe_blocks": 382,
+    "prod_unsafe_blocks": 388,
     "test_unsafe_blocks": 135,
-    "total": 566,
+    "total": 572,
     "unsafe_extern": 25,
     "unsafe_fn": 16,
     "unsafe_impl": 8
   },
-  "workspace_version": "0.5.17"
+  "workspace_version": "0.5.18"
 }

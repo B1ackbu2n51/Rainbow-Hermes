@@ -668,15 +668,15 @@ fn run_std_command_with_timeout(
     let stderr_pipe = child.stderr.take();
     let stdout_thread = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        if let Some(mut r) = stdout_pipe {
-            let _ = r.read_to_end(&mut buf);
+        if let Some(r) = stdout_pipe {
+            let _ = r.take(64 * 1024).read_to_end(&mut buf);
         }
         buf
     });
     let stderr_thread = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        if let Some(mut r) = stderr_pipe {
-            let _ = r.read_to_end(&mut buf);
+        if let Some(r) = stderr_pipe {
+            let _ = r.take(64 * 1024).read_to_end(&mut buf);
         }
         buf
     });
@@ -757,39 +757,603 @@ pub fn resolve_container_engine(requested: &str) -> Result<&'static str, String>
     }
 }
 
+/// Strukturierte Live-Status-Diagnose für das konfigurierte Sandbox-Backend (`v0.5.18`).
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct SandboxLiveProbe {
+    /// Maschineller Status: `ready` | `os_only` | `daemon_error` | `image_missing`
+    /// | `engine_missing` | `wsl_missing` | `bwrap_missing` | `timeout` | `unsupported`
+    pub state: String,
+    /// `true`, wenn das gewählte Backend unmittelbar ausführungsbereit ist.
+    pub ok: bool,
+    /// `true`, wenn echte Dateisystem-/Container-Namespace-Isolation live aktiv ist.
+    pub isolated: bool,
+    /// Normalisiertes Backend (`docker` | `podman` | `wsl_bwrap` | `bwrap` | `os`).
+    pub backend: String,
+    /// Kurzer UI-Anzeigename (z. B. `Docker`, `WSL2 (bwrap)`, `Nur Live-PC (OS)`).
+    pub backend_label: String,
+    /// Kompakte 1-Zeilen-Statuszusammenfassung für Badge & Tooltip.
+    pub summary: String,
+    /// Bereinigte, gekürzte Fehlerdetail-Zeile (z. B. Docker-Daemon-Fehler).
+    pub error_detail: Option<String>,
+    /// Handlungsorientierter Hinweis zur Behebung.
+    pub remediation_hint: Option<String>,
+    /// Kopierbarer CLI-Befehl zur Behebung (sofern zutreffend).
+    pub remediation_cmd: Option<String>,
+}
+
+fn sanitize_probe_diagnostic(raw: &str, max_chars: usize) -> Option<String> {
+    let line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control() || *c == ' ')
+        .collect::<String>();
+    let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for (idx, ch) in collapsed.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    Some(out)
+}
+
+fn decode_wsl_output(bytes: &[u8]) -> String {
+    // `wsl.exe --list --quiet` liefert unter Windows häufig UTF-16LE mit NUL-Bytes.
+    if bytes.len() >= 2 && bytes.iter().skip(1).step_by(2).take(16).filter(|&&b| b == 0).count() >= 2 {
+        let mut u16s = Vec::with_capacity(bytes.len() / 2);
+        let start = if bytes.starts_with(&[0xFF, 0xFE]) { 2 } else { 0 };
+        for &chunk in bytes[start..].as_chunks::<2>().0 {
+            u16s.push(u16::from_le_bytes(chunk));
+        }
+        return String::from_utf16_lossy(&u16s);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn resolve_wsl_exe_path() -> String {
+    #[cfg(windows)]
+    {
+        if let Some(sysroot) = std::env::var_os("SystemRoot") {
+            let p = std::path::PathBuf::from(sysroot)
+                .join("System32")
+                .join("wsl.exe");
+            if p.is_file() {
+                return p.to_string_lossy().into_owned();
+            }
+        }
+    }
+    "wsl.exe".to_string()
+}
+
+fn wsl_exe_available() -> bool {
+    if container_engine_on_path("wsl") {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        if let Some(sysroot) = std::env::var_os("SystemRoot") {
+            let p = std::path::PathBuf::from(sysroot)
+                .join("System32")
+                .join("wsl.exe");
+            if p.is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Führt eine echte Live-Prüfung für `docker` oder `podman` inkl. Image-Check & Fehlerdiagnose aus.
+pub fn probe_container_engine_live(engine: &str, image: &str) -> SandboxLiveProbe {
+    let (safe_engine, label) = match engine.trim().to_ascii_lowercase().as_str() {
+        "podman" => ("podman", "Podman"),
+        _ => ("docker", "Docker"),
+    };
+    let trimmed_img = image.trim();
+    let candidate_image = if trimmed_img.is_empty() {
+        DEFAULT_BASE_SANDBOX_IMAGE
+    } else {
+        trimmed_img
+    };
+    // Audit LOW-1: Image-Validierung vor PATH-Check, damit ungültige Image-Namen nicht maskiert werden.
+    let Ok(safe_image) = validate_container_image(candidate_image) else {
+        return SandboxLiveProbe {
+            state: "daemon_error".to_string(),
+            ok: false,
+            isolated: false,
+            backend: safe_engine.to_string(),
+            backend_label: label.to_string(),
+            summary: format!("{label}: Ungültiger Container-Image-Name"),
+            error_detail: Some(format!(
+                "Ungültiges Image: '{}'",
+                sanitize_probe_diagnostic(candidate_image, 80).unwrap_or_default()
+            )),
+            remediation_hint: Some(
+                "Setze ein gültiges Sandbox-Image oder baue das empfohlene hermes-sandbox:dev Image."
+                    .to_string(),
+            ),
+            remediation_cmd: Some("rusty_hermes sandbox build-image --activate".to_string()),
+        };
+    };
+    if !container_engine_on_path(safe_engine) {
+        return SandboxLiveProbe {
+            state: "engine_missing".to_string(),
+            ok: false,
+            isolated: false,
+            backend: safe_engine.to_string(),
+            backend_label: label.to_string(),
+            summary: format!("{label} nicht installiert (nicht auf PATH)"),
+            error_detail: Some(format!(
+                "'{safe_engine}' wurde nicht auf dem System-PATH gefunden."
+            )),
+            remediation_hint: Some(if safe_engine == "docker" {
+                "Installiere und starte Docker Desktop (oder wechsle per CLI auf wsl_bwrap)."
+                    .to_string()
+            } else {
+                "Installiere Podman und starte die Podman-Machine (oder wechsle per CLI auf docker/wsl_bwrap)."
+                    .to_string()
+            }),
+            remediation_cmd: Some(if cfg!(windows) {
+                "rusty_hermes config set permissions.sandbox_backend wsl_bwrap".to_string()
+            } else {
+                "rusty_hermes config set permissions.sandbox_backend bwrap".to_string()
+            }),
+        };
+    }
+
+    let mut cmd = spawn_hidden_std_command(safe_engine);
+    cmd.args(["image", "inspect", "--format", "{{.Id}}", &safe_image]);
+    match run_std_command_with_timeout(cmd, std::time::Duration::from_secs(3)) {
+        Ok(out) if out.status.success() => SandboxLiveProbe {
+            state: "ready".to_string(),
+            ok: true,
+            isolated: true,
+            backend: safe_engine.to_string(),
+            backend_label: label.to_string(),
+            summary: format!("{label} bereit ({safe_image})"),
+            error_detail: None,
+            remediation_hint: None,
+            remediation_cmd: None,
+        },
+        Ok(out) => {
+            let stderr_raw = String::from_utf8_lossy(&out.stderr);
+            let lower = stderr_raw.to_ascii_lowercase();
+            let detail = sanitize_probe_diagnostic(&stderr_raw, 220);
+            let daemon_down = lower.contains("cannot connect")
+                || lower.contains("unable to connect")
+                || lower.contains("daemon")
+                || lower.contains("pipe")
+                || lower.contains("dockerdesktoplinuxengine")
+                || lower.contains("connection refused")
+                || lower.contains("error during connect")
+                || lower.contains("permission denied")
+                || lower.contains("podman machine")
+                || lower.contains("no such file or directory")
+                || lower.contains("is the docker daemon running");
+            if daemon_down {
+                SandboxLiveProbe {
+                    state: "daemon_error".to_string(),
+                    ok: false,
+                    isolated: false,
+                    backend: safe_engine.to_string(),
+                    backend_label: label.to_string(),
+                    summary: format!("{label}-Daemon nicht erreichbar"),
+                    error_detail: detail.or_else(|| {
+                        Some(format!(
+                            "{label}-Daemon antwortet nicht (Dienst oder Docker Desktop gestoppt)."
+                        ))
+                    }),
+                    remediation_hint: Some(if safe_engine == "docker" {
+                        "Starte Docker Desktop (oder den Docker-Dienst) und klicke anschließend auf 'Neu prüfen'."
+                            .to_string()
+                    } else {
+                        "Starte die Podman-Machine (`podman machine start`) und klicke auf 'Neu prüfen'."
+                            .to_string()
+                    }),
+                    remediation_cmd: Some(if safe_engine == "podman" {
+                        "podman machine start".to_string()
+                    } else {
+                        "docker info".to_string()
+                    }),
+                }
+            } else {
+                let pull_or_build = if safe_image.starts_with("hermes-sandbox:") {
+                    "rusty_hermes sandbox build-image --activate".to_string()
+                } else {
+                    format!("{safe_engine} pull {safe_image}")
+                };
+                SandboxLiveProbe {
+                    state: "image_missing".to_string(),
+                    ok: false,
+                    isolated: false,
+                    backend: safe_engine.to_string(),
+                    backend_label: label.to_string(),
+                    summary: format!("{label} läuft, aber Image '{safe_image}' fehlt"),
+                    error_detail: detail.or_else(|| {
+                        Some(format!(
+                            "Image '{safe_image}' wurde lokal nicht gefunden."
+                        ))
+                    }),
+                    remediation_hint: Some(if safe_image.starts_with("hermes-sandbox:") {
+                        "Baue das Dev-Sandbox-Image einmalig über die CLI (oder lade es) und prüfe erneut."
+                            .to_string()
+                    } else {
+                        format!(
+                            "Lade das konfigurierte Image mit `{safe_engine} pull {safe_image}` oder baue `hermes-sandbox:dev`."
+                        )
+                    }),
+                    remediation_cmd: Some(pull_or_build),
+                }
+            }
+        }
+        Err(err) => {
+            let is_timeout = err.to_ascii_lowercase().contains("timeout");
+            SandboxLiveProbe {
+                state: if is_timeout {
+                    "timeout".to_string()
+                } else {
+                    "daemon_error".to_string()
+                },
+                ok: false,
+                isolated: false,
+                backend: safe_engine.to_string(),
+                backend_label: label.to_string(),
+                summary: if is_timeout {
+                    format!("{label} antwortet nicht (Timeout nach 3 s)")
+                } else {
+                    format!("{label}-Prüfung fehlgeschlagen")
+                },
+                error_detail: sanitize_probe_diagnostic(&err, 220),
+                remediation_hint: Some(format!(
+                    "Prüfe, ob {label} vollständig gestartet ist (keine hängende Engine) und klicke auf 'Neu prüfen'."
+                )),
+                remediation_cmd: Some(format!("{safe_engine} info")),
+            }
+        }
+    }
+}
+
+/// Führt eine echte Live-Prüfung für `wsl_bwrap` (Windows WSL2 + bubblewrap) aus.
+pub fn probe_wsl_bwrap_live() -> SandboxLiveProbe {
+    if !cfg!(windows) {
+        return SandboxLiveProbe {
+            state: "unsupported".to_string(),
+            ok: false,
+            isolated: false,
+            backend: "wsl_bwrap".to_string(),
+            backend_label: "WSL2 (bwrap)".to_string(),
+            summary: "wsl_bwrap ist nur unter Windows verfügbar".to_string(),
+            error_detail: Some(
+                "Auf Linux/macOS bitte direkt `bwrap` oder `docker` als Sandbox-Backend nutzen."
+                    .to_string(),
+            ),
+            remediation_hint: Some("Wechsle per CLI auf `bwrap` oder `docker`.".to_string()),
+            remediation_cmd: Some(
+                "rusty_hermes config set permissions.sandbox_backend bwrap".to_string(),
+            ),
+        };
+    }
+    if !wsl_exe_available() {
+        return SandboxLiveProbe {
+            state: "wsl_missing".to_string(),
+            ok: false,
+            isolated: false,
+            backend: "wsl_bwrap".to_string(),
+            backend_label: "WSL2 (bwrap)".to_string(),
+            summary: "WSL2 nicht installiert (wsl.exe fehlt)".to_string(),
+            error_detail: Some("`wsl.exe` wurde nicht gefunden.".to_string()),
+            remediation_hint: Some(
+                "Installiere WSL2 (`wsl --install`) oder nutze Docker als Sandbox-Backend."
+                    .to_string(),
+            ),
+            remediation_cmd: Some("wsl --install".to_string()),
+        };
+    }
+    let wsl_bin = resolve_wsl_exe_path();
+    let mut list_cmd = spawn_hidden_std_command(&wsl_bin);
+    list_cmd.args(["--list", "--quiet"]);
+    match run_std_command_with_timeout(list_cmd, std::time::Duration::from_secs(2)) {
+        Ok(out) if out.status.success() => {
+            let decoded = decode_wsl_output(&out.stdout);
+            let has_distro = decoded
+                .lines()
+                .map(|l| l.trim().trim_matches('\u{feff}'))
+                .any(|l| !l.is_empty());
+            if !has_distro {
+                return SandboxLiveProbe {
+                    state: "wsl_missing".to_string(),
+                    ok: false,
+                    isolated: false,
+                    backend: "wsl_bwrap".to_string(),
+                    backend_label: "WSL2 (bwrap)".to_string(),
+                    summary: "WSL2 aktiv, aber keine Linux-Distribution installiert".to_string(),
+                    error_detail: Some(
+                        "`wsl.exe --list --quiet` meldet keine installierte Distro.".to_string(),
+                    ),
+                    remediation_hint: Some(
+                        "Installiere eine WSL2-Distribution (z. B. Ubuntu) und danach `bubblewrap`."
+                            .to_string(),
+                    ),
+                    remediation_cmd: Some("wsl --install -d Ubuntu".to_string()),
+                };
+            }
+        }
+        Ok(out) => {
+            let detail = sanitize_probe_diagnostic(&decode_wsl_output(&out.stderr), 220)
+                .or_else(|| sanitize_probe_diagnostic(&decode_wsl_output(&out.stdout), 220));
+            return SandboxLiveProbe {
+                state: "wsl_missing".to_string(),
+                ok: false,
+                isolated: false,
+                backend: "wsl_bwrap".to_string(),
+                backend_label: "WSL2 (bwrap)".to_string(),
+                summary: "WSL2 nicht einsatzbereit".to_string(),
+                error_detail: detail.or_else(|| {
+                    Some("`wsl.exe --list --quiet` meldete einen Fehler.".to_string())
+                }),
+                remediation_hint: Some(
+                    "Prüfe WSL2 (`wsl --status`) oder wechsle auf Docker.".to_string(),
+                ),
+                remediation_cmd: Some("wsl --status".to_string()),
+            };
+        }
+        Err(err) => {
+            return SandboxLiveProbe {
+                state: "timeout".to_string(),
+                ok: false,
+                isolated: false,
+                backend: "wsl_bwrap".to_string(),
+                backend_label: "WSL2 (bwrap)".to_string(),
+                summary: "WSL2 antwortet nicht (Timeout nach 2 s)".to_string(),
+                error_detail: sanitize_probe_diagnostic(&err, 220),
+                remediation_hint: Some(
+                    "Starte die WSL2-Distro einmalig (`wsl --status`) und klicke auf 'Neu prüfen'."
+                        .to_string(),
+                ),
+                remediation_cmd: Some("wsl --status".to_string()),
+            };
+        }
+    }
+
+    let mut bwrap_cmd = spawn_hidden_std_command(&wsl_bin);
+    bwrap_cmd.args(["--exec", "sh", "-c", "command -v bwrap"]);
+    match run_std_command_with_timeout(bwrap_cmd, std::time::Duration::from_secs(2)) {
+        Ok(out) if out.status.success() => SandboxLiveProbe {
+            state: "ready".to_string(),
+            ok: true,
+            isolated: true,
+            backend: "wsl_bwrap".to_string(),
+            backend_label: "WSL2 (bwrap)".to_string(),
+            summary: "WSL2 + bubblewrap bereit (FS & Netzwerk isoliert)".to_string(),
+            error_detail: None,
+            remediation_hint: None,
+            remediation_cmd: None,
+        },
+        Ok(out) => SandboxLiveProbe {
+            state: "bwrap_missing".to_string(),
+            ok: false,
+            isolated: false,
+            backend: "wsl_bwrap".to_string(),
+            backend_label: "WSL2 (bwrap)".to_string(),
+            summary: "WSL2 bereit, aber `bubblewrap` (bwrap) fehlt".to_string(),
+            error_detail: sanitize_probe_diagnostic(&decode_wsl_output(&out.stderr), 220)
+                .or_else(|| Some("`command -v bwrap` in WSL2 fand kein `bwrap`-Binary.".to_string())),
+            remediation_hint: Some(
+                "Installiere `bubblewrap` in deiner WSL2-Distribution und klicke auf 'Neu prüfen'."
+                    .to_string(),
+            ),
+            remediation_cmd: Some(
+                "wsl -e sh -c \"sudo apt-get update && sudo apt-get install -y bubblewrap\""
+                    .to_string(),
+            ),
+        },
+        Err(err) => SandboxLiveProbe {
+            state: "timeout".to_string(),
+            ok: false,
+            isolated: false,
+            backend: "wsl_bwrap".to_string(),
+            backend_label: "WSL2 (bwrap)".to_string(),
+            summary: "WSL2 bwrap-Prüfung abgelaufen (Timeout)".to_string(),
+            error_detail: sanitize_probe_diagnostic(&err, 220),
+            remediation_hint: Some("Klicke auf 'Neu prüfen', sobald WSL2 hochgefahren ist.".to_string()),
+            remediation_cmd: Some("wsl --exec sh -c \"command -v bwrap\"".to_string()),
+        },
+    }
+}
+
+/// Führt eine Live-Prüfung für natives `bwrap` (Linux) aus.
+pub fn probe_native_bwrap_live() -> SandboxLiveProbe {
+    if cfg!(windows) {
+        return SandboxLiveProbe {
+            state: "unsupported".to_string(),
+            ok: false,
+            isolated: false,
+            backend: "bwrap".to_string(),
+            backend_label: "Bubblewrap".to_string(),
+            summary: "Natives bwrap existiert nur unter Linux (nutze wsl_bwrap)".to_string(),
+            error_detail: Some(
+                "Unter Windows wird `wsl_bwrap` oder `docker` benötigt.".to_string(),
+            ),
+            remediation_hint: Some("Wechsle per CLI auf `wsl_bwrap` oder `docker`.".to_string()),
+            remediation_cmd: Some(
+                "rusty_hermes config set permissions.sandbox_backend wsl_bwrap".to_string(),
+            ),
+        };
+    }
+    if container_engine_on_path("bwrap") {
+        SandboxLiveProbe {
+            state: "ready".to_string(),
+            ok: true,
+            isolated: true,
+            backend: "bwrap".to_string(),
+            backend_label: "Bubblewrap".to_string(),
+            summary: "Bubblewrap (bwrap) bereit (FS & Netzwerk isoliert)".to_string(),
+            error_detail: None,
+            remediation_hint: None,
+            remediation_cmd: None,
+        }
+    } else {
+        SandboxLiveProbe {
+            state: "bwrap_missing".to_string(),
+            ok: false,
+            isolated: false,
+            backend: "bwrap".to_string(),
+            backend_label: "Bubblewrap".to_string(),
+            summary: "Bubblewrap (`bwrap`) ist nicht installiert".to_string(),
+            error_detail: Some("`bwrap` wurde nicht auf dem PATH gefunden.".to_string()),
+            remediation_hint: Some(
+                "Installiere das Paket `bubblewrap` über deinen Paketmanager und prüfe erneut."
+                    .to_string(),
+            ),
+            remediation_cmd: Some("sudo apt-get install -y bubblewrap".to_string()),
+        }
+    }
+}
+
+/// Liefert den ehrlichen Live-Probe für das `os`-Backend (ohne externe Spawns).
+pub fn probe_os_backend_live() -> SandboxLiveProbe {
+    if cfg!(target_os = "linux") {
+        let abi = linux_landlock_abi_version();
+        let summary = match abi {
+            Some(v) => format!("Linux OS-Sandbox aktiv (Landlock ABI v{v})"),
+            None => "Linux OS-Sandbox aktiv (Prozess-/RLIMIT-Guardrails)".to_string(),
+        };
+        SandboxLiveProbe {
+            state: "ready".to_string(),
+            ok: true,
+            isolated: abi.is_some(),
+            backend: "os".to_string(),
+            backend_label: "Linux (OS)".to_string(),
+            summary,
+            error_detail: None,
+            remediation_hint: if abi.is_none() {
+                Some(
+                    "Für vollständige Dateisystem- & Netzwerk-Isolation empfiehlt sich `bwrap` oder `docker`."
+                        .to_string(),
+                )
+            } else {
+                None
+            },
+            remediation_cmd: if abi.is_none() {
+                Some("rusty_hermes config set permissions.sandbox_backend bwrap".to_string())
+            } else {
+                None
+            },
+        }
+    } else if cfg!(windows) {
+        SandboxLiveProbe {
+            state: "os_only".to_string(),
+            ok: true,
+            isolated: false,
+            backend: "os".to_string(),
+            backend_label: "Nur Live-PC (OS)".to_string(),
+            summary: "Ohne Container-/WSL-Sandbox — Ausführung auf lokalem PC (nur Guardrails & Job Objects)".to_string(),
+            error_detail: None,
+            remediation_hint: Some(
+                "Für echte Dateisystem- & Netzwerk-Isolation aktiviere WSL2 (`wsl_bwrap`) oder Docker per CLI."
+                    .to_string(),
+            ),
+            remediation_cmd: Some(
+                "rusty_hermes config set permissions.sandbox_backend docker".to_string(),
+            ),
+        }
+    } else {
+        SandboxLiveProbe {
+            state: "os_only".to_string(),
+            ok: true,
+            isolated: false,
+            backend: "os".to_string(),
+            backend_label: "Nur Live-PC (OS)".to_string(),
+            summary: "Ohne Container-Sandbox — Ausführung über OS-Guardrails".to_string(),
+            error_detail: None,
+            remediation_hint: Some(
+                "Für echte Container-Isolation wechsle per CLI auf `docker` oder `podman`."
+                    .to_string(),
+            ),
+            remediation_cmd: Some(
+                "rusty_hermes config set permissions.sandbox_backend docker".to_string(),
+            ),
+        }
+    }
+}
+
+type LiveProbeCache = HashMap<(String, String), (std::time::Instant, SandboxLiveProbe)>;
+static SANDBOX_LIVE_PROBE_CACHE: std::sync::LazyLock<std::sync::Mutex<LiveProbeCache>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+pub fn invalidate_sandbox_live_probe_cache() {
+    if let Ok(mut map) = SANDBOX_LIVE_PROBE_CACHE.lock() {
+        map.clear();
+    }
+}
+
+/// Führt die strukturierte Live-Statusprüfung für jedes Sandbox-Backend aus (15 s TTL Cache,
+/// per `force_refresh = true` sofort neu abfragbar).
+pub fn probe_sandbox_backend_live(
+    backend: &str,
+    configured_image: Option<&str>,
+    force_refresh: bool,
+) -> SandboxLiveProbe {
+    use std::time::{Duration, Instant};
+
+    let normalized = match backend.trim().to_ascii_lowercase().as_str() {
+        "bwrap" | "bubblewrap" => "bwrap",
+        "wsl-bwrap" | "wsl_bwrap" => "wsl_bwrap",
+        "docker" => "docker",
+        "podman" => "podman",
+        _ => "os",
+    };
+    if normalized == "os" {
+        return probe_os_backend_live();
+    }
+    let candidate_image = configured_image
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_BASE_SANDBOX_IMAGE)
+        .to_string();
+    let key = (normalized.to_string(), candidate_image.clone());
+    let now = Instant::now();
+    if !force_refresh
+        && let Ok(map) = SANDBOX_LIVE_PROBE_CACHE.lock()
+        && let Some((ts, cached)) = map.get(&key)
+        && now.duration_since(*ts) < Duration::from_secs(15)
+    {
+        return cached.clone();
+    }
+    let fresh = match normalized {
+        "docker" => probe_container_engine_live("docker", &candidate_image),
+        "podman" => probe_container_engine_live("podman", &candidate_image),
+        "wsl_bwrap" => probe_wsl_bwrap_live(),
+        "bwrap" => probe_native_bwrap_live(),
+        _ => probe_os_backend_live(),
+    };
+    if let Ok(mut map) = SANDBOX_LIVE_PROBE_CACHE.lock() {
+        if map.len() > 32 {
+            map.clear();
+        }
+        map.insert(key, (now, fresh.clone()));
+    }
+    fresh
+}
+
 /// Prüft lesend via `<engine> image inspect <image>`, ob ein Container-Image lokal vorhanden ist.
 /// Liefert `Some(true)` wenn vorhanden, `Some(false)` wenn der Daemon läuft aber das Image fehlt,
 /// oder `None` wenn Engine/Daemon nicht erreichbar ist.
 pub fn probe_container_image_present(engine: &str, image: &str) -> Option<bool> {
-    let safe_engine = match engine.trim().to_ascii_lowercase().as_str() {
-        "docker" => "docker",
-        "podman" => "podman",
-        _ => return None,
-    };
-    let safe_image = validate_container_image(image).ok()?;
-    if !container_engine_on_path(safe_engine) {
-        return None;
+    let probe = probe_container_engine_live(engine, image);
+    match probe.state.as_str() {
+        "ready" => Some(true),
+        "image_missing" => Some(false),
+        _ => None,
     }
-    let mut cmd = spawn_hidden_std_command(safe_engine);
-    cmd.args(["image", "inspect", "--format", "{{.Id}}", &safe_image]);
-    let out = run_std_command_with_timeout(cmd, std::time::Duration::from_secs(3)).ok()?;
-    if out.status.success() {
-        return Some(true);
-    }
-    let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
-    if stderr.contains("cannot connect")
-        || stderr.contains("unable to connect")
-        || stderr.contains("daemon")
-        || stderr.contains("pipe")
-        || stderr.contains("connection refused")
-        || stderr.contains("error during connect")
-        || stderr.contains("permission denied")
-        || stderr.contains("podman machine")
-        || stderr.contains("no such file or directory")
-    {
-        return None;
-    }
-    Some(false)
 }
 
 type ImageProbeCache = HashMap<(String, String), (std::time::Instant, Option<bool>)>;
@@ -800,6 +1364,7 @@ fn invalidate_image_probe_cache(engine: &str, image: &str) {
     if let Ok(mut map) = IMAGE_PROBE_CACHE.lock() {
         map.remove(&(engine.trim().to_ascii_lowercase(), image.trim().to_string()));
     }
+    invalidate_sandbox_live_probe_cache();
 }
 
 /// Gecachte Variante (15s TTL) für Gateway-Statusendpunkte, um häufige `image inspect`-Spawns zu vermeiden.
@@ -5009,11 +5574,30 @@ pub fn sandbox_isolation_summary(backend: &str) -> serde_json::Value {
 }
 
 /// Erweiterte Sandbox-Übersicht inkl. konfiguriertem Container-Image, lokalem Präsenz-Status
-/// (gecachtes `image inspect`) und verfügbaren Presets.
+/// (gecachtes `image inspect`), Live-Backend-Probe (`v0.5.18`) und verfügbaren Presets.
 pub fn sandbox_isolation_summary_with_image(
     backend: &str,
     configured_image: Option<&str>,
     probe_image: bool,
+) -> serde_json::Value {
+    sandbox_isolation_summary_internal(backend, configured_image, probe_image, false)
+}
+
+/// v0.5.18: Live-Diagnose-Übersicht für alle Backends (`docker`, `podman`, `wsl_bwrap`, `bwrap`, `os`)
+/// mit optionaler Cache-Umgehung (`force_refresh = true`).
+pub fn sandbox_isolation_summary_live(
+    backend: &str,
+    configured_image: Option<&str>,
+    force_refresh: bool,
+) -> serde_json::Value {
+    sandbox_isolation_summary_internal(backend, configured_image, true, force_refresh)
+}
+
+fn sandbox_isolation_summary_internal(
+    backend: &str,
+    configured_image: Option<&str>,
+    run_live_probe: bool,
+    force_refresh: bool,
 ) -> serde_json::Value {
     let normalized = match backend.trim().to_ascii_lowercase().as_str() {
         "bwrap" | "bubblewrap" => "bwrap",
@@ -5031,13 +5615,39 @@ pub fn sandbox_isolation_summary_with_image(
     let is_minimal_base_alpine = img_lower == DEFAULT_BASE_SANDBOX_IMAGE
         || img_lower.starts_with("alpine:")
         || img_lower.starts_with("docker.io/library/alpine:");
-    let image_present = if probe_image {
-        let engine_to_probe = match normalized {
-            "docker" => Some("docker"),
-            "podman" => Some("podman"),
-            _ => resolve_container_engine("auto").ok(),
-        };
-        engine_to_probe.and_then(|eng| probe_container_image_present_cached(eng, &effective_image))
+    let live_probe = if run_live_probe {
+        probe_sandbox_backend_live(normalized, configured_image, force_refresh)
+    } else if normalized == "os" {
+        probe_os_backend_live()
+    } else {
+        SandboxLiveProbe {
+            state: "unchecked".to_string(),
+            ok: false,
+            isolated: false,
+            backend: normalized.to_string(),
+            backend_label: match normalized {
+                "docker" => "Docker",
+                "podman" => "Podman",
+                "wsl_bwrap" => "WSL2 (bwrap)",
+                "bwrap" => "Bubblewrap",
+                _ => "OS",
+            }
+            .to_string(),
+            summary: format!("Live-Status für {normalized} nicht geprüft"),
+            error_detail: None,
+            remediation_hint: None,
+            remediation_cmd: None,
+        }
+    };
+    let image_present = if run_live_probe {
+        match normalized {
+            "docker" | "podman" => match live_probe.state.as_str() {
+                "ready" => Some(true),
+                "image_missing" => Some(false),
+                _ => None,
+            },
+            _ => None,
+        }
     } else {
         None
     };
@@ -5069,6 +5679,7 @@ pub fn sandbox_isolation_summary_with_image(
         "sandbox_image_present": image_present,
         "sandbox_image_recommended": DEFAULT_BUILT_SANDBOX_IMAGE,
         "sandbox_image_presets": sandbox_image_presets(),
+        "live_probe": live_probe,
         "filesystem_namespace_isolated": filesystem_namespace_isolated,
         "network_namespace_isolated": network_namespace_isolated,
         "landlock_abi_version": landlock_abi,
@@ -7112,5 +7723,34 @@ if touch /attachments/mutated.txt 2>/dev/null; then echo "ATT_WRITABLE_ERR"; exi
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v0518_live_sandbox_probe_reports_os_and_utf16_wsl_cleanly() {
+        let os_probe = probe_os_backend_live();
+        assert_eq!(os_probe.backend, "os");
+        if cfg!(windows) {
+            assert_eq!(os_probe.state, "os_only");
+            assert!(!os_probe.isolated);
+            assert!(os_probe.backend_label.contains("Nur Live-PC"));
+        } else {
+            assert_eq!(os_probe.backend_label, "Linux (OS)");
+        }
+
+        let summary = sandbox_isolation_summary_live("os", None, false);
+        assert_eq!(summary["live_probe"]["backend"], "os");
+        assert!(summary["live_probe"]["summary"].as_str().is_some_and(|s| !s.is_empty()));
+
+        // UTF-16LE decoding for `wsl.exe --list --quiet`
+        let utf16: Vec<u8> = "Ubuntu\r\n"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        assert_eq!(decode_wsl_output(&utf16).trim(), "Ubuntu");
+
+        // Invalid container image produces structured diagnostic error
+        let bad = probe_container_engine_live("docker", "evil;rm -rf /");
+        assert!(!bad.ok);
+        assert!(bad.remediation_hint.is_some());
     }
 }

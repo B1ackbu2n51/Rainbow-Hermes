@@ -96,6 +96,114 @@ impl ArtifactsManager {
         Ok(item)
     }
 
+    /// v0.5.18: Übernimmt eine vom Nutzer bewusst ausgewählte Sandbox-Datei (Text oder Binär, z. B.
+    /// HTML/SVG/PNG/PDF/CSV/PY/ZIP) symlink-sicher unter `<artifacts>/sandbox-exports/` in die Artefakte.
+    pub fn save_sandbox_export_bytes(
+        orig_name: &str,
+        title: Option<&str>,
+        bytes: &[u8],
+        db: Option<&hermes_state::StateDb>,
+    ) -> Result<ArtifactItem, String> {
+        if bytes.is_empty() {
+            return Err("Leere Sandbox-Datei kann nicht als Artefakt gespeichert werden.".to_string());
+        }
+        let raw_ext = std::path::Path::new(orig_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let safe_ext: &str = match raw_ext.as_str() {
+            "html" | "htm" => "html",
+            "svg" => "svg",
+            "mmd" | "mermaid" => "mmd",
+            "md" | "markdown" => "md",
+            "txt" | "log" => "txt",
+            "json" => "json",
+            "csv" => "csv",
+            "xml" => "xml",
+            "yaml" | "yml" => "yaml",
+            "toml" => "toml",
+            "js" | "mjs" => "js",
+            "ts" => "ts",
+            "css" => "css",
+            "py" => "py",
+            "rs" => "rs",
+            "sh" => "sh",
+            "ps1" => "ps1",
+            "sql" => "sql",
+            "png" => "png",
+            "jpg" | "jpeg" => "jpg",
+            "webp" => "webp",
+            "gif" => "gif",
+            "pdf" => "pdf",
+            "docx" => "docx",
+            "xlsx" => "xlsx",
+            "pptx" => "pptx",
+            "zip" => "zip",
+            _ => "txt",
+        };
+        let raw_stem = title
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .or_else(|| {
+                std::path::Path::new(orig_name)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("sandbox-datei");
+        let slug = Self::slugify_title(raw_stem);
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        let hash8 = format!("{:08x}", h & 0xffff_ffff);
+        let base_dir = Self::primary_artifacts_dir();
+        if let Ok(bm) = fs::symlink_metadata(&base_dir)
+            && (hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&bm) || !bm.is_dir())
+        {
+            return Err("Artefakte-Basisverzeichnis ist ein Symlink/Junction.".to_string());
+        }
+        let export_dir = base_dir.join("sandbox-exports");
+        if let Ok(em) = fs::symlink_metadata(&export_dir)
+            && (hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&em) || !em.is_dir())
+        {
+            return Err("sandbox-exports ist ein Symlink/Junction.".to_string());
+        }
+        fs::create_dir_all(&export_dir).map_err(|e| e.to_string())?;
+        let em_after = fs::symlink_metadata(&export_dir).map_err(|e| e.to_string())?;
+        if hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&em_after)
+            || !em_after.is_dir()
+        {
+            return Err("sandbox-exports ist kein reguläres Verzeichnis.".to_string());
+        }
+        if let (Ok(bc), Ok(ec)) = (fs::canonicalize(&base_dir), fs::canonicalize(&export_dir))
+            && !ec.starts_with(&bc)
+        {
+            return Err("sandbox-exports verlässt das Artefakte-Verzeichnis.".to_string());
+        }
+        let dest = export_dir.join(format!("{slug}-{hash8}.{safe_ext}"));
+        hermes_tools::file_ops::write_file_no_symlink(&dest, bytes, false)
+            .map_err(|e| format!("Artefakt konnte nicht gespeichert werden: {e}"))?;
+
+        if let Some(db) = db {
+            let mut dismissed = Self::load_dismissed_set(db);
+            let path_s = dest.to_string_lossy().to_string();
+            let norm = normalize_artifact_key(&path_s);
+            if dismissed.remove(&path_s) || dismissed.remove(&norm) {
+                Self::save_dismissed_set(db, &dismissed);
+            }
+        }
+
+        let mut item = Self::item_from_path(&dest)
+            .ok_or_else(|| "Gespeichertes Sandbox-Artefakt konnte nicht gelesen werden".to_string())?;
+        item.source = Some("sandbox".to_string());
+        Ok(item)
+    }
+
     fn sanitize_generated_ext(ext: Option<&str>, kind: Option<&str>, content: &str) -> &'static str {
         let raw = ext
             .unwrap_or("")

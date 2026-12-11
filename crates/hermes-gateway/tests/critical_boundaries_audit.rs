@@ -2614,3 +2614,208 @@ async fn rt09_profile_switch_during_authenticated_requests_prevents_cross_profil
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn v0518_sandbox_artifacts_bridge_and_live_status_enforce_guards() {
+    let _guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let _home = ScopedEnv::set("RUSTY_HERMES_HOME", Some(&tmp.path().to_string_lossy()));
+
+    let (state, db) = make_state();
+    let active_sid = "sess-v0518-bridge-1";
+    db.create_session(active_sid, "desktop", None).unwrap();
+    let _ = db.update_session_title(active_sid, "Bridge Test Session");
+
+    // Write one legitimate file in active session's sandbox and one orphan file for a session not in DB
+    let profile_name = db.profile_name();
+    let active_sb = GuardrailConfig::session_sandbox_dir(&profile_name, active_sid);
+    std::fs::create_dir_all(active_sb.join("sub")).unwrap();
+    std::fs::write(active_sb.join("sub/report.html"), "<h1>Hello Sandbox</h1>").unwrap();
+    let orphan_sb = GuardrailConfig::session_sandbox_dir(&profile_name, "sess-orphan-999");
+    std::fs::create_dir_all(&orphan_sb).unwrap();
+    std::fs::write(orphan_sb.join("secret.txt"), "SHOULD_NOT_LIST").unwrap();
+
+    let (base, handle) = spawn_loopback_gateway(state).await;
+    let client = no_redirect_client();
+
+    // 1. GET /api/artifacts/sandbox-files lists active session files only, never orphan/other-profile dirs
+    let list_json: Value = client
+        .get(format!("{base}/api/artifacts/sandbox-files"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_json["ok"], true);
+    let files = list_json["files"].as_array().unwrap();
+    assert!(
+        files
+            .iter()
+            .any(|f| f["session_id"] == active_sid && f["rel_path"] == "sub/report.html"),
+        "expected active sandbox file in {list_json}"
+    );
+    assert!(
+        !files.iter().any(|f| f["session_id"] == "sess-orphan-999"),
+        "orphan session file must not leak: {list_json}"
+    );
+
+    // 2. GET /api/sessions/{id}/sandbox-files/download returns attachment + nosniff + exact bytes
+    let dl_resp = client
+        .get(format!(
+            "{base}/api/sessions/{active_sid}/sandbox-files/download?rel_path=sub/report.html"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl_resp.status(), StatusCode::OK);
+    assert_eq!(
+        dl_resp
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    let cd = dl_resp
+        .headers()
+        .get("content-disposition")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(cd.contains("attachment") && cd.contains("report.html"), "bad CD: {cd}");
+    assert_eq!(dl_resp.text().await.unwrap(), "<h1>Hello Sandbox</h1>");
+
+    // 3. Traversal, reserved DOS device names, unowned/orphan sessions and external protocol sessions are rejected fail-closed
+    let trav_dl = client
+        .get(format!(
+            "{base}/api/sessions/{active_sid}/sandbox-files/download?rel_path=../../etc/passwd"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(trav_dl.status(), StatusCode::OK);
+
+    let dev_dl = client
+        .get(format!(
+            "{base}/api/sessions/{active_sid}/sandbox-files/download?rel_path=NUL.txt"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(dev_dl.status(), StatusCode::OK);
+
+    // Audit HIGH-3: Orphan session (not in active profile DB) must be rejected on download/to-artifact/delete/list
+    let orphan_dl = client
+        .get(format!(
+            "{base}/api/sessions/sess-orphan-999/sandbox-files/download?rel_path=secret.txt"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(orphan_dl.status(), StatusCode::NOT_FOUND);
+
+    let orphan_art: Value = client
+        .post(format!("{base}/api/sessions/sess-orphan-999/sandbox-files/to-artifact"))
+        .json(&json!({ "rel_path": "secret.txt" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(orphan_art["ok"], false);
+
+    let orphan_del: Value = client
+        .post(format!("{base}/api/sessions/sess-orphan-999/sandbox-files/delete"))
+        .json(&json!({ "rel_path": "secret.txt" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(orphan_del["ok"], false);
+    assert!(orphan_sb.join("secret.txt").is_file(), "orphan file must remain untouched");
+
+    let ext_dl = client
+        .get(format!(
+            "{base}/api/sessions/telegram:123/sandbox-files/download?rel_path=sub/report.html"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ext_dl.status(), StatusCode::FORBIDDEN);
+
+    // 4. POST /api/sessions/{id}/sandbox-files/to-artifact promotes into Artifacts gallery
+    let to_art: Value = client
+        .post(format!("{base}/api/sessions/{active_sid}/sandbox-files/to-artifact"))
+        .json(&json!({ "rel_path": "sub/report.html", "title": "Mein Report" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(to_art["ok"], true, "promote to artifact failed: {to_art}");
+    let art_path = to_art["artifact"]["path"].as_str().unwrap();
+    assert!(Path::new(art_path).is_file(), "exported artifact must exist at {art_path}");
+
+    let trav_art: Value = client
+        .post(format!("{base}/api/sessions/{active_sid}/sandbox-files/to-artifact"))
+        .json(&json!({ "rel_path": "../secret.txt" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(trav_art["ok"], false);
+
+    let ext_art: Value = client
+        .post(format!("{base}/api/sessions/discord:42/sandbox-files/to-artifact"))
+        .json(&json!({ "rel_path": "sub/report.html" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ext_art["ok"], false);
+
+    // 5. POST /api/sessions/{id}/sandbox-files/delete removes sandbox file cleanly & blocks traversal/external
+    let trav_del: Value = client
+        .post(format!("{base}/api/sessions/{active_sid}/sandbox-files/delete"))
+        .json(&json!({ "rel_path": "../../evil.txt" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(trav_del["ok"], false);
+
+    let del_ok: Value = client
+        .post(format!("{base}/api/sessions/{active_sid}/sandbox-files/delete"))
+        .json(&json!({ "rel_path": "sub/report.html" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(del_ok["ok"], true);
+    assert!(!active_sb.join("sub/report.html").exists());
+
+    // 6. GET /api/security/sandbox-status returns live_probe object
+    let sb_status: Value = client
+        .get(format!("{base}/api/security/sandbox-status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(sb_status["live_probe"]["state"].is_string(), "missing live_probe: {sb_status}");
+    assert!(sb_status["live_probe"]["backend"].is_string(), "missing backend: {sb_status}");
+
+    handle.abort();
+}

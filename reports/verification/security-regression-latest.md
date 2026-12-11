@@ -1,19 +1,19 @@
 # Rainbow Hermes — Automated Security Regression Report
 
-- **Workspace Version:** `0.5.17` | **Git SHA:** `4b34a7b7ed` | **Overall Status:** ✅ ALL GATES PASSED
-- **Git Commit (40-char):** `4b34a7b7ed56cc128a4c8a90815067a6ce23ba6d` | **Git Tree SHA:** `e01206679e195c0123eba7de353655e9f901f1ee` | **Working Tree Dirty:** `true`
+- **Workspace Version:** `0.5.18` | **Git SHA:** `115b488e62` | **Overall Status:** ✅ ALL GATES PASSED
+- **Git Commit (40-char):** `115b488e62105d7fbe3f3e8f63b181ab500145bd` | **Git Tree SHA:** `26c3aead96a3eaf10aa3e319daf4a24adcc0f666` | **Working Tree Dirty:** `true`
 - **Toolchain:** `rustc 1.99.1 (58cf8f9c3 2026-10-13)` | `cargo 1.99.1 (5f94df478 2026-08-27)`
 
 ## 1. Unified Single-Source-of-Truth Test Counts
 
-- **Total Literal Rust Tests (`#[test]` + `#[tokio::test]`):** `5848`
+- **Total Literal Rust Tests (`#[test]` + `#[tokio::test]`):** `5854`
 - **Test-Generating Macros:** `0` (Policy: `0`)
 
 | Security Suite / Module | Literal Tests |
 |---|---:|
 | `adversarial_redteam_suite` | 77 |
 | `alignment_gate` | 3 |
-| `critical_boundaries_audit` | 84 |
+| `critical_boundaries_audit` | 85 |
 | `memory_and_multiagent_reliability_suite` | 14 |
 | `prompt_guard_unit` | 28 |
 | `security_fuzz_differential_redteam_suite` | 20 |
@@ -25,7 +25,7 @@
 | Gate | Observed | Requirement |
 |---|---|---|
 | Inline `on*=` attributes (`index.html` + `ui/js/*.js`) | `0` | `0` |
-| Delegated `data-on-*` handlers | `861` | Parsed & AST-validated |
+| Delegated `data-on-*` handlers | `885` | Parsed & AST-validated |
 | `csp-events.js` `eval()` / `new Function` | `false` | `false` |
 | `csp-events.js` AST Validator + DoS & Gadget Guardrails | `true` | `true` |
 | `DOMPurify.sanitize` calls missing `ALLOW_DATA_ATTR: false` | `0` | `0` |
@@ -42,12 +42,12 @@
 
 | Category | Count |
 |---|---:|
-| Production `unsafe {` blocks | 382 |
+| Production `unsafe {` blocks | 388 |
 | Test `unsafe {` blocks | 135 |
 | `unsafe extern` declarations | 25 |
 | `unsafe fn` definitions | 16 |
 | `unsafe impl` blocks | 8 |
-| **Total `unsafe` items** | **566** |
+| **Total `unsafe` items** | **572** |
 
 | Crate | Total `unsafe` |
 |---|---:|
@@ -61,27 +61,27 @@
 | `hermes-pm` | 6 |
 | `hermes-state` | 39 |
 | `hermes-testkit` | 9 |
-| `hermes-tools` | 153 |
+| `hermes-tools` | 159 |
 
 ## 5. Per-Crate Literal Test Breakdown
 
 | Crate | Literal Tests |
 |---|---:|
-| `hermes-agent` | 1056 |
+| `hermes-agent` | 1057 |
 | `hermes-auth` | 147 |
 | `hermes-cli` | 268 |
 | `hermes-desktop` | 82 |
 | `hermes-dev-tools` | 92 |
-| `hermes-gateway` | 1073 |
+| `hermes-gateway` | 1076 |
 | `hermes-installer` | 106 |
 | `hermes-platforms` | 574 |
 | `hermes-plugins` | 180 |
 | `hermes-pm` | 185 |
 | `hermes-providers` | 342 |
 | `hermes-skills` | 131 |
-| `hermes-state` | 252 |
+| `hermes-state` | 253 |
 | `hermes-testkit` | 51 |
-| `hermes-tools` | 1091 |
+| `hermes-tools` | 1092 |
 | `hermes-tui` | 158 |
 | `hermes-types` | 60 |
 

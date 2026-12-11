@@ -1,7 +1,8 @@
 use crate::attachments::{
     build_in_turn_assistant_tool_payload, clean_generated_session_title,
     extract_think_blocks, is_image_unsupported_error, is_parallel_safe_tool,
-    prepare_attachments_for_turn, push_history_message_with_mode, record_tool_outcome,
+    prepare_attachments_for_turn, push_history_message_with_delta, push_history_message_with_mode,
+    record_tool_outcome,
     resolve_tool_call_id, sanitize_tool_call_arguments_json, strip_images_from_api_messages,
     text_call_to_json,
 };
@@ -282,6 +283,340 @@ impl Drop for SteerDrainGuard {
                 ),
             );
         }
+    }
+}
+
+/// v0.5.18: Kompakter, deterministischer Laufzeit-/Berechtigungs-Snapshot für strenges
+/// Per-Session Prompt Freezing. Änderungen innerhalb einer laufenden Session überschreiben
+/// niemals `api_messages[0]` (KV-Cache bleibt 100 % intakt), sondern werden genau einmal bei
+/// Zustandsübergang als persistierter `[RUNTIME-UPDATE]`-Hinweis am aktuellen User-Turn injiziert.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SessionRuntimeStateSnapshot {
+    pub cwd: String,
+    pub sandbox_backend: String,
+    pub sandbox_mode: String,
+    pub sandbox_workspace_readonly: bool,
+    pub sandbox_writable_dirs: Vec<String>,
+    pub workspace_dirs: Vec<String>,
+    pub always_mount_mode: String,
+    pub always_mount_dir: String,
+    pub approval_mode: String,
+    pub sandbox_approval_mode: String,
+    pub lease_active: bool,
+    pub lease_scope: String,
+    pub allow_live_requests: bool,
+}
+
+fn normalize_runtime_dir_list(raw: Option<&str>) -> Vec<String> {
+    let Some(s) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Vec::new();
+    };
+    let mut items: Vec<String> = if s.starts_with('[') {
+        serde_json::from_str::<Vec<String>>(s).unwrap_or_default()
+    } else {
+        s.split(['\n', ';'])
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToString::to_string)
+            .collect()
+    };
+    items.retain(|v| !v.trim().is_empty());
+    items.sort();
+    items.dedup();
+    items
+}
+
+impl SessionRuntimeStateSnapshot {
+    pub(crate) fn from_runtime(
+        configs: &std::collections::HashMap<String, String>,
+        session_cwd_override: Option<&str>,
+        lease: &approval::LiveLeaseStatus,
+    ) -> Self {
+        let cwd = session_cwd_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| configs.get("terminal.cwd").map(|s| s.trim()).filter(|s| !s.is_empty()))
+            .unwrap_or("")
+            .to_string();
+        let backend_raw = configs
+            .get("permissions.sandbox_backend")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "os".to_string());
+        let sandbox_backend = match backend_raw.as_str() {
+            "wsl-bwrap" | "wsl_bwrap" => "wsl_bwrap".to_string(),
+            "bubblewrap" | "bwrap" => "bwrap".to_string(),
+            other => other.to_string(),
+        };
+        let sandbox_mode = configs
+            .get("permissions.sandbox_mode")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let sandbox_workspace_readonly = configs
+            .get("permissions.sandbox_workspace_readonly")
+            .map(|v| {
+                let t = v.trim().to_ascii_lowercase();
+                !matches!(t.as_str(), "false" | "0" | "off" | "no")
+            })
+            .unwrap_or(true);
+        let sandbox_writable_dirs = normalize_runtime_dir_list(
+            configs.get("terminal.sandbox_writable_dirs").map(String::as_str),
+        );
+        let workspace_dirs = normalize_runtime_dir_list(
+            configs.get("terminal.workspace_dirs").map(String::as_str),
+        );
+        let always_mount_mode = configs
+            .get("terminal.sandbox_always_mount_mode")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| matches!(s.as_str(), "ro" | "rw"))
+            .unwrap_or_else(|| "off".to_string());
+        let always_mount_dir = if always_mount_mode == "off" {
+            String::new()
+        } else {
+            configs
+                .get("terminal.sandbox_always_mount_dir")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default()
+        };
+        let approval_mode = configs
+            .get("security.approval_mode")
+            .or_else(|| configs.get("permissions.approval_mode"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| "smart".to_string());
+        let sandbox_approval_mode = configs
+            .get("security.sandbox_approval_mode")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "inherit".to_string());
+        Self {
+            cwd,
+            sandbox_backend,
+            sandbox_mode,
+            sandbox_workspace_readonly,
+            sandbox_writable_dirs,
+            workspace_dirs,
+            always_mount_mode,
+            always_mount_dir,
+            approval_mode,
+            sandbox_approval_mode,
+            lease_active: lease.lease_active,
+            lease_scope: if lease.lease_active {
+                lease.lease_scope.clone()
+            } else {
+                "none".to_string()
+            },
+            allow_live_requests: lease.allow_live_requests,
+        }
+    }
+
+    fn sanitize_runtime_field(raw: &str, max_chars: usize) -> String {
+        let mut out = String::with_capacity(raw.len().min(max_chars));
+        for ch in raw.chars() {
+            if ch.is_control()
+                || matches!(
+                    ch as u32,
+                    0xE0000..=0xE007F
+                        | 0x202A..=0x202E
+                        | 0x2066..=0x2069
+                        | 0x200B..=0x200F
+                        | 0xFEFF
+                )
+            {
+                continue;
+            }
+            let mapped = if ch == '`' { '\'' } else { ch };
+            out.push(mapped);
+            if out.chars().count() >= max_chars {
+                out.push('…');
+                break;
+            }
+        }
+        out.trim().to_string()
+    }
+
+    fn sanitize_runtime_dir_list(dirs: &[String]) -> String {
+        const MAX_ITEMS: usize = 16;
+        let items: Vec<String> = dirs
+            .iter()
+            .take(MAX_ITEMS)
+            .map(|d| format!("`{}`", Self::sanitize_runtime_field(d, 220)))
+            .collect();
+        if dirs.len() > MAX_ITEMS {
+            format!("{} (+{} weitere)", items.join(", "), dirs.len() - MAX_ITEMS)
+        } else {
+            items.join(", ")
+        }
+    }
+
+    fn has_safe_folder_memory(cwd: &str) -> bool {
+        if cwd.trim().is_empty() {
+            return false;
+        }
+        let root = std::path::Path::new(cwd);
+        if let Ok(rm) = std::fs::symlink_metadata(root)
+            && (hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&rm) || !rm.is_dir())
+        {
+            return false;
+        }
+        let root_real = hermes_tools::GuardrailConfig::canonical_or_normalized(cwd);
+        for cand in [
+            root.join("FOLDER_MEMORY.md"),
+            root.join(".hermes-docs").join("FOLDER_MEMORY.md"),
+        ] {
+            let cand_s = cand.to_string_lossy();
+            if hermes_tools::GuardrailConfig::has_symlink_component_at_or_below(&cand_s, cwd) {
+                continue;
+            }
+            let Ok(m) = std::fs::symlink_metadata(&cand) else {
+                continue;
+            };
+            if hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&m) || !m.is_file() {
+                continue;
+            }
+            let cand_real = hermes_tools::GuardrailConfig::canonical_or_normalized(&cand_s);
+            if hermes_tools::GuardrailConfig::path_within_root(&cand_real, &root_real) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Erzeugt einen kompakten `[RUNTIME-UPDATE]`-Hinweis nur für Felder, die sich seit dem
+    /// letzten angekündigten Snapshot geändert haben (oder für Upgrades älterer Sessions).
+    pub(crate) fn format_delta_from(
+        prev: Option<&Self>,
+        cur: &Self,
+        frozen_prompt_mismatch_hint: Option<&str>,
+    ) -> Option<String> {
+        let mut lines: Vec<String> = Vec::new();
+        match prev {
+            Some(old) => {
+                if old == cur {
+                    return None;
+                }
+                if old.lease_active != cur.lease_active
+                    || old.lease_scope != cur.lease_scope
+                    || old.allow_live_requests != cur.allow_live_requests
+                {
+                    let desc = if cur.lease_active && cur.lease_scope == "full_host" {
+                        "Stufe 2 (Voller Live-PC-Lease) AKTIV — direkter Host-Zugriff gemäß Freigabemodus erlaubt (blocked_paths & Destruktiv-Schutz bleiben aktiv)."
+                    } else if cur.lease_active && cur.lease_scope == "workspace" {
+                        "Stufe 1 (Ordner-Lease) AKTIV — konfigurierte Projekt-/Arbeitsverzeichnisse sind jetzt schreibbar (RW); Rest des PCs bleibt isoliert."
+                    } else if cur.allow_live_requests {
+                        "Live-PC-Anfragen je Befehl AKTIV (1-Shot) — Einzelbefehle auf dem Live-PC dürfen per Bestätigung angefragt werden."
+                    } else {
+                        "Kein aktiver Live-Lease — zurück im isolierten Sandbox-Modus (/sandbox RW, Projektordner gemäß RO/RW-Regeln)."
+                    };
+                    lines.push(format!("- Live-PC / Lease: {desc}"));
+                }
+                if old.cwd != cur.cwd {
+                    let cwd_clean = Self::sanitize_runtime_field(&cur.cwd, 260);
+                    let cwd_disp = if cwd_clean.is_empty() {
+                        "(Standard)".to_string()
+                    } else {
+                        cwd_clean
+                    };
+                    let has_fm = Self::has_safe_folder_memory(&cur.cwd);
+                    if has_fm {
+                        lines.push(format!(
+                            "- Aktives Arbeitsverzeichnis gewechselt auf: `{cwd_disp}` (Hinweis: `FOLDER_MEMORY.md` gefunden — bitte per `folder_memory(action=\"read\")` beachten!)"
+                        ));
+                    } else {
+                        lines.push(format!(
+                            "- Aktives Arbeitsverzeichnis gewechselt auf: `{cwd_disp}`"
+                        ));
+                    }
+                }
+                if old.sandbox_backend != cur.sandbox_backend {
+                    let sb_backend = Self::sanitize_runtime_field(&cur.sandbox_backend, 32);
+                    let net_note = match sb_backend.as_str() {
+                        "docker" | "podman" => "Linux-Container, Netzwerk strikt offline",
+                        "wsl_bwrap" => "WSL2 Bubblewrap (/bin/bash), Netzwerk strikt offline",
+                        "bwrap" => "Bubblewrap, Netzwerk strikt offline",
+                        _ => "OS-Guardrails (kein Container-Netzwerk-Namespace)",
+                    };
+                    lines.push(format!(
+                        "- Sandbox-Backend gewechselt auf: `{sb_backend}` ({net_note})"
+                    ));
+                }
+                if old.sandbox_mode != cur.sandbox_mode {
+                    let sb_mode = Self::sanitize_runtime_field(&cur.sandbox_mode, 32);
+                    lines.push(format!("- Sandbox-Modus geändert: `{sb_mode}`"));
+                }
+                if old.sandbox_workspace_readonly != cur.sandbox_workspace_readonly {
+                    lines.push(format!(
+                        "- Projektordner in Sandbox standardmäßig schreibgeschützt (RO): {}",
+                        if cur.sandbox_workspace_readonly { "Ja" } else { "Nein (RW)" }
+                    ));
+                }
+                if old.sandbox_writable_dirs != cur.sandbox_writable_dirs {
+                    let list = if cur.sandbox_writable_dirs.is_empty() {
+                        "(keine expliziten RW-Ordner)".to_string()
+                    } else {
+                        Self::sanitize_runtime_dir_list(&cur.sandbox_writable_dirs)
+                    };
+                    lines.push(format!("- Explizite RW-Ordner in Sandbox aktualisiert: {list}"));
+                }
+                if old.workspace_dirs != cur.workspace_dirs {
+                    let list = if cur.workspace_dirs.is_empty() {
+                        "(keine Zusatz-Ordner)".to_string()
+                    } else {
+                        Self::sanitize_runtime_dir_list(&cur.workspace_dirs)
+                    };
+                    lines.push(format!("- Freigegebene Arbeitsverzeichnisse aktualisiert: {list}"));
+                }
+                if old.always_mount_mode != cur.always_mount_mode
+                    || old.always_mount_dir != cur.always_mount_dir
+                {
+                    if cur.always_mount_mode == "off" || cur.always_mount_dir.is_empty() {
+                        lines.push("- Sandbox Immer-Mount (/shared): deaktiviert".to_string());
+                    } else {
+                        let am_mode = Self::sanitize_runtime_field(&cur.always_mount_mode, 16)
+                            .to_uppercase();
+                        let am_dir = Self::sanitize_runtime_field(&cur.always_mount_dir, 260);
+                        lines.push(format!(
+                            "- Sandbox Immer-Mount (/shared): aktiv ({am_mode}, Pfad `{am_dir}`)"
+                        ));
+                    }
+                }
+                if old.approval_mode != cur.approval_mode
+                    || old.sandbox_approval_mode != cur.sandbox_approval_mode
+                {
+                    let app_host = Self::sanitize_runtime_field(&cur.approval_mode, 32);
+                    let app_sb = Self::sanitize_runtime_field(&cur.sandbox_approval_mode, 32);
+                    lines.push(format!(
+                        "- Freigabemodus aktualisiert: Host=`{app_host}`, Sandbox=`{app_sb}`"
+                    ));
+                }
+            }
+            None => {
+                // Upgrade einer bestehenden Session (vor v0.5.18 ohne gespeicherten Snapshot):
+                // nur injizieren, wenn tatsächlich eine Abweichung oder ein aktiver Lease vorliegt.
+                if let Some(hint) = frozen_prompt_mismatch_hint
+                    .map(|h| Self::sanitize_runtime_field(h, 320))
+                    .filter(|h| !h.is_empty())
+                {
+                    lines.push(format!("- {hint}"));
+                }
+                if cur.lease_active {
+                    let scope_label = if cur.lease_scope == "full_host" {
+                        "Stufe 2 (Voller Live-PC-Lease)"
+                    } else {
+                        "Stufe 1 (Ordner-Lease RW)"
+                    };
+                    lines.push(format!("- Live-PC / Lease: {scope_label} AKTIV"));
+                } else if cur.allow_live_requests {
+                    lines.push("- Live-PC / Lease: 1-Shot Live-PC-Anfragen erlaubt".to_string());
+                }
+            }
+        }
+        if lines.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "[RUNTIME-UPDATE — Session-Berechtigungen/Umgebung aktualisiert (KV-Cache bleibt erhalten; überschreibt Turn-1-Ausgangswerte)]\n{}",
+            lines.join("\n")
+        ))
     }
 }
 
@@ -1213,52 +1548,102 @@ impl AgentLoop {
             );
         }
 
-        // Phase 5 (K2/K3): Session-System-Prompt einfrieren, damit `api_messages[0]` über
-        // die gesamte Session byte-identisch bleibt (kein Cache-Bruch durch MEMORY.md-Updates).
-        // Nur prompt-verändernde Overrides (z. B. Subagent-Toolsets, `terminal.cwd`, `_delegation.*`)
-        // überspringen das Einfrieren — normale Desktop-/API-Overrides wie `model` oder `agent.reasoning*`
-        // behalten den eingefrorenen Session-System-Prompt bei!
+        // Phase 5 (K2/K3) + v0.5.18: Strenges Per-Session Prompt Freezing — `api_messages[0]` bleibt
+        // nach Turn 1 über die gesamte Session byte-identisch eingefroren (kein KV-Cache-Bruch bei
+        // CWD-, Backend-, Approval- oder Live-Lease-Änderungen). Laufzeit-Änderungen innerhalb der
+        // Session werden stattdessen KV-Cache-schonend als persistiertes `[RUNTIME-UPDATE]`-Delta am
+        // aktuellen User-Turn injiziert.
         let freeze_prompt_enabled = configs
             .get("agent.freeze_session_system_prompt")
             .map(|v| v != "false" && v != "0")
             .unwrap_or(true);
+        let current_lease_status = approval::live_lease_status(session_id);
+        let current_runtime_snapshot = SessionRuntimeStateSnapshot::from_runtime(
+            &configs,
+            session_cwd_override.as_deref(),
+            &current_lease_status,
+        );
+        let current_runtime_snapshot_json =
+            serde_json::to_string(&current_runtime_snapshot).unwrap_or_default();
+        let mut used_frozen_prompt = false;
+        let mut frozen_upgrade_mismatch_hint: Option<String> = None;
         if freeze_prompt_enabled && overrides_preserve_frozen_system_prompt(config_overrides) {
-            let active_backend = configs
-                .get("permissions.sandbox_backend")
-                .map(String::as_str)
-                .unwrap_or("os");
-            let expected_cwd_line = session_cwd_override
-                .as_deref()
-                .or_else(|| configs.get("terminal.cwd").map(String::as_str))
-                .map(str::trim)
-                .filter(|c| !c.is_empty())
-                .map(|c| format!("Arbeitsverzeichnis: {c}"));
+            let active_backend = current_runtime_snapshot.sandbox_backend.as_str();
+            let expected_cwd_line = (!current_runtime_snapshot.cwd.is_empty())
+                .then(|| format!("Arbeitsverzeichnis: {}", current_runtime_snapshot.cwd));
             match self.db.get_session_system_prompt(session_id) {
-                Ok(Some(frozen))
-                    if is_frozen_system_prompt_compatible(
+                Ok(Some(frozen)) => {
+                    let mut mismatch_parts: Vec<String> = Vec::new();
+                    if !is_frozen_system_prompt_compatible(
                         &frozen,
                         std::env::consts::OS,
                         active_backend,
-                    ) && expected_cwd_line.as_ref().is_none_or(|line| {
-                        !frozen.contains("Arbeitsverzeichnis:") || frozen.contains(line.as_str())
-                    }) =>
-                {
+                    ) {
+                        mismatch_parts.push(format!(
+                            "Sandbox-Backend aktuell `{active_backend}` (abweichend vom Session-Start)"
+                        ));
+                    }
+                    if let Some(ref line) = expected_cwd_line
+                        && frozen.contains("Arbeitsverzeichnis:")
+                        && !frozen.contains(line.as_str())
+                    {
+                        mismatch_parts.push(format!(
+                            "Aktives Arbeitsverzeichnis aktuell `{}`",
+                            current_runtime_snapshot.cwd
+                        ));
+                    }
+                    if !mismatch_parts.is_empty() {
+                        frozen_upgrade_mismatch_hint = Some(mismatch_parts.join("; "));
+                    }
                     system_prompt = frozen;
-                }
-                Ok(Some(_stale_incompatible)) => {
-                    // Audit-07: Veralteten inkompatiblen Snapshot einmalig überschreiben,
-                    // damit Folgeturns wieder einen stabilen KV-Cache-Präfix nutzen.
-                    let _ = self
-                        .db
-                        .refresh_session_system_prompt(session_id, &system_prompt);
+                    used_frozen_prompt = true;
                 }
                 _ => {
                     let _ = self
                         .db
                         .freeze_session_system_prompt(session_id, &system_prompt);
+                    if !current_runtime_snapshot_json.is_empty() {
+                        let _ = self
+                            .db
+                            .set_session_last_runtime_state(session_id, &current_runtime_snapshot_json);
+                    }
                 }
             }
         }
+
+        if used_frozen_prompt && !current_runtime_snapshot_json.is_empty() {
+            let prev_snapshot = self
+                .db
+                .get_session_last_runtime_state(session_id)
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str::<SessionRuntimeStateSnapshot>(&raw).ok());
+            if let Some(delta_text) = SessionRuntimeStateSnapshot::format_delta_from(
+                prev_snapshot.as_ref(),
+                &current_runtime_snapshot,
+                frozen_upgrade_mismatch_hint.as_deref(),
+            ) {
+                let _ = self
+                    .db
+                    .save_message_runtime_delta(session_id, &user_msg.id, &delta_text);
+                emit_agent_event(json!({
+                    "type": "runtime_state_delta",
+                    "session_id": session_id,
+                    "message_id": user_msg.id,
+                    "delta": delta_text,
+                    "timestamp": chrono::Utc::now().to_rfc3339()
+                }));
+            }
+            if prev_snapshot.as_ref() != Some(&current_runtime_snapshot) {
+                let _ = self
+                    .db
+                    .set_session_last_runtime_state(session_id, &current_runtime_snapshot_json);
+            }
+        }
+        let session_runtime_deltas = self
+            .db
+            .get_session_runtime_deltas(session_id)
+            .unwrap_or_default();
 
         let mut api_messages = Vec::new();
         api_messages.push(json!({
@@ -1579,7 +1964,13 @@ impl AgentLoop {
                                     continue;
                                 }
                                 if i < plan.head_end {
-                                    push_history_message_with_mode(&mut api_messages, msg, use_native_images, include_reasoning_echo);
+                                    push_history_message_with_delta(
+                                        &mut api_messages,
+                                        msg,
+                                        use_native_images,
+                                        include_reasoning_echo,
+                                        session_runtime_deltas.get(&msg.id).map(String::as_str),
+                                    );
                                 }
                             }
                             api_messages.push(json!({
@@ -1591,7 +1982,13 @@ impl AgentLoop {
                                     continue;
                                 }
                                 if i >= plan.tail_start {
-                                    push_history_message_with_mode(&mut api_messages, msg, use_native_images, include_reasoning_echo);
+                                    push_history_message_with_delta(
+                                        &mut api_messages,
+                                        msg,
+                                        use_native_images,
+                                        include_reasoning_echo,
+                                        session_runtime_deltas.get(&msg.id).map(String::as_str),
+                                    );
                                 }
                             }
                         }
@@ -1619,7 +2016,13 @@ impl AgentLoop {
                                     continue;
                                 }
                                 if i < plan.head_end {
-                                    push_history_message_with_mode(&mut api_messages, msg, use_native_images, include_reasoning_echo);
+                                    push_history_message_with_delta(
+                                        &mut api_messages,
+                                        msg,
+                                        use_native_images,
+                                        include_reasoning_echo,
+                                        session_runtime_deltas.get(&msg.id).map(String::as_str),
+                                    );
                                 }
                             }
                             api_messages.push(json!({
@@ -1636,7 +2039,13 @@ impl AgentLoop {
                                     continue;
                                 }
                                 if i >= plan.tail_start {
-                                    push_history_message_with_mode(&mut api_messages, msg, use_native_images, include_reasoning_echo);
+                                    push_history_message_with_delta(
+                                        &mut api_messages,
+                                        msg,
+                                        use_native_images,
+                                        include_reasoning_echo,
+                                        session_runtime_deltas.get(&msg.id).map(String::as_str),
+                                    );
                                 }
                             }
                         }
@@ -1645,13 +2054,25 @@ impl AgentLoop {
                 None => {
                     // Unterhalb der Token-Schwelle → komplette History (kein 12-Nachrichten-Cap mehr)
                     for msg in &history_msgs {
-                        push_history_message_with_mode(&mut api_messages, msg, use_native_images, include_reasoning_echo);
+                        push_history_message_with_delta(
+                            &mut api_messages,
+                            msg,
+                            use_native_images,
+                            include_reasoning_echo,
+                            session_runtime_deltas.get(&msg.id).map(String::as_str),
+                        );
                     }
                 }
             }
         } else {
             for msg in &history_msgs {
-                push_history_message_with_mode(&mut api_messages, msg, use_native_images, include_reasoning_echo);
+                push_history_message_with_delta(
+                    &mut api_messages,
+                    msg,
+                    use_native_images,
+                    include_reasoning_echo,
+                    session_runtime_deltas.get(&msg.id).map(String::as_str),
+                );
             }
         }
 

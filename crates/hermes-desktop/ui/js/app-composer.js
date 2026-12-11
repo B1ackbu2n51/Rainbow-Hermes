@@ -2969,6 +2969,7 @@
                     }
                 });
                 const nextIdsKey = AVAILABLE_MODELS.map(m => m.id).join('|');
+                autoSyncContextToInferenceLimit(currentSelectedModel);
                 syncContextControlsUi();
                 if (prevIdsKey !== nextIdsKey) {
                     refreshModelUiViews();
@@ -3001,10 +3002,12 @@
                 ]);
 
                 if (discoverRes.status === 'fulfilled' && discoverRes.value && Array.isArray(discoverRes.value.servers)) {
+                    const mergedDiscoverCtx = {};
                     discoverRes.value.servers.forEach(srv => {
                         const srvName = srv.name || srv.server || 'Lokale Inferenz';
                         const srvUrl = srv.base_url || '';
                         const ctxMap = (srv.model_context_lengths && typeof srv.model_context_lengths === 'object') ? srv.model_context_lengths : {};
+                        Object.assign(mergedDiscoverCtx, ctxMap);
                         (Array.isArray(srv.models) ? srv.models : []).forEach(mId => {
                             if (typeof mId === 'string' && mId.trim()) {
                                 registerDiscoveredModel(mId.trim(), srvName, srvUrl, {
@@ -3014,6 +3017,11 @@
                             }
                         });
                     });
+                    if (window.HermesStatusMetrics && typeof window.HermesStatusMetrics.setModelContextMap === 'function') {
+                        window.HermesStatusMetrics.setModelContextMap(mergedDiscoverCtx);
+                    }
+                    autoSyncContextToInferenceLimit(currentSelectedModel);
+                    syncContextControlsUi();
                 }
 
                 // Vorherige Live-Cloud-/Endpoint-Einträge bereinigen und durch frische API-Listen ersetzen
@@ -3211,6 +3219,7 @@
             }
             closeModelPickerModal();
             saveConfigField('model', id);
+            autoSyncContextToInferenceLimit(id);
             syncContextControlsUi();
             if (typeof updateHeaderResponsiveLayout === 'function') updateHeaderResponsiveLayout();
 
@@ -3266,14 +3275,76 @@
             return (m && m.contextInfo) ? m.contextInfo : null;
         }
 
+        let __lastAutoSyncedCtxKey = '';
+
+        const MAX_REPORTED_CTX_TOKENS = 16777216;
+        function normalizeReportedCtx(raw) {
+            const n = Math.round(Number(raw || 0));
+            if (!Number.isFinite(n) || n < 256 || n > MAX_REPORTED_CTX_TOKENS) return 0;
+            return n;
+        }
+
+        function getEffectiveInferenceContextLimits(modelId) {
+            const info = getDetectedModelContextInfo(modelId);
+            const loadedMax = info ? normalizeReportedCtx(info.loaded_context_length) : 0;
+            const modelMax = info ? normalizeReportedCtx(info.max_context_length) : 0;
+            // v0.5.18: Das aktuell von der Inferenz geladene Limit (z. B. LM Studio / Ollama / llama.cpp / vLLM)
+            // hat stets Vorrang vor dem theoretischen Trainings-Maximum, um VRAM-Überläufe zu vermeiden.
+            const effectiveMax = loadedMax > 0 ? loadedMax : modelMax;
+            return { loadedMax, modelMax, effectiveMax };
+        }
+
+        function isAutoContextWindowEnabled(cfg) {
+            const c = cfg || window.__configCache || {};
+            const raw = c['model.auto_context_window'];
+            return raw === undefined ? true : (raw !== 'false' && raw !== false && raw !== '0');
+        }
+
+        function autoSyncContextToInferenceLimit(modelId, opts) {
+            const cfg = window.__configCache || {};
+            const o = (opts && typeof opts === 'object') ? opts : {};
+            const id = String(modelId || currentSelectedModel || '').trim();
+            if (!id) return false;
+            const { effectiveMax } = getEffectiveInferenceContextLimits(id);
+            if (effectiveMax <= 0) return false;
+
+            const autoOn = isAutoContextWindowEnabled(cfg);
+            const targetCtx = Math.max(256, effectiveMax);
+            const curCfgCtx = Math.round(Number(cfg['model_context_length'] || cfg['compression.context_length'] || cfg['agent.ctx'] || 0));
+            const syncKey = `${id}@${targetCtx}`;
+            const needsClamp = curCfgCtx > targetCtx;
+            const needsAutoAlign = autoOn && (o.force || __lastAutoSyncedCtxKey !== syncKey) && curCfgCtx !== targetCtx;
+            if (!needsClamp && !needsAutoAlign) {
+                __lastAutoSyncedCtxKey = syncKey;
+                return false;
+            }
+            __lastAutoSyncedCtxKey = syncKey;
+            const syncRaw = cfg['agent.max_tokens_sync_context'];
+            const isMaxSynced = syncRaw === undefined ? true : (syncRaw !== 'false' && syncRaw !== false && syncRaw !== '0');
+            cfg['compression.context_length'] = String(targetCtx);
+            cfg['model_context_length'] = String(targetCtx);
+            cfg['agent.ctx'] = String(targetCtx);
+            if (isMaxSynced) cfg['agent.max_tokens'] = String(targetCtx);
+            if (typeof saveConfigField === 'function') {
+                saveConfigField('compression.context_length', String(targetCtx), { silent: true });
+                saveConfigField('model_context_length', String(targetCtx), { silent: true });
+                saveConfigField('agent.ctx', String(targetCtx), { silent: true });
+                if (isMaxSynced) {
+                    saveConfigField('agent.max_tokens', String(targetCtx), { silent: true });
+                }
+            }
+            return true;
+        }
+
         function syncContextControlsUi(explicitCtxVal) {
             const cfg = window.__configCache || {};
-            const info = getDetectedModelContextInfo(currentSelectedModel);
-            const detectedMax = info ? Number(info.max_context_length || info.loaded_context_length || 0) : 0;
-            const detectedLoaded = info ? Number(info.loaded_context_length || 0) : 0;
-            const fallbackCtx = detectedLoaded || detectedMax || 32768;
+            const { loadedMax, modelMax, effectiveMax } = getEffectiveInferenceContextLimits(currentSelectedModel);
+            const fallbackCtx = effectiveMax || 32768;
             const rawCfgCtx = Number(cfg['model_context_length'] ?? cfg['compression.context_length'] ?? cfg['agent.ctx'] ?? 0);
-            const ctxVal = Math.max(1024, Math.round(Number(explicitCtxVal || (rawCfgCtx > 0 ? rawCfgCtx : fallbackCtx))));
+            let ctxVal = Math.max(1024, Math.round(Number(explicitCtxVal || (rawCfgCtx > 0 ? rawCfgCtx : fallbackCtx))));
+            if (effectiveMax > 0 && ctxVal > effectiveMax) {
+                ctxVal = effectiveMax;
+            }
 
             const cEl = document.getElementById('param-input-ctx');
             const cNum = document.getElementById('param-number-ctx');
@@ -3281,53 +3352,82 @@
             const mLbl = document.getElementById('lbl-ctx-model-max');
             const maxBtn = document.getElementById('btn-ctx-model-max');
 
-            const sliderMax = Math.max(1048576, detectedMax, ctxVal);
+            // v0.5.18: Slider- & Input-Maximum dynamisch an das echte Inferenz-Limit binden (kein 1M-Zwang).
+            const sliderMax = effectiveMax > 0 ? effectiveMax : Math.max(1048576, ctxVal);
+            const numMax = effectiveMax > 0 ? effectiveMax : Math.max(2097152, sliderMax);
+            const sliderMin = Math.min(4096, sliderMax);
             if (cEl) {
+                cEl.min = String(sliderMin);
                 cEl.max = String(sliderMax);
-                cEl.value = String(ctxVal);
+                cEl.value = String(Math.min(ctxVal, sliderMax));
             }
             if (cNum) {
-                cNum.max = String(Math.max(2097152, sliderMax));
+                cNum.max = String(numMax);
                 cNum.value = String(ctxVal);
             }
             if (cLbl) cLbl.innerText = formatCtxBadge(ctxVal);
             if (mLbl) {
-                if (detectedMax > 0) {
-                    mLbl.innerText = (detectedLoaded > 0 && detectedLoaded !== detectedMax)
-                        ? `(Geladen: ${formatCtxBadge(detectedLoaded)} / Max: ${formatCtxBadge(detectedMax)})`
-                        : `(Modell-Max: ${formatCtxBadge(detectedMax)})`;
+                if (effectiveMax > 0) {
+                    mLbl.innerText = (loadedMax > 0 && modelMax > 0 && loadedMax !== modelMax)
+                        ? `(Inferenz-Limit: ${formatCtxBadge(loadedMax)} · Modell-Max: ${formatCtxBadge(modelMax)})`
+                        : (loadedMax > 0
+                            ? `(Inferenz-Limit: ${formatCtxBadge(loadedMax)})`
+                            : `(Modell-Max: ${formatCtxBadge(modelMax)})`);
                 } else {
                     mLbl.innerText = '';
                 }
             }
             if (maxBtn) {
-                maxBtn.innerText = detectedMax > 0 ? `⚡ Max: ${formatCtxBadge(detectedMax)}` : '⚡ Modell-Max';
-                maxBtn.title = detectedMax > 0
-                    ? `Auf erkannte Modell-Kapazität (${detectedMax.toLocaleString()} Tokens) setzen`
+                maxBtn.innerText = effectiveMax > 0 ? `⚡ Limit: ${formatCtxBadge(effectiveMax)}` : '⚡ Modell-Max';
+                maxBtn.title = effectiveMax > 0
+                    ? `Auf aktives Inferenz-Maximum (${effectiveMax.toLocaleString()} Tokens) setzen`
                     : 'Maximales Context Window des aktiven Modells übernehmen';
+            }
+            // Preset-Buttons oberhalb des aktiven Inferenz-Limits sauber ausblenden (und 8k/16k bei kleinem Limit einblenden)
+            const ctxPresetsWrap = document.getElementById('param-ctx-presets');
+            if (ctxPresetsWrap) {
+                ctxPresetsWrap.querySelectorAll('button[data-ctx-preset]').forEach(btn => {
+                    const pVal = Number(btn.dataset.ctxPreset || 0);
+                    if (effectiveMax > 0) {
+                        const showSmall = (pVal < 32768) ? (effectiveMax < 65536 && pVal <= effectiveMax) : (pVal <= effectiveMax);
+                        btn.style.display = showSmall ? '' : 'none';
+                    } else {
+                        btn.style.display = pVal >= 32768 ? '' : 'none';
+                    }
+                });
             }
             const syncRaw = cfg['agent.max_tokens_sync_context'];
             const isMaxSynced = syncRaw === undefined ? true : (syncRaw !== 'false' && syncRaw !== false && syncRaw !== '0');
             const rawExplicitMax = Number(cfg['agent.max_tokens'] || 0);
-            const maxTokensVal = isMaxSynced
+            let maxTokensVal = isMaxSynced
                 ? ctxVal
                 : (rawExplicitMax >= 256 ? Math.round(rawExplicitMax) : ctxVal);
+            if (effectiveMax > 0 && maxTokensVal > effectiveMax) {
+                maxTokensVal = effectiveMax;
+            }
             const mtSlider = document.getElementById('param-input-max-tokens');
             const mtNum = document.getElementById('param-number-max-tokens');
             const mtLbl = document.getElementById('lbl-max-tokens');
             const mtSyncChk = document.getElementById('param-sync-max-tokens');
-            const mtSliderMax = Math.max(sliderMax, maxTokensVal);
+            const mtSliderMax = effectiveMax > 0 ? effectiveMax : Math.max(sliderMax, maxTokensVal);
+            const mtNumMax = effectiveMax > 0 ? effectiveMax : Math.max(2097152, mtSliderMax);
             if (mtSyncChk) mtSyncChk.checked = isMaxSynced;
             if (mtSlider) {
                 mtSlider.max = String(mtSliderMax);
-                mtSlider.value = String(maxTokensVal);
+                mtSlider.value = String(Math.min(maxTokensVal, mtSliderMax));
             }
             if (mtNum) {
-                mtNum.max = String(Math.max(2097152, mtSliderMax));
+                mtNum.max = String(mtNumMax);
                 mtNum.value = String(maxTokensVal);
             }
             if (mtLbl) mtLbl.innerText = formatCtxBadge(maxTokensVal);
             syncMaxActiveControlsUi(undefined, sliderMax);
+
+            // Offene Settings-Inputs synchron auf das aktive Inferenz-Limit deckeln (bzw. bei unbekanntem Limit zurücksetzen)
+            ['compression.context_length', 'model_context_length', 'agent.max_tokens', 'compression.max_active_tokens'].forEach(key => {
+                const inp = document.querySelector(`input[data-config-key="${key}"]`);
+                if (inp) inp.max = String(effectiveMax > 0 ? effectiveMax : 2097152);
+            });
 
             const curTab = typeof chatTabs !== 'undefined' ? chatTabs[activeChatTabIndex] : null;
             if (window.HermesStatusMetrics) {
@@ -3351,10 +3451,15 @@
 
         function syncMaxActiveControlsUi(explicitVal, minSliderMax) {
             const cfg = window.__configCache || {};
+            const { effectiveMax } = getEffectiveInferenceContextLimits(currentSelectedModel);
             const rawVal = explicitVal !== undefined ? explicitVal : (cfg['compression.max_active_tokens'] ?? 0);
-            const ma = Math.max(0, Math.round(Number(rawVal) || 0));
-            const ctxSliderMax = Number(document.getElementById('param-input-ctx')?.max || 1048576);
-            const maSliderMax = Math.max(1048576, Number(minSliderMax || 0), ctxSliderMax, ma);
+            let ma = Math.max(0, Math.round(Number(rawVal) || 0));
+            const maSliderMax = effectiveMax > 0
+                ? effectiveMax
+                : Math.max(1048576, Number(minSliderMax || 0), ma);
+            if (effectiveMax > 0 && ma > effectiveMax) {
+                ma = effectiveMax;
+            }
             const sliderEl = document.getElementById('param-input-max-active');
             const numEl = document.getElementById('param-number-max-active');
             const lblEl = document.getElementById('lbl-max-active');
@@ -3363,24 +3468,40 @@
                 sliderEl.value = String(ma);
             }
             if (numEl) {
-                numEl.max = String(Math.max(2097152, maSliderMax));
+                numEl.max = String(effectiveMax > 0 ? effectiveMax : Math.max(2097152, maSliderMax));
                 numEl.value = String(ma);
             }
             if (lblEl) {
                 lblEl.innerText = ma > 0 ? formatCtxBadge(ma) : 'Aus';
             }
+            const maPresetsWrap = document.getElementById('param-max-active-presets');
+            if (maPresetsWrap) {
+                maPresetsWrap.querySelectorAll('button[data-ma-preset]').forEach(btn => {
+                    const pVal = Number(btn.dataset.maPreset || 0);
+                    if (pVal === 0) {
+                        btn.style.display = '';
+                    } else if (effectiveMax > 0) {
+                        const show = (pVal === 32768) ? (effectiveMax <= 65536 && pVal <= effectiveMax) : (pVal <= effectiveMax);
+                        btn.style.display = show ? '' : 'none';
+                    } else {
+                        btn.style.display = pVal >= 65536 ? '' : 'none';
+                    }
+                });
+            }
         }
 
         function applyActiveModelMaxContext() {
-            const info = getDetectedModelContextInfo(currentSelectedModel);
-            const maxCtx = info ? Number(info.max_context_length || info.loaded_context_length || 0) : 0;
-            if (maxCtx > 0) {
-                updateParam('ctx', maxCtx);
-                showButterbarNotice(`✔ Context Window auf Modell-Maximum gesetzt: ${formatCtxBadge(maxCtx)} (${maxCtx.toLocaleString()} Tokens)`);
+            const { loadedMax, modelMax, effectiveMax } = getEffectiveInferenceContextLimits(currentSelectedModel);
+            if (effectiveMax > 0) {
+                updateParam('ctx', effectiveMax);
+                const extra = (loadedMax > 0 && modelMax > 0 && loadedMax !== modelMax)
+                    ? ` (geladenes Inferenz-Limit; Modell-Max: ${formatCtxBadge(modelMax)})`
+                    : '';
+                showButterbarNotice(`✔ Context Window auf Inferenz-Limit gesetzt: ${formatCtxBadge(effectiveMax)} (${effectiveMax.toLocaleString()} Tokens)${extra}`);
             } else {
                 const sliderMax = Number(document.getElementById('param-input-ctx')?.max || 1048576);
                 updateParam('ctx', sliderMax);
-                showButterbarNotice(`⚡ Kein explizites Modell-Maximum gemeldet — auf ${formatCtxBadge(sliderMax)} gesetzt`);
+                showButterbarNotice(`⚡ Kein explizites Inferenz-Limit gemeldet — auf ${formatCtxBadge(sliderMax)} gesetzt`);
             }
         }
 
@@ -3458,7 +3579,11 @@
                 if (lbl) lbl.innerText = Number(val).toFixed(2);
                 saveConfigField(targetKey, String(val));
             } else if (param === 'ctx') {
-                const parsed = Math.max(1024, Math.round(Number(val) || 32768));
+                const { effectiveMax } = getEffectiveInferenceContextLimits(currentSelectedModel);
+                let parsed = Math.max(1024, Math.round(Number(val) || 32768));
+                if (effectiveMax > 0 && parsed > effectiveMax) {
+                    parsed = effectiveMax;
+                }
                 const cfg = window.__configCache || {};
                 const syncRaw = cfg['agent.max_tokens_sync_context'];
                 const isMaxSynced = syncRaw === undefined ? true : (syncRaw !== 'false' && syncRaw !== false && syncRaw !== '0');
@@ -3470,7 +3595,11 @@
                 }
                 syncContextControlsUi(parsed);
             } else if (param === 'max_tokens') {
-                const parsed = Math.max(256, Math.round(Number(val) || 32768));
+                const { effectiveMax } = getEffectiveInferenceContextLimits(currentSelectedModel);
+                let parsed = Math.max(256, Math.round(Number(val) || 32768));
+                if (effectiveMax > 0 && parsed > effectiveMax) {
+                    parsed = effectiveMax;
+                }
                 saveConfigField('agent.max_tokens_sync_context', 'false', { silent: true });
                 saveConfigField('agent.max_tokens', String(parsed));
                 syncContextControlsUi();
@@ -3478,7 +3607,11 @@
                 const boolVal = val === true || val === 'true';
                 saveConfigField('display.group_tool_calls', boolVal);
             } else if (param === 'max_active_tokens') {
-                const parsed = Math.max(0, Math.round(Number(val) || 0));
+                const { effectiveMax } = getEffectiveInferenceContextLimits(currentSelectedModel);
+                let parsed = Math.max(0, Math.round(Number(val) || 0));
+                if (effectiveMax > 0 && parsed > effectiveMax) {
+                    parsed = effectiveMax;
+                }
                 syncMaxActiveControlsUi(parsed);
                 saveConfigField('compression.max_active_tokens', String(parsed));
             } else if (param === 'kv_slots') {

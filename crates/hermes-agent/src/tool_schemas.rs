@@ -704,6 +704,77 @@ impl AgentLoop {
                     }
                 }
             }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "markdown_doc_write",
+                    "description": "Dokumentiert größere Arbeitsschritte, Analysen, Pläne, Entscheidungen und Fortschritts-Checklisten strukturiert als Markdown (.md). Schreibt automatisch in das beschreibbare Projekt-/Arbeitsverzeichnis (bei Programmierung unter `.hermes-docs/` bzw. relativem `.md`-Pfad), ansonsten in einen schreibbaren Immer-Mount (`/shared`) oder isoliert nach `/sandbox/.hermes-docs/`. Schützt System-/Instruktionsdateien (AGENTS.md/CLAUDE.md/SOUL.md).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "kind": {
+                                "type": "string",
+                                "enum": ["plan", "analysis", "progress", "handoff", "debug", "note"],
+                                "description": "Dokumenttyp: plan (Umsetzungsplan), analysis (Analyse/Erkenntnisse), progress (Fortschritts-Log/Checkliste), handoff (Übergabe-Protokoll für nächste Session/Subagent), debug (Fehlerdiagnose, verworfene Sackgassen & Fixes für spätere Fehlersuche), note (Architektur-Notiz)."
+                            },
+                            "title": {
+                                "type": "string",
+                                "description": "Kurzer, klarer Titel (wird auch als Dateiname genutzt, falls `path` leer ist)."
+                            },
+                            "content": {
+                                "type": "string",
+                                "description": "Markdown-Inhalt mit nachvollziehbarem Stand, Checklisten (`- [x]` / `- [ ]`), Erkenntnissen und nächsten Schritten."
+                            },
+                            "mode": {
+                                "type": "string",
+                                "enum": ["overwrite", "append"],
+                                "description": "overwrite (Standard: vollständigen aktuellen Stand schreiben) oder append (zeitgestempelten Fortschrittsabschnitt anhängen)."
+                            },
+                            "path": {
+                                "type": "string",
+                                "description": "Optionaler relativer `.md`-Pfad innerhalb des Zielordners (Standard: `.hermes-docs/<kind>-<slug>.md`)."
+                            },
+                            "scope": {
+                                "type": "string",
+                                "enum": ["auto", "project", "shared", "sandbox"],
+                                "description": "Zielbereich: auto (Standard: Projektordner wenn schreibbar, sonst RW /shared, sonst /sandbox)."
+                            }
+                        },
+                        "required": ["title", "content"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "folder_memory",
+                    "description": "Verwaltet das ordner-/projektspezifische Gedächtnis (`FOLDER_MEMORY.md`) für Detailwissen, das zu spezifisch für das globale `MEMORY.md` ist, aber beim Wiedereinstieg in einer neuen Session entscheidend hilft (Architektur, Dateipfade, Build-/Test-Besonderheiten, gelöste Bugs, aktueller Stand). Aktionen: `read` (liest Projekt + /shared + /sandbox), `upsert` (aktualisiert/erstellt benannten Abschnitt), `append` (hängt Eintrag an Abschnitt an), `list` (listet vorhandene FOLDER_MEMORY.md-Orte).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": ["read", "upsert", "append", "list"],
+                                "description": "Aktion auf FOLDER_MEMORY.md (Standard: read)."
+                            },
+                            "section": {
+                                "type": "string",
+                                "description": "Abschnittsüberschrift für `upsert`/`append` (z. B. 'Architektur & Einstiegspunkte', 'Konventionen & Fallstricke', 'Aktueller Stand & Nächste Schritte', 'Wichtige Entscheidungen')."
+                            },
+                            "content": {
+                                "type": "string",
+                                "description": "Markdown-Inhalt für `upsert` oder `append` (prägnant, faktenbasiert, direkt nutzbar für den Wiedereinstieg)."
+                            },
+                            "scope": {
+                                "type": "string",
+                                "enum": ["auto", "project", "shared", "sandbox"],
+                                "description": "Zielbereich zum Schreiben: auto (Standard: Projektordner wenn schreibbar, sonst RW /shared, sonst /sandbox)."
+                            }
+                        },
+                        "required": ["action"]
+                    }
+                }
+            }),
         ];
         // ── WP-1.4: Kanban tool suite — Upstream-format schemas (upstream canonical names) ──
         for s in hermes_tools::all_kanban_tool_schemas() {
@@ -733,6 +804,9 @@ impl AgentLoop {
                 Some("git_status") => ts_enabled("toolset.git"),
                 // Phase 1: neue Kern-Tools (config-gated, Default an)
                 Some("todo_list") => ts_enabled("toolset.todos"),
+                Some("markdown_doc_write") | Some("folder_memory") => {
+                    ts_enabled("toolset.markdown_docs")
+                }
                 Some("search_files") => ts_enabled("toolset.search"),
                 Some("patch") => ts_enabled("toolset.edit"),
                 Some("web_search") | Some("web_extract") => ts_enabled("toolset.web"),
@@ -914,6 +988,7 @@ pub fn tool_toggle_family(tool_name: &str) -> &'static str {
         "terminal_exec" => "terminal",
         "git_status" => "git",
         "todo_list" => "todos",
+        "markdown_doc_write" | "folder_memory" => "markdown_docs",
         "search_files" => "search",
         "patch" => "edit",
         "web_search" | "web_extract" => "web",

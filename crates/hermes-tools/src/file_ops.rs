@@ -16,7 +16,7 @@ pub fn write_file_no_symlink(
 ) -> std::io::Result<()> {
     use std::io::Write;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
+        if crate::guardrails::GuardrailConfig::is_symlink_or_reparse_meta(&meta) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "Schreibzugriff auf Symlink/Junction blockiert",
@@ -56,7 +56,7 @@ pub fn write_file_no_symlink(
 /// (`O_NOFOLLOW` auf Unix + `symlink_metadata`-Prüfung + Handle-Regular-File-Check).
 pub fn open_file_read_no_symlink(path: &Path) -> std::io::Result<std::fs::File> {
     let meta = std::fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() {
+    if crate::guardrails::GuardrailConfig::is_symlink_or_reparse_meta(&meta) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "Lesezugriff über Symlink/Junction blockiert",
@@ -83,6 +83,141 @@ pub fn open_file_read_no_symlink(path: &Path) -> std::io::Result<std::fs::File> 
         ));
     }
     Ok(file)
+}
+
+/// v0.5.18 (Audit HIGH-3): Entfernt eine reguläre Datei unterhalb `root` anhand validierter
+/// relativer Pfadsegmente ohne Symlink-/Junction-Verfolgung (TOCTOU-arm: unter Unix per
+/// `openat(O_DIRECTORY | O_NOFOLLOW)` + `unlinkat`, unter Windows mit komponentenweiser
+/// Reparse-Point-Prüfung & kanonischem Eltern-Check).
+pub fn remove_file_under_root_no_symlink(root: &Path, rel_segments: &[&str]) -> std::io::Result<()> {
+    if rel_segments.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Relativer Dateipfad darf nicht leer sein",
+        ));
+    }
+    for &seg in rel_segments {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.contains(['/', '\\', '\0', ':', '\r', '\n'])
+            || seg.ends_with('.')
+            || seg.ends_with(' ')
+            || crate::guardrails::GuardrailConfig::is_windows_reserved_device_segment(seg)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Ungültiges Pfadsegment beim Löschen",
+            ));
+        }
+    }
+    let root_meta = std::fs::symlink_metadata(root)?;
+    if crate::guardrails::GuardrailConfig::is_symlink_or_reparse_meta(&root_meta)
+        || !root_meta.is_dir()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Root-Verzeichnis ist Symlink/Junction oder kein Ordner",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        struct OwnedFd(libc::c_int);
+        impl Drop for OwnedFd {
+            fn drop(&mut self) {
+                if self.0 >= 0 {
+                    unsafe {
+                        libc::close(self.0);
+                    }
+                }
+            }
+        }
+        let root_c = CString::new(root.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL im Root-Pfad")
+        })?;
+        let raw_root = unsafe {
+            libc::open(
+                root_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw_root < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut dir_fd = OwnedFd(raw_root);
+        let (parents, leaf_slice) = rel_segments.split_at(rel_segments.len() - 1);
+        for &seg in parents {
+            let seg_c = CString::new(seg.as_bytes()).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL im Segment")
+            })?;
+            let next_raw = unsafe {
+                libc::openat(
+                    dir_fd.0,
+                    seg_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if next_raw < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            dir_fd = OwnedFd(next_raw);
+        }
+        let leaf_c = CString::new(leaf_slice[0].as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL im Dateinamen")
+        })?;
+        // Prüfen, dass das Ziel kein Symlink/Verzeichnis ist (`fstatat(..., AT_SYMLINK_NOFOLLOW)`).
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatat(dir_fd.0, leaf_c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) }
+            != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Ziel ist keine reguläre Datei",
+            ));
+        }
+        if unsafe { libc::unlinkat(dir_fd.0, leaf_c.as_ptr(), 0) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        return Ok(());
+    }
+    #[cfg(not(unix))]
+    {
+        let root_canon = std::fs::canonicalize(root)?;
+        let mut cur = root.to_path_buf();
+        let (parents, leaf_slice) = rel_segments.split_at(rel_segments.len() - 1);
+        for &seg in parents {
+            cur.push(seg);
+            let m = std::fs::symlink_metadata(&cur)?;
+            if crate::guardrails::GuardrailConfig::is_symlink_or_reparse_meta(&m) || !m.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Zwischenordner ist Symlink/Junction",
+                ));
+            }
+        }
+        let parent_canon = std::fs::canonicalize(&cur)?;
+        if !parent_canon.starts_with(&root_canon) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Elternpfad liegt außerhalb des Root-Verzeichnisses",
+            ));
+        }
+        let target = parent_canon.join(leaf_slice[0]);
+        let meta = std::fs::symlink_metadata(&target)?;
+        if crate::guardrails::GuardrailConfig::is_symlink_or_reparse_meta(&meta) || !meta.is_file()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Ziel ist ein Symlink/Junction oder keine reguläre Datei",
+            ));
+        }
+        std::fs::remove_file(&target)
+    }
 }
 
 /// Verzeichnisse, die bei der Suche übersprungen werden (Build-/Abhängigkeits-Junk).

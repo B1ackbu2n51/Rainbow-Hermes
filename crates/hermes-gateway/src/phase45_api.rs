@@ -1018,10 +1018,166 @@ impl Default for SessionExportOptions {
         Self {
             format: "md".to_string(),
             include_tools: true,
-            include_reasoning: true,
+            include_reasoning: false,
             redact: true,
         }
     }
+}
+
+/// v0.5.18 (Audit MEDIUM-2): Entfernt eingebettete `<think>...</think>`-, `<thought>...</thought>`-
+/// und `<reasoning>...</reasoning>`-Blöcke (sowie verwaiste schließende `</think>`-Präfixe aus
+/// Chat-Templates) aus dem Export-Text, wenn `include_reasoning == false` — schützt dabei
+/// Markdown-Codeblöcke (```` ``` ```` / `~~~`) und Inline-Code-Spans (`` `<think>` ``) vollständig.
+pub fn strip_inline_thinking_for_export(raw: &str) -> String {
+    const PAIRS: [(&str, &str); 3] = [
+        ("<think>", "</think>"),
+        ("<thought>", "</thought>"),
+        ("<reasoning>", "</reasoning>"),
+    ];
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    let mut at_line_start = true;
+    let mut fence: Option<(u8, usize)> = None;
+    let mut inline_ticks: usize = 0;
+
+    fn starts_with_ignore_ascii_case(haystack: &[u8], pos: usize, needle: &str) -> bool {
+        let nb = needle.as_bytes();
+        haystack
+            .get(pos..pos + nb.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(nb))
+    }
+
+    while i < len {
+        // 1. Fenced-Codeblock-Tracking am Zeilenanfang (bis zu 3 führende Leerzeichen)
+        if inline_ticks == 0 && at_line_start {
+            let mut ws = i;
+            let mut spaces = 0usize;
+            while ws < len && bytes[ws] == b' ' && spaces < 3 {
+                ws += 1;
+                spaces += 1;
+            }
+            if ws < len && (bytes[ws] == b'`' || bytes[ws] == b'~') {
+                let ch = bytes[ws];
+                let mut cnt = 0usize;
+                while ws + cnt < len && bytes[ws + cnt] == ch {
+                    cnt += 1;
+                }
+                if cnt >= 3 {
+                    let line_end = raw[i..]
+                        .find('\n')
+                        .map(|off| i + off + 1)
+                        .unwrap_or(len);
+                    match fence {
+                        None => {
+                            fence = Some((ch, cnt));
+                            out.push_str(&raw[i..line_end]);
+                            i = line_end;
+                            at_line_start = true;
+                            continue;
+                        }
+                        Some((fch, fcnt))
+                            if fch == ch
+                                && cnt >= fcnt
+                                && raw[ws + cnt..line_end].trim().is_empty() =>
+                        {
+                            fence = None;
+                            out.push_str(&raw[i..line_end]);
+                            i = line_end;
+                            at_line_start = true;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // Innerhalb eines Fenced-Codeblocks: Zeile unverändert übernehmen
+        if fence.is_some() {
+            let line_end = raw[i..]
+                .find('\n')
+                .map(|off| i + off + 1)
+                .unwrap_or(len);
+            out.push_str(&raw[i..line_end]);
+            i = line_end;
+            at_line_start = true;
+            continue;
+        }
+
+        // 2. Inline-Backtick-Spans schützen (`` `<think>` ``)
+        if bytes[i] == b'`' {
+            let mut cnt = 0usize;
+            while i + cnt < len && bytes[i + cnt] == b'`' {
+                cnt += 1;
+            }
+            if inline_ticks == 0 {
+                inline_ticks = cnt;
+            } else if cnt == inline_ticks {
+                inline_ticks = 0;
+            }
+            out.push_str(&raw[i..i + cnt]);
+            i += cnt;
+            at_line_start = false;
+            continue;
+        }
+
+        if inline_ticks == 0 && bytes[i] == b'<' {
+            // 3a. Reguläre `<think>...</think>`-Blöcke
+            let mut matched_open: Option<(&str, &str)> = None;
+            for &pair in &PAIRS {
+                if starts_with_ignore_ascii_case(bytes, i, pair.0) {
+                    matched_open = Some(pair);
+                    break;
+                }
+            }
+            if let Some((open, close)) = matched_open {
+                let mut scan = i + open.len();
+                let mut found_end: Option<usize> = None;
+                while scan + close.len() <= len {
+                    if starts_with_ignore_ascii_case(bytes, scan, close) {
+                        found_end = Some(scan + close.len());
+                        break;
+                    }
+                    scan += 1;
+                }
+                if let Some(end) = found_end {
+                    i = end;
+                    at_line_start = i == 0 || bytes[i - 1] == b'\n';
+                    continue;
+                }
+                // Nicht geschlossener `<think>`-Block außerhalb von Code: Rest abschneiden
+                break;
+            }
+
+            // 3b. Verwaistes schließendes `</think>` (z. B. Chat-Template hat `<think>` implizit geöffnet)
+            let mut matched_close_len: Option<usize> = None;
+            for &(_, close) in &PAIRS {
+                if starts_with_ignore_ascii_case(bytes, i, close) {
+                    matched_close_len = Some(close.len());
+                    break;
+                }
+            }
+            if let Some(clen) = matched_close_len {
+                out.clear();
+                i += clen;
+                at_line_start = true;
+                continue;
+            }
+        }
+
+        // Reguläres UTF-8-Zeichen übernehmen
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        at_line_start = ch == '\n';
+        i += ch.len_utf8();
+    }
+
+    while out.contains("\n\n\n") {
+        out = out.replace("\n\n\n", "\n\n");
+    }
+    out.trim().to_string()
 }
 
 /// Strenges HTML-Escaping für den selbsttragenden HTML5-Session-Export (Zero-XSS).
@@ -1196,8 +1352,15 @@ pub fn build_session_export_filtered(
                 txt.push_str("\n-------------------\n");
             }
             if let Some(c) = m.content.as_deref().filter(|s| !s.trim().is_empty()) {
-                txt.push_str(&maybe_redact(c.trim()));
-                txt.push('\n');
+                let cleaned = if m.role == hermes_types::Role::Assistant && !opts.include_reasoning {
+                    strip_inline_thinking_for_export(c)
+                } else {
+                    c.trim().to_string()
+                };
+                if !cleaned.is_empty() {
+                    txt.push_str(&maybe_redact(&cleaned));
+                    txt.push('\n');
+                }
             }
             if m.role == hermes_types::Role::Assistant
                 && opts.include_tools
@@ -1264,7 +1427,14 @@ pub fn build_session_export_filtered(
                 ));
             }
             if let Some(c) = m.content.as_deref().filter(|s| !s.trim().is_empty()) {
-                rtf.push_str(&format!("{}\\par\n", escape_rtf(&maybe_redact(c.trim()))));
+                let cleaned = if m.role == hermes_types::Role::Assistant && !opts.include_reasoning {
+                    strip_inline_thinking_for_export(c)
+                } else {
+                    c.trim().to_string()
+                };
+                if !cleaned.is_empty() {
+                    rtf.push_str(&format!("{}\\par\n", escape_rtf(&maybe_redact(&cleaned))));
+                }
             }
             if let Some(mt) = metas.get(row_id)
                 && let Some(ref model_name) = mt.model
@@ -1293,7 +1463,15 @@ pub fn build_session_export_filtered(
             .filter(|(_, m)| opts.include_tools || m.role != hermes_types::Role::Tool)
             .map(|(row_id, m)| {
                 let meta = metas.get(row_id);
-                let content = m.content.as_deref().map(maybe_redact);
+                let content = m.content.as_deref().map(|raw| {
+                    let cleaned =
+                        if m.role == hermes_types::Role::Assistant && !opts.include_reasoning {
+                            strip_inline_thinking_for_export(raw)
+                        } else {
+                            raw.to_string()
+                        };
+                    maybe_redact(&cleaned)
+                });
                 let reasoning = if opts.include_reasoning {
                     m.reasoning.as_deref().map(maybe_redact)
                 } else {
@@ -1450,8 +1628,15 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
                         ));
                     }
                     if let Some(c) = m.content.as_deref().filter(|s| !s.trim().is_empty()) {
-                        let safe_c = escape_html(&maybe_redact(c.trim()));
-                        html.push_str(&format!("<div class=\"content\">{safe_c}</div>\n"));
+                        let cleaned = if !opts.include_reasoning {
+                            strip_inline_thinking_for_export(c)
+                        } else {
+                            c.trim().to_string()
+                        };
+                        if !cleaned.is_empty() {
+                            let safe_c = escape_html(&maybe_redact(&cleaned));
+                            html.push_str(&format!("<div class=\"content\">{safe_c}</div>\n"));
+                        }
                     }
                     if opts.include_tools
                         && let Some(tcs) = &m.tool_calls
@@ -1551,8 +1736,15 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
                     md.push_str("\n\n</details>\n\n");
                 }
                 if let Some(c) = m.content.as_deref().filter(|s| !s.trim().is_empty()) {
-                    md.push_str(&maybe_redact(c.trim()));
-                    md.push_str("\n\n");
+                    let cleaned = if !opts.include_reasoning {
+                        strip_inline_thinking_for_export(c)
+                    } else {
+                        c.trim().to_string()
+                    };
+                    if !cleaned.is_empty() {
+                        md.push_str(&maybe_redact(&cleaned));
+                        md.push_str("\n\n");
+                    }
                 }
                 if opts.include_tools
                     && let Some(tcs) = &m.tool_calls
@@ -1604,7 +1796,7 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
     }))
 }
 
-/// GET /api/sessions/{id}/export?format=md|markdown|json|html|txt|rtf&message_id=<rowid>&include_tools=true&include_reasoning=true&redact=true
+/// GET /api/sessions/{id}/export?format=md|markdown|json|html|txt|rtf&message_id=<rowid>&include_tools=true&include_reasoning=false&redact=true
 pub async fn sessions_export_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1613,7 +1805,7 @@ pub async fn sessions_export_handler(
     let opts = SessionExportOptions {
         format: q.format.unwrap_or_else(|| "md".to_string()),
         include_tools: q.include_tools.unwrap_or(true),
-        include_reasoning: q.include_reasoning.unwrap_or(true),
+        include_reasoning: q.include_reasoning.unwrap_or(false),
         redact: q.redact.unwrap_or(true),
     };
     let db = state.db.current();
@@ -1724,7 +1916,7 @@ pub async fn sessions_export_save_handler(
     let opts = SessionExportOptions {
         format: fmt.clone(),
         include_tools: q.include_tools.unwrap_or(true),
-        include_reasoning: q.include_reasoning.unwrap_or(true),
+        include_reasoning: q.include_reasoning.unwrap_or(false),
         redact: q.redact.unwrap_or(true),
     };
     let db = state.db.current();
@@ -2625,5 +2817,68 @@ mod tests {
             assert!(!body.contains("Bitte fasse zusammen"), "must export only target message in {fmt}");
             assert!(!body.contains("sk-ant-api03-secret"), "must redact secret in {fmt}");
         }
+    }
+
+    #[test]
+    fn v0518_export_defaults_to_without_thinking_and_strips_inline_think_blocks() {
+        assert!(!SessionExportOptions::default().include_reasoning);
+
+        let db = hermes_state::StateDb::open_in_memory().unwrap();
+        db.create_session("exp_think_1", "desktop", Some("qwen4")).unwrap();
+        let msg = hermes_types::Message {
+            id: "a-think".into(),
+            role: hermes_types::Role::Assistant,
+            content: Some("<think>Geheime Zwischenüberlegung</think>\n\nHier ist die klare Antwort.\n\n<thought>Noch ein Gedanke</thought>Fertig.".into()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            reasoning: Some("Separates Reasoning-Feld".into()),
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        };
+        let r1 = db.append_message("exp_think_1", &msg).unwrap();
+
+        // Default (include_reasoning: false) omits both `reasoning` field and inline `<think>`/`<thought>` across all 5 formats
+        for fmt in ["md", "html", "txt", "rtf", "json"] {
+            let res = build_session_export_filtered(
+                &db,
+                "exp_think_1",
+                &SessionExportOptions {
+                    format: fmt.to_string(),
+                    ..Default::default()
+                },
+                Some(r1),
+            )
+            .expect("export without thinking must succeed");
+            let body = res["content"].as_str().unwrap_or("");
+            assert!(body.contains("Hier ist die klare Antwort."), "missing answer in {fmt}: {body}");
+            assert!(!body.contains("Separates Reasoning-Feld"), "reasoning leaked in {fmt}: {body}");
+            assert!(!body.contains("Geheime Zwischenüberlegung"), "inline <think> leaked in {fmt}: {body}");
+            assert!(!body.contains("Noch ein Gedanke"), "inline <thought> leaked in {fmt}: {body}");
+        }
+
+        // Explicit opt-in (include_reasoning: true) preserves reasoning
+        let with_think = build_session_export_filtered(
+            &db,
+            "exp_think_1",
+            &SessionExportOptions {
+                format: "md".to_string(),
+                include_tools: true,
+                include_reasoning: true,
+                redact: true,
+            },
+            Some(r1),
+        )
+        .unwrap();
+        let body = with_think["content"].as_str().unwrap_or("");
+        assert!(body.contains("Separates Reasoning-Feld"));
+        assert!(body.contains("Hier ist die klare Antwort."));
+
+        // Audit MEDIUM-2: Code blocks and inline backtick spans discussing `<think>` must remain intact,
+        // while orphan closing `</think>` outside code strips leading template reasoning cleanly.
+        let code_sample = "Nutze `<think>` Tags:\n```html\n<think>beispiel im codeblock\n```\nFertig.";
+        assert_eq!(strip_inline_thinking_for_export(code_sample), code_sample);
+        let orphan_sample = "Versteckte Template-Überlegung\n</think>\nEigentliche Antwort.";
+        assert_eq!(strip_inline_thinking_for_export(orphan_sample), "Eigentliche Antwort.");
     }
 }

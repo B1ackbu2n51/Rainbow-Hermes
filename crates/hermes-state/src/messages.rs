@@ -202,7 +202,27 @@ impl StateDb {
         }
         let param_refs: Vec<&dyn rusqlite::types::ToSql> =
             params.iter().map(|p| p.as_ref()).collect();
-        Ok(conn.execute(&sql, param_refs.as_slice())?)
+        let updated = conn.execute(&sql, param_refs.as_slice())?;
+        if updated > 0 {
+            let deleted_deltas = conn
+                .execute(
+                    r#"DELETE FROM session_runtime_deltas
+                       WHERE session_id = ?1
+                         AND message_uid IN (
+                             SELECT message_uid FROM messages
+                             WHERE session_id = ?1 AND active = 0 AND message_uid IS NOT NULL
+                         )"#,
+                    params![session_id],
+                )
+                .unwrap_or(0);
+            if deleted_deltas > 0 {
+                let _ = conn.execute(
+                    "DELETE FROM session_runtime_state WHERE session_id = ?1",
+                    params![session_id],
+                );
+            }
+        }
+        Ok(updated)
     }
 
     /// Phase 2.1: Aktualisiert den Content einer Nachricht an Ort und Stelle (Compaction-Summary-Update).
@@ -342,10 +362,26 @@ impl StateDb {
             params![checkpoint_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        Ok(conn.execute(
+        let updated = conn.execute(
             "UPDATE messages SET active = 0 WHERE session_id = ?1 AND id > ?2 AND active = 1",
             params![session_id, last_rowid],
-        )?)
+        )?;
+        if updated > 0 {
+            let _ = conn.execute(
+                r#"DELETE FROM session_runtime_deltas
+                   WHERE session_id = ?1
+                     AND message_uid IN (
+                         SELECT message_uid FROM messages
+                         WHERE session_id = ?1 AND active = 0 AND message_uid IS NOT NULL
+                     )"#,
+                params![session_id],
+            );
+            let _ = conn.execute(
+                "DELETE FROM session_runtime_state WHERE session_id = ?1",
+                params![session_id],
+            );
+        }
+        Ok(updated)
     }
 
     /// Phase 2.3: Rewind auf den N-ten neuesten User-Turn (N=1 → letzter User-Turn bleibt erhalten).
@@ -363,10 +399,26 @@ impl StateDb {
             Some(id) => id,
             None => return Ok(0), // nichts zu rewinden
         };
-        Ok(conn.execute(
+        let updated = conn.execute(
             "UPDATE messages SET active = 0 WHERE session_id = ?1 AND id > ?2 AND active = 1",
             params![session_id, target_rowid],
-        )?)
+        )?;
+        if updated > 0 {
+            let _ = conn.execute(
+                r#"DELETE FROM session_runtime_deltas
+                   WHERE session_id = ?1
+                     AND message_uid IN (
+                         SELECT message_uid FROM messages
+                         WHERE session_id = ?1 AND active = 0 AND message_uid IS NOT NULL
+                     )"#,
+                params![session_id],
+            );
+            let _ = conn.execute(
+                "DELETE FROM session_runtime_state WHERE session_id = ?1",
+                params![session_id],
+            );
+        }
+        Ok(updated)
     }
 
     /// WP-6.3: Checkpoint-GC — entfernt alle Checkpoints (aller Sessions), deren
@@ -682,6 +734,7 @@ impl StateDb {
             prompt_tokens: Option<i64>,
             completion_tokens: Option<i64>,
             tps: Option<f64>,
+            source_uid: Option<String>,
         }
 
         let conn = self.conn.lock();
@@ -799,13 +852,14 @@ impl StateDb {
                     prompt_tokens: r.get(10)?,
                     completion_tokens: r.get(11)?,
                     tps: r.get(12)?,
+                    source_uid: r.get(13)?,
                 })
             };
             let mut collected = Vec::new();
             if let Some(max_id) = up_to_message_id {
                 let mut stmt = tx.prepare(
                     r#"SELECT role, content, reasoning, tool_call_id, tool_calls, tool_name, attachments, timestamp,
-                              token_count, model, prompt_tokens, completion_tokens, tps
+                              token_count, model, prompt_tokens, completion_tokens, tps, message_uid
                        FROM messages
                        WHERE session_id = ?1 AND active = 1 AND id <= ?2
                        ORDER BY id ASC"#,
@@ -817,7 +871,7 @@ impl StateDb {
             } else {
                 let mut stmt = tx.prepare(
                     r#"SELECT role, content, reasoning, tool_call_id, tool_calls, tool_name, attachments, timestamp,
-                              token_count, model, prompt_tokens, completion_tokens, tps
+                              token_count, model, prompt_tokens, completion_tokens, tps, message_uid
                        FROM messages
                        WHERE session_id = ?1 AND active = 1
                        ORDER BY id ASC"#,
@@ -830,6 +884,34 @@ impl StateDb {
             collected
         };
 
+        // v0.5.18 (Audit MEDIUM-5): Übernimmt persisted `[RUNTIME-UPDATE]`-Deltas (mit remappter
+        // `message_uid`) sowie bei vollständigem Fork auch den `session_runtime_state`-Snapshot,
+        // damit Fork/Branch denselben byte-identischen KV-Cache-Präfix behalten.
+        let src_deltas: std::collections::HashMap<String, (String, f64)> = {
+            let mut map = std::collections::HashMap::new();
+            if let Ok(mut stmt) = tx.prepare(
+                "SELECT message_uid, delta_text, created_at FROM session_runtime_deltas WHERE session_id = ?1",
+            ) && let Ok(iter) = stmt.query_map(params![source_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, f64>(2)?,
+                ))
+            }) {
+                for (uid, text, ts) in iter.flatten() {
+                    map.insert(uid, (text, ts));
+                }
+            }
+            map
+        };
+        if up_to_message_id.is_none() {
+            tx.execute(
+                r#"INSERT OR REPLACE INTO session_runtime_state (session_id, snapshot_json, updated_at)
+                   SELECT ?2, snapshot_json, updated_at FROM session_runtime_state WHERE session_id = ?1"#,
+                params![source_id, new_id],
+            )?;
+        }
+
         let mut total_tool_calls: i64 = 0;
         {
             let mut insert_stmt = tx.prepare(
@@ -838,6 +920,10 @@ impl StateDb {
                        attachments, timestamp, message_uid, token_count, model, prompt_tokens,
                        completion_tokens, tps
                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"#,
+            )?;
+            let mut delta_stmt = tx.prepare(
+                r#"INSERT OR REPLACE INTO session_runtime_deltas (session_id, message_uid, delta_text, created_at)
+                   VALUES (?1, ?2, ?3, ?4)"#,
             )?;
             for row in &rows {
                 let fresh_uid = uuid::Uuid::new_v4().to_string();
@@ -863,6 +949,11 @@ impl StateDb {
                     row.completion_tokens,
                     row.tps
                 ])?;
+                if let Some(ref src_uid) = row.source_uid
+                    && let Some((delta_text, created_at)) = src_deltas.get(src_uid)
+                {
+                    let _ = delta_stmt.execute(params![new_id, fresh_uid, delta_text, created_at]);
+                }
             }
         }
 

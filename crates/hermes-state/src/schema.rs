@@ -291,4 +291,19 @@ CREATE TABLE IF NOT EXISTS runs (
     updated_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_runs_created ON runs(created_at DESC);
+
+-- v0.5.18: Strenges Per-Session Prompt Freezing mit KV-Cache-schonenden Runtime-Deltas
+CREATE TABLE IF NOT EXISTS session_runtime_state (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    snapshot_json TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS session_runtime_deltas (
+    message_uid TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    delta_text TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_session_runtime_deltas_session ON session_runtime_deltas(session_id, created_at);
 "#;

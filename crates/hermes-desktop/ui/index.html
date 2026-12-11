@@ -103,12 +103,14 @@
                                 <input type="number" id="param-number-ctx" min="1024" max="2097152" step="1024" value="32768" data-on-change="updateParam('ctx', this.value)" style="width:78px; padding:0.15rem 0.3rem; font-size:0.72rem; background:var(--bg-input); color:var(--text-primary); border:1px solid var(--border); border-radius:6px; font-family:monospace;" title="Exaktes Context Window in Tokens" data-i18n-title="param_context_exact_tip">
                             </div>
                             <div id="param-ctx-presets" style="display:flex; flex-wrap:wrap; gap:0.25rem;">
-                                <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.66rem;" data-on-click="updateParam('ctx', 32768)">32k</button>
-                                <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.66rem;" data-on-click="updateParam('ctx', 65536)">64k</button>
-                                <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.66rem;" data-on-click="updateParam('ctx', 131072)">128k</button>
-                                <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.66rem;" data-on-click="updateParam('ctx', 262144)">256k</button>
-                                <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.66rem;" data-on-click="updateParam('ctx', 524288)">512k</button>
-                                <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.66rem;" data-on-click="updateParam('ctx', 1048576)">1M</button>
+                                <button type="button" class="btn-outline" data-ctx-preset="8192" style="padding:1px 6px; font-size:0.66rem; display:none;" data-on-click="updateParam('ctx', 8192)">8k</button>
+                                <button type="button" class="btn-outline" data-ctx-preset="16384" style="padding:1px 6px; font-size:0.66rem; display:none;" data-on-click="updateParam('ctx', 16384)">16k</button>
+                                <button type="button" class="btn-outline" data-ctx-preset="32768" style="padding:1px 6px; font-size:0.66rem;" data-on-click="updateParam('ctx', 32768)">32k</button>
+                                <button type="button" class="btn-outline" data-ctx-preset="65536" style="padding:1px 6px; font-size:0.66rem;" data-on-click="updateParam('ctx', 65536)">64k</button>
+                                <button type="button" class="btn-outline" data-ctx-preset="131072" style="padding:1px 6px; font-size:0.66rem;" data-on-click="updateParam('ctx', 131072)">128k</button>
+                                <button type="button" class="btn-outline" data-ctx-preset="262144" style="padding:1px 6px; font-size:0.66rem;" data-on-click="updateParam('ctx', 262144)">256k</button>
+                                <button type="button" class="btn-outline" data-ctx-preset="524288" style="padding:1px 6px; font-size:0.66rem;" data-on-click="updateParam('ctx', 524288)">512k</button>
+                                <button type="button" class="btn-outline" data-ctx-preset="1048576" style="padding:1px 6px; font-size:0.66rem;" data-on-click="updateParam('ctx', 1048576)">1M</button>
                                 <button type="button" class="btn-outline" id="btn-ctx-model-max" style="padding:1px 6px; font-size:0.66rem; border-color:var(--accent); color:var(--accent);" data-on-click="applyActiveModelMaxContext()" title="Maximales Context Window des aktuellen Modells übernehmen" data-i18n="param_model_max_btn" data-i18n-title="param_model_max_tip">⚡ Modell-Max</button>
                             </div>
                         </div>
@@ -152,12 +154,13 @@
                                     <input type="number" id="param-number-max-active" min="0" max="2097152" step="8192" value="0" data-on-change="updateParam('max_active_tokens', this.value)" style="width:78px; padding:0.12rem 0.3rem; font-size:0.7rem; background:var(--bg-input); color:var(--text-primary); border:1px solid var(--border); border-radius:6px; font-family:monospace;">
                                 </div>
                                 <div id="param-max-active-presets" style="display:flex; flex-wrap:wrap; gap:0.22rem;">
-                                    <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.64rem;" data-on-click="updateParam('max_active_tokens', 0)" data-i18n="param_off">Aus</button>
-                                    <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.64rem;" data-on-click="updateParam('max_active_tokens', 65536)">64k</button>
-                                    <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.64rem;" data-on-click="updateParam('max_active_tokens', 131072)">128k</button>
-                                    <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.64rem;" data-on-click="updateParam('max_active_tokens', 262144)">256k</button>
-                                    <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.64rem;" data-on-click="updateParam('max_active_tokens', 524288)">512k</button>
-                                    <button type="button" class="btn-outline" style="padding:1px 6px; font-size:0.64rem;" data-on-click="updateParam('max_active_tokens', 1048576)">1M</button>
+                                    <button type="button" class="btn-outline" data-ma-preset="0" style="padding:1px 6px; font-size:0.64rem;" data-on-click="updateParam('max_active_tokens', 0)" data-i18n="param_off">Aus</button>
+                                    <button type="button" class="btn-outline" data-ma-preset="32768" style="padding:1px 6px; font-size:0.64rem; display:none;" data-on-click="updateParam('max_active_tokens', 32768)">32k</button>
+                                    <button type="button" class="btn-outline" data-ma-preset="65536" style="padding:1px 6px; font-size:0.64rem;" data-on-click="updateParam('max_active_tokens', 65536)">64k</button>
+                                    <button type="button" class="btn-outline" data-ma-preset="131072" style="padding:1px 6px; font-size:0.64rem;" data-on-click="updateParam('max_active_tokens', 131072)">128k</button>
+                                    <button type="button" class="btn-outline" data-ma-preset="262144" style="padding:1px 6px; font-size:0.64rem;" data-on-click="updateParam('max_active_tokens', 262144)">256k</button>
+                                    <button type="button" class="btn-outline" data-ma-preset="524288" style="padding:1px 6px; font-size:0.64rem;" data-on-click="updateParam('max_active_tokens', 524288)">512k</button>
+                                    <button type="button" class="btn-outline" data-ma-preset="1048576" style="padding:1px 6px; font-size:0.64rem;" data-on-click="updateParam('max_active_tokens', 1048576)">1M</button>
                                 </div>
                             </div>
                             <div style="display:flex; justify-content:space-between; align-items:center; gap:0.4rem; font-size:0.72rem;">
@@ -337,6 +340,10 @@
                             <div class="chat-export-wrap" id="btn-chat-export">
                                 <button type="button" class="chat-tab-add chat-hdr-action-btn" id="chat-export-btn" data-on-click="toggleChatExportMenu(event)" title="Aktiven Chat exportieren (Markdown, HTML, Text, Word/RTF, JSON)"><span>📥</span><span class="chat-hdr-action-label">Export</span><span style="font-size:0.58rem; opacity:0.8;">▼</span></button>
                                 <div class="dropdown-menu chat-export-menu" id="chat-export-menu">
+                                    <label id="cexp-thinking-row" style="display:none; align-items:center; gap:0.45rem; padding:0.35rem 0.6rem; font-size:0.73rem; color:var(--text-secondary); border-bottom:1px solid var(--border); cursor:pointer;" data-on-click="event.stopPropagation()">
+                                        <input type="checkbox" id="cexp-include-thinking">
+                                        <span>🧠 Thinking einschließen</span>
+                                    </label>
                                     <div class="dropdown-item" id="cexp-md" data-on-click="exportActiveSession('md'); closeChatExportMenu();">📄 Markdown (.md)</div>
                                     <div class="dropdown-item" id="cexp-html" data-on-click="exportActiveSession('html'); closeChatExportMenu();">🌐 HTML (.html)</div>
                                     <div class="dropdown-item" id="cexp-txt" data-on-click="exportActiveSession('txt'); closeChatExportMenu();">📝 Text (.txt)</div>
@@ -424,11 +431,12 @@
                                     </div>
                                 </div>
                                 <div class="composer-reasoning-wrap" style="position:relative;">
-                                    <div class="dropdown-menu composer-reasoning-menu" id="composer-live-menu" style="min-width:295px;" data-on-click="event.stopPropagation()">
+                                    <div class="dropdown-menu composer-reasoning-menu" id="composer-live-menu" style="min-width:315px;" data-on-click="event.stopPropagation()">
                                         <div style="padding:0.3rem 0.6rem; font-size:0.68rem; font-weight:700; color:#f87171; text-transform:uppercase; display:flex; align-items:center; justify-content:space-between; gap:0.5rem;">
                                             <span data-i18n="chat_live_menu_title">Ausführungsort (Sandbox / Live-PC)</span>
                                             <span id="live-menu-status-badge" style="font-size:0.65rem; font-weight:600; color:#34d399; text-transform:none;" data-i18n="chat_live_badge_sandbox">🛡️ Sandbox</span>
                                         </div>
+                                        <div id="live-menu-sandbox-diag" style="padding:0.45rem 0.6rem; border-top:1px solid rgba(255,255,255,0.08); border-bottom:1px solid rgba(255,255,255,0.08); font-size:0.71rem; display:flex; flex-direction:column; gap:0.32rem;"></div>
                                         <div class="dropdown-item" data-on-click="toggleSessionLiveRequests()" title="Erlaubt dem Agenten, ohne aktiven Lease einzelne 1-Shot Live-PC-Befehle vorzuschlagen (mit roter Einmal-Freigabe).">
                                             <span data-i18n="chat_live_ask_each">🎯 1-Shot Live-PC-Anfragen erlauben (ohne Lease)</span>
                                             <span id="live-menu-req-state" style="font-weight:700;" data-i18n="param_off">Aus</span>
@@ -748,6 +756,7 @@
                             <div class="nav-item" data-on-click="switchArtTab('images')" id="arttab-images">🖼️ <span data-i18n="art_images">Bilder &amp; Grafiken</span></div>
                             <div class="nav-item" data-on-click="switchArtTab('documents')" id="arttab-documents">📄 <span data-i18n="art_documents">Dokumente (PDF)</span></div>
                             <div class="nav-item" data-on-click="switchArtTab('links')" id="arttab-links">🔗 <span data-i18n="art_links">Links &amp; URLs</span></div>
+                            <div class="nav-item" data-on-click="switchArtTab('sandbox')" id="arttab-sandbox" style="margin-top:0.35rem; border-top:1px solid var(--border); padding-top:0.55rem;">🧪 <span data-i18n="art_sandbox">Sandbox-Dateien</span></div>
                         </div>
                         <div class="split-body" id="artifacts-body"></div>
                     </div>
@@ -1532,6 +1541,10 @@
         <div class="dropdown-item" id="mctx-copy-sel" data-ctx-action="copy-selection" style="display:none;" data-on-click="ctxMenuAction('copy-selection')">✂️ Auswahl kopieren</div>
         <div class="dropdown-item" id="mctx-copy" data-on-click="ctxMenuAction('copy')">📋 Nachricht kopieren</div>
         <div class="session-ctx-sep"></div>
+        <label id="mctx-thinking-row" style="display:none; align-items:center; gap:0.45rem; padding:0.32rem 0.65rem; font-size:0.73rem; color:var(--text-secondary); cursor:pointer;" data-on-click="event.stopPropagation()">
+            <input type="checkbox" id="mctx-include-thinking">
+            <span>🧠 Thinking einschließen</span>
+        </label>
         <div class="dropdown-item" id="mctx-export-md" data-on-click="ctxMenuAction('export-md')">📄 Export: Markdown (.md)</div>
         <div class="dropdown-item" id="mctx-export-html" data-on-click="ctxMenuAction('export-html')">🌐 Export: HTML (.html)</div>
         <div class="dropdown-item" id="mctx-export-txt" data-on-click="ctxMenuAction('export-txt')">📝 Export: Text (.txt)</div>

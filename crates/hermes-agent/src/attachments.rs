@@ -434,6 +434,19 @@ pub(crate) fn push_history_message_with_mode(
     use_native_images: bool,
     include_reasoning: bool,
 ) {
+    push_history_message_with_delta(api_messages, msg, use_native_images, include_reasoning, None);
+}
+
+/// v0.5.18: Identisch zu `push_history_message_with_mode`, hängt bei `Role::User` optional ein
+/// persistiertes `[RUNTIME-UPDATE]`-Delta an, sodass `api_messages[0]` eingefroren bleibt und
+/// vorherige Turns über alle Folge-Turns 100 % byte-identisch im KV-Cache verbleiben.
+pub(crate) fn push_history_message_with_delta(
+    api_messages: &mut Vec<Value>,
+    msg: &Message,
+    use_native_images: bool,
+    include_reasoning: bool,
+    runtime_delta: Option<&str>,
+) {
     if msg.role == Role::System {
         let text = msg.content.as_deref().unwrap_or("").trim();
         if !text.is_empty() {
@@ -576,6 +589,23 @@ pub(crate) fn push_history_message_with_mode(
     } else {
         Value::String(text)
     };
+    let mut content_val = content_val;
+    if msg.role == Role::User
+        && let Some(delta) = runtime_delta.map(str::trim).filter(|s| !s.is_empty())
+    {
+        match &mut content_val {
+            Value::String(s) => {
+                if !s.is_empty() {
+                    s.push_str("\n\n");
+                }
+                s.push_str(delta);
+            }
+            Value::Array(arr) => {
+                arr.push(json!({ "type": "text", "text": delta }));
+            }
+            _ => {}
+        }
+    }
     let mut m = json!({
         "role": role_str,
         "content": content_val

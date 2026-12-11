@@ -924,6 +924,9 @@ pub(crate) enum SessionsAction {
         /// Secret-Redaction deaktivieren (Standard: aktiv)
         #[arg(long)]
         no_redact: bool,
+        /// Gedankenkette / Reasoning im Export einschließen (Standard: aus)
+        #[arg(long)]
+        include_reasoning: bool,
     },
     /// Session forken oder bis zu einer Message-RowID abzweigen (funktioniert auch offline)
     Fork {
@@ -1495,6 +1498,7 @@ pub(crate) fn cmd_sessions(db: &StateDb, action: SessionsAction) -> Result<()> {
             format,
             output,
             no_redact,
+            include_reasoning,
         } => {
             if db.get_session_summary(&id)?.is_none() {
                 anyhow::bail!("Session nicht gefunden: {}", id);
@@ -1502,7 +1506,7 @@ pub(crate) fn cmd_sessions(db: &StateDb, action: SessionsAction) -> Result<()> {
             let opts = hermes_gateway::phase45_api::SessionExportOptions {
                 format,
                 include_tools: true,
-                include_reasoning: true,
+                include_reasoning,
                 redact: !no_redact,
             };
             let exported = hermes_gateway::phase45_api::build_session_export(db, &id, &opts)

@@ -9,12 +9,47 @@ use super::types::DiscoverQuery;
 use hermes_providers::InferenceProvider;
 
 impl GatewayServer {
+    async fn read_json_bounded(mut resp: reqwest::Response) -> Option<serde_json::Value> {
+        const MAX_PROBE_JSON_BYTES: usize = 4 * 1024 * 1024;
+        if let Some(len) = resp.content_length()
+            && len > MAX_PROBE_JSON_BYTES as u64
+        {
+            return None;
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if buf.len().saturating_add(chunk.len()) > MAX_PROBE_JSON_BYTES {
+                        return None;
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(_) => return None,
+            }
+        }
+        serde_json::from_slice::<serde_json::Value>(&buf).ok()
+    }
+
     pub(super) async fn fetch_json_short(client: &reqwest::Client, url: &str) -> Option<serde_json::Value> {
         let resp = client.get(url).send().await.ok()?;
         if !resp.status().is_success() {
             return None;
         }
-        resp.json::<serde_json::Value>().await.ok()
+        Self::read_json_bounded(resp).await
+    }
+
+    pub(super) async fn post_json_short(
+        client: &reqwest::Client,
+        url: &str,
+        body: &serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        let resp = client.post(url).json(body).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        Self::read_json_bounded(resp).await
     }
 
     pub(super) async fn discover_local_inference_handler(
@@ -44,20 +79,57 @@ impl GatewayServer {
         let mut servers: Vec<serde_json::Value> = Vec::with_capacity(endpoints.len());
         for ep in &endpoints {
             let root = format!("http://{}:{}", ep.host, ep.port);
+            // Audit HIGH-4: SSRF-/Link-Local-/Metadata-Prüfung (inkl. DNS) vor jedem Folge-Probe!
+            if crate::custom_endpoints::validate_probe_url_dns(&root, true)
+                .await
+                .is_err()
+            {
+                continue;
+            }
             let is_lan = ep.host != "127.0.0.1" && ep.host != "localhost";
             let parsed = if ep.provider_type == "ollama" {
                 let ps = Self::fetch_json_short(client, &format!("{}/api/ps", root)).await;
                 let tags_json = json!({
                     "models": ep.models.iter().map(|m| json!({ "name": m })).collect::<Vec<_>>()
                 });
-                crate::lm_monitor::parse_ollama_models_snapshot(ps.as_ref(), Some(&tags_json))
+                let mut p_opt =
+                    crate::lm_monitor::parse_ollama_models_snapshot(ps.as_ref(), Some(&tags_json));
+                if let Some(ref mut p) = p_opt {
+                    let mut shows = std::collections::HashMap::new();
+                    for name in p.available.iter().take(6) {
+                        if let Some(sv) = Self::post_json_short(
+                            client,
+                            &format!("{}/api/show", root),
+                            &json!({ "name": name }),
+                        )
+                        .await
+                        {
+                            shows.insert(name.clone(), sv);
+                        }
+                    }
+                    crate::lm_monitor::merge_ollama_show_contexts(p, &shows);
+                }
+                p_opt
             } else {
                 let v0 = Self::fetch_json_short(client, &format!("{}/api/v0/models", root)).await;
                 let v1 = Self::fetch_json_short(client, &format!("{}/api/v1/models", root)).await;
-                let openai_v1 = json!({
+                let live_openai_v1 =
+                    Self::fetch_json_short(client, &format!("{}/v1/models", root)).await;
+                let fallback_openai_v1 = json!({
                     "data": ep.models.iter().map(|m| json!({ "id": m })).collect::<Vec<_>>()
                 });
-                crate::lm_monitor::parse_lm_models_snapshot(v0.as_ref(), v1.as_ref(), Some(&openai_v1))
+                let openai_ref = live_openai_v1.as_ref().unwrap_or(&fallback_openai_v1);
+                let props = if v0.is_none() && v1.is_none() {
+                    Self::fetch_json_short(client, &format!("{}/props", root)).await
+                } else {
+                    None
+                };
+                crate::lm_monitor::parse_lm_models_snapshot_with_props(
+                    v0.as_ref(),
+                    v1.as_ref(),
+                    Some(openai_ref),
+                    props.as_ref(),
+                )
             };
             let (running_models, ordered_models, model_context_lengths) = match parsed {
                 Some(p) => (p.running, p.available, p.context_lengths),

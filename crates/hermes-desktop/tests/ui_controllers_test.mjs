@@ -3262,7 +3262,7 @@ function loadController(ctx, filename) {
             const u = String(url);
             fetchLog.push({ url: u, method: init.method || 'GET', body: init.body ? JSON.parse(init.body) : null });
             if (u.includes('/export?format=')) {
-                const fmt = u.split('format=')[1];
+                const fmt = u.split('format=')[1].split('&')[0];
                 return { ok: true, json: async () => ({ ok: true, content: `exported-${fmt}`, filename: `chat.${fmt}` }) };
             }
             if (u.endsWith('/fork')) {
@@ -3334,7 +3334,7 @@ function loadController(ctx, filename) {
         'application/json;charset=utf-8',
         'text/html;charset=utf-8',
     ]);
-    assert.ok(fetchLog.some((f) => f.url === '/api/sessions/sess-sidebar-7/export?format=html'));
+    assert.ok(fetchLog.some((f) => f.url === '/api/sessions/sess-sidebar-7/export?format=html&include_reasoning=false'));
     assert.deepEqual(downloadedFiles.map((d) => d.download), ['chat.md', 'chat.html', 'chat.json', 'chat.html']);
 
     await extrasCtx.sandbox.forkActiveSession('Experiment A');
@@ -4851,6 +4851,57 @@ function loadController(ctx, filename) {
     assert.match(settingsSrc, /permissions\.prompt_gatekeeper_mode/);
     assert.match(i18nSetSrc, /'permissions\.prompt_gatekeeper_mode': \{ label: 'Chat-Rückfrage-Verhalten/);
     assert.match(i18nSetSrc, /'permissions\.prompt_gatekeeper_mode': \{ label: 'Chat Confirmation Behavior/);
+}
+
+// ============================================================================
+// v0.5.18: Live Sandbox Status Pill (#1), Sandbox Artifacts Tab (#5), Export w/o Thinking (#7), Inference Context Cap (#9)
+// ============================================================================
+{
+    const ctx = createSandbox();
+    loadController(ctx, 'chat-stream.js');
+    const { HermesChatStream } = ctx.sandbox;
+
+    // #7: resolveMessageActionPayload exposes reasoning & hasReasoning (both separate field and inline <think>)
+    const p1 = HermesChatStream.resolveMessageActionPayload(
+        [{ role: 'assistant', rowId: 42, text: 'Klare Antwort', reasoning: 'Denkschritt 1' }],
+        { rowId: 42 }
+    );
+    assert.equal(p1.hasReasoning, true);
+    assert.equal(p1.reasoning, 'Denkschritt 1');
+
+    const p2 = HermesChatStream.resolveMessageActionPayload(
+        [{ role: 'assistant', rowId: 43, text: '<think>inline</think>Nur Antwort', reasoning: '' }],
+        { rowId: 43 }
+    );
+    assert.equal(p2.hasReasoning, true);
+
+    const p3 = HermesChatStream.resolveMessageActionPayload(
+        [{ role: 'assistant', rowId: 44, text: 'Direkte Antwort ohne Denkkette', reasoning: '' }],
+        { rowId: 44 }
+    );
+    assert.equal(p3.hasReasoning, false);
+
+    // #1, #5, #7, #9 static UI wiring assertions + strict zero inline on*= check
+    const htmlSrc = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+    const evSrc = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'app-events.js'), 'utf8');
+    const exSrc = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'app-extras.js'), 'utf8');
+    const compSrc = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'app-composer.js'), 'utf8');
+    const artSrc = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'artifacts-preview.js'), 'utf8');
+    const panelsSrc = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'app-panels.js'), 'utf8');
+
+    assert.match(htmlSrc, /id="live-menu-sandbox-diag"/);
+    assert.match(htmlSrc, /id="arttab-sandbox"/);
+    assert.match(htmlSrc, /id="cexp-thinking-row"/);
+    assert.match(htmlSrc, /id="mctx-thinking-row"/);
+    assert.match(evSrc, /async function refreshSandboxLiveStatus/);
+    assert.match(evSrc, /function getSandboxPillPresentation/);
+    assert.match(exSrc, /function stripInlineThinkingForExport/);
+    assert.match(exSrc, /include_reasoning=/);
+    assert.match(compSrc, /function getEffectiveInferenceContextLimits/);
+    assert.match(compSrc, /function autoSyncContextToInferenceLimit/);
+    assert.match(artSrc, /async function saveSandboxFileToArtifact/);
+    assert.match(artSrc, /function toggleSandboxDrawer/);
+    assert.match(panelsSrc, /\/api\/artifacts\/sandbox-files/);
 }
 
 console.log('ui_controllers_test.mjs: all assertions passed');

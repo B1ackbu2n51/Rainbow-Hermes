@@ -941,6 +941,26 @@ async fn execute_tool_guarded_inner(
                 } else {
                     false
                 }
+            } else if matches!(name, "markdown_doc_write" | "folder_memory") {
+                let is_mutating_fm = name == "markdown_doc_write"
+                    || !matches!(
+                        args["action"]
+                            .as_str()
+                            .unwrap_or("read")
+                            .trim()
+                            .to_ascii_lowercase()
+                            .as_str(),
+                        "read" | "list" | "get"
+                    );
+                if is_mutating_fm {
+                    let req_scope = args["scope"].as_str().unwrap_or("auto");
+                    matches!(
+                        resolve_markdown_doc_write_root(&eff_guardrails_owned, req_scope),
+                        Ok(("sandbox", _))
+                    )
+                } else {
+                    false
+                }
             } else if name == "terminal_exec" && term_backend_is_local {
                 let sb_b = hermes_tools::sandbox::SandboxBackend::from_configs(&all_configs);
                 let is_container_ns = matches!(
@@ -2385,6 +2405,23 @@ async fn execute_tool_guarded_inner(
             let output = hermes_tools::run_todo_list_file(&args, &mut file);
             (
                 "todo_list".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        // v0.5.18: Toolset `markdown_docs` ("Dokumentiere in Markdowns" & FOLDER_MEMORY.md)
+        "markdown_doc_write" => {
+            let output = run_markdown_doc_write(&args, eff_guardrails, db, session_id);
+            (
+                "markdown_doc_write".to_string(),
+                ToolExecutor::clip_tool_output(&output, max_bytes),
+            )
+        }
+
+        "folder_memory" => {
+            let output = run_folder_memory(&args, eff_guardrails, db, session_id);
+            (
+                "folder_memory".to_string(),
                 ToolExecutor::clip_tool_output(&output, max_bytes),
             )
         }
@@ -5024,6 +5061,764 @@ async fn execute_tool_guarded_inner(
         }
 
         _ => (name.to_string(), format!("Unbekanntes Tool: {}", name)),
+    }
+}
+
+// ── v0.5.18: Toolset `markdown_docs` ("Dokumentiere in Markdowns" & FOLDER_MEMORY.md) ──────
+
+const MAX_MARKDOWN_DOC_BYTES: usize = 256 * 1024;
+const MAX_FOLDER_MEMORY_READ_BYTES: usize = 32 * 1024;
+
+fn is_forbidden_markdown_doc_filename(name_lower: &str) -> bool {
+    let stem = name_lower
+        .strip_suffix(".markdown")
+        .or_else(|| name_lower.strip_suffix(".md"))
+        .unwrap_or(name_lower);
+    matches!(
+        stem,
+        "agents"
+            | "claude"
+            | "soul"
+            | "memory"
+            | "user"
+            | "skill"
+            | "gemini"
+            | "copilot-instructions"
+    ) || stem.starts_with("agents.")
+        || stem.starts_with("claude.")
+}
+
+fn is_forbidden_markdown_dir_segment(seg_lower: &str) -> bool {
+    matches!(
+        seg_lower,
+        ".hermes"
+            | ".claude"
+            | ".cursor"
+            | ".git"
+            | ".github"
+            | ".agents"
+            | ".codex"
+            | ".windsurf"
+    )
+}
+
+fn is_windows_reserved_stem(seg: &str) -> bool {
+    let stem = seg.split('.').next().unwrap_or(seg).to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn slugify_md_doc_name(raw: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            slug.push(lower);
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= 48 {
+            break;
+        }
+    }
+    let clean = slug.trim_matches('-').to_string();
+    if clean.is_empty() || is_windows_reserved_stem(&clean) {
+        "eintrag".to_string()
+    } else {
+        clean
+    }
+}
+
+fn validate_relative_markdown_path(raw: &str) -> Result<Vec<String>, String> {
+    let normalized = raw.trim().replace('\\', "/");
+    if normalized.is_empty() {
+        return Err("Pfad darf nicht leer sein.".to_string());
+    }
+    if normalized.starts_with('/')
+        || normalized.contains(':')
+        || normalized.chars().any(|c| c.is_control())
+    {
+        return Err(
+            "Nur relative `.md`-Pfade innerhalb des Zielordners sind erlaubt (kein Laufwerk/Root)."
+                .to_string(),
+        );
+    }
+    let mut segments: Vec<String> = Vec::new();
+    for raw_seg in normalized.split('/') {
+        if raw_seg.is_empty() || raw_seg == "." {
+            continue;
+        }
+        // Audit HIGH-2: Abschließende Punkte/Leerzeichen vor Trim blockieren (Windows-Normalisierung `.hermes.` -> `.hermes`).
+        if raw_seg.ends_with('.') || raw_seg.ends_with(' ') || raw_seg.starts_with(' ') {
+            return Err(format!(
+                "Ungültiges Pfadsegment (führende/abschließende Leerzeichen oder Punkte) blockiert: '{raw_seg}'"
+            ));
+        }
+        let s = raw_seg;
+        if s == ".." || is_windows_reserved_stem(s) {
+            return Err(format!("Ungültiges Pfadsegment blockiert: '{s}'"));
+        }
+        segments.push(s.to_string());
+    }
+    if segments.is_empty() {
+        return Err("Ungültiger relativer Dokumentpfad.".to_string());
+    }
+    for dir_seg in &segments[..segments.len().saturating_sub(1)] {
+        let low = dir_seg.to_ascii_lowercase();
+        if is_forbidden_markdown_dir_segment(&low) {
+            return Err(format!(
+                "Geschütztes Konfigurations-/Agent-Verzeichnis '{dir_seg}' darf nicht über markdown_doc_write beschrieben werden."
+            ));
+        }
+    }
+    let last_lower = segments
+        .last()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !(last_lower.ends_with(".md") || last_lower.ends_with(".markdown")) {
+        return Err(
+            "markdown_doc_write schreibt ausschließlich Markdown-Dateien (.md / .markdown)."
+                .to_string(),
+        );
+    }
+    if is_forbidden_markdown_doc_filename(&last_lower) {
+        return Err(format!(
+            "Geschützte Agent-Instruktions-/Global-Memory-Datei '{last_lower}' darf nicht über markdown_doc_write überschrieben werden."
+        ));
+    }
+    Ok(segments)
+}
+
+/// Wählt deterministisch den schreibbaren Ziel-Wurzelordner gemäß Guardrails & 2-Zonen-Regeln:
+/// 1. `project` (aktives Projekt-/Arbeitsverzeichnis, wenn schreibbar)
+/// 2. `shared` (optionaler Immer-Mount `/shared`, wenn `rw` und schreibbar)
+/// 3. `sandbox` (isolierter Session-Sandbox-Ordner `/sandbox`, stets schreibbar).
+pub(crate) fn resolve_markdown_doc_write_root(
+    eff_guardrails: &hermes_tools::GuardrailConfig,
+    preferred_scope: &str,
+) -> Result<(&'static str, std::path::PathBuf), String> {
+    let scope = preferred_scope.trim().to_ascii_lowercase();
+    let check_host_root = |dir: &str| -> Option<std::path::PathBuf> {
+        let trimmed = dir.trim();
+        if trimmed.is_empty() || validate_windows_unsafe_path(trimmed).is_err() {
+            return None;
+        }
+        let p = std::path::PathBuf::from(trimmed);
+        let meta = std::fs::symlink_metadata(&p).ok()?;
+        if hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&meta) || !meta.is_dir() {
+            return None;
+        }
+        let probe = p.join("FOLDER_MEMORY.md");
+        let probe_s = probe.to_string_lossy();
+        if eff_guardrails.path_blocked(&probe_s)
+            || eff_guardrails.is_path_in_attachments_area(&probe_s)
+            || eff_guardrails.is_path_in_skills_area(&probe_s)
+        {
+            return None;
+        }
+        if eff_guardrails.write_allowed_host(&probe_s).is_ok() {
+            Some(p)
+        } else {
+            None
+        }
+    };
+
+    if matches!(scope.as_str(), "" | "auto" | "project") {
+        if let Some(proj) = eff_guardrails.project_dir.as_deref()
+            && let Some(p) = check_host_root(proj)
+        {
+            return Ok(("project", p));
+        }
+        if scope == "project" {
+            return Err(
+                "Projektverzeichnis ist derzeit nicht schreibbar (Sandbox RO aktiv — aktiviere Stufe-1 Ordner-Lease oder nutze scope='auto'/'sandbox')."
+                    .to_string(),
+            );
+        }
+    }
+
+    if matches!(scope.as_str(), "" | "auto" | "shared") {
+        let am_mode = hermes_tools::guardrails::parse_always_mount_mode(
+            &eff_guardrails.always_mount_mode,
+        );
+        if am_mode == "rw"
+            && let Some(am_dir) = eff_guardrails.always_mount_dir.as_deref()
+            && let Some(p) = check_host_root(am_dir)
+        {
+            return Ok(("shared", p));
+        }
+        if scope == "shared" {
+            return Err(
+                "Kein schreibbarer Immer-Mount (`/shared` im RW-Modus) konfiguriert.".to_string(),
+            );
+        }
+    }
+
+    if let Some(sb) = eff_guardrails.session_sandbox_dir.as_deref() {
+        let trimmed = sb.trim();
+        if !trimmed.is_empty() && validate_windows_unsafe_path(trimmed).is_ok() {
+            let sb_path = std::path::PathBuf::from(trimmed);
+            if let Ok(m) = std::fs::symlink_metadata(&sb_path)
+                && (hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&m) || !m.is_dir())
+            {
+                return Err("Sandbox-Wurzelverzeichnis ist ungültig oder ein Symlink/Junction.".to_string());
+            }
+            return Ok(("sandbox", sb_path));
+        }
+    }
+    Err("Kein schreibbarer Zielordner (Projekt, RW /shared oder /sandbox) verfügbar.".to_string())
+}
+
+fn read_file_bounded_no_symlink(
+    path: &std::path::Path,
+    max_bytes: usize,
+    append_truncation_marker: bool,
+) -> Option<String> {
+    use std::io::Read;
+    let mut f = hermes_tools::file_ops::open_file_read_no_symlink(path).ok()?;
+    let mut buf = Vec::new();
+    f.by_ref().take((max_bytes + 1) as u64).read_to_end(&mut buf).ok()?;
+    let truncated = buf.len() > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes);
+    }
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if truncated && append_truncation_marker {
+        text.push_str(&format!("\n\n[… gekürzt auf {} KiB …]", max_bytes / 1024));
+    }
+    Some(text)
+}
+
+fn validate_markdown_target_under_root(
+    root: &std::path::Path,
+    scope_name: &str,
+    rel_segments: &[String],
+    eff_guardrails: &hermes_tools::GuardrailConfig,
+    allow_missing_sandbox_root: bool,
+) -> Result<std::path::PathBuf, String> {
+    if let Ok(root_meta) = std::fs::symlink_metadata(root) {
+        if hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&root_meta)
+            || !root_meta.is_dir()
+        {
+            return Err("Ziel-Wurzelordner ist ungültig oder ein Symlink/Junction.".to_string());
+        }
+    } else if !(allow_missing_sandbox_root && scope_name == "sandbox") {
+        return Err("Ziel-Wurzelordner nicht zugänglich.".to_string());
+    }
+    let mut dest = root.to_path_buf();
+    for seg in rel_segments {
+        dest.push(seg);
+        if let Ok(m) = std::fs::symlink_metadata(&dest)
+            && hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&m)
+        {
+            return Err("Symlink/Junction im Zielpfad blockiert.".to_string());
+        }
+    }
+    let dest_s = dest.to_string_lossy().into_owned();
+    validate_windows_unsafe_path(&dest_s)?;
+    let root_real = hermes_tools::GuardrailConfig::canonical_or_normalized(&root.to_string_lossy());
+    let dest_real = hermes_tools::GuardrailConfig::canonical_or_normalized(&dest_s);
+    if !hermes_tools::GuardrailConfig::path_within_root(&dest_real, &root_real)
+        || eff_guardrails.path_blocked(&dest_s)
+        || eff_guardrails.path_blocked(&dest_real)
+        || eff_guardrails.is_path_in_attachments_area(&dest_s)
+        || eff_guardrails.is_path_in_attachments_area(&dest_real)
+        || eff_guardrails.is_path_in_skills_area(&dest_s)
+        || eff_guardrails.is_path_in_skills_area(&dest_real)
+        || hermes_tools::GuardrailConfig::has_symlink_component_at_or_below(
+            &dest_s,
+            &root.to_string_lossy(),
+        )
+    {
+        return Err("Zielpfad liegt außerhalb des erlaubten Ordners oder ist gesperrt.".to_string());
+    }
+    if scope_name != "sandbox" {
+        eff_guardrails.write_allowed_host(&dest_s)?;
+    }
+    Ok(dest)
+}
+
+fn write_markdown_safe_under_root(
+    root: &std::path::Path,
+    scope_name: &str,
+    rel_segments: &[String],
+    bytes: &[u8],
+    eff_guardrails: &hermes_tools::GuardrailConfig,
+) -> Result<std::path::PathBuf, String> {
+    if bytes.len() > MAX_MARKDOWN_DOC_BYTES {
+        return Err(format!(
+            "Markdown-Dokument überschreitet das Limit von {} KiB.",
+            MAX_MARKDOWN_DOC_BYTES / 1024
+        ));
+    }
+    // Audit R2-M1: Zielpfad & Wurzelordner VOR jedem `create_dir_all` gegen Dangling-Symlinks/Junctions prüfen!
+    let _pre_dest = validate_markdown_target_under_root(
+        root,
+        scope_name,
+        rel_segments,
+        eff_guardrails,
+        true,
+    )?;
+    if scope_name == "sandbox" && std::fs::symlink_metadata(root).is_err() {
+        if let Some(sb_parent) = root.parent()
+            && hermes_tools::GuardrailConfig::has_symlink_component_at_or_below(
+                &root.to_string_lossy(),
+                &sb_parent.to_string_lossy(),
+            )
+        {
+            return Err("Symlink/Junction im Sandbox-Wurzelpfad blockiert.".to_string());
+        }
+        std::fs::create_dir_all(root)
+            .map_err(|e| format!("Sandbox-Ordner konnte nicht angelegt werden: {e}"))?;
+    }
+    let dest = validate_markdown_target_under_root(
+        root,
+        scope_name,
+        rel_segments,
+        eff_guardrails,
+        false,
+    )?;
+    let dest_s = dest.to_string_lossy().into_owned();
+    if let Some(parent) = dest.parent()
+        && !parent.exists()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Ziel-Unterordner konnte nicht angelegt werden: {e}"))?;
+    }
+    if hermes_tools::GuardrailConfig::has_symlink_component_at_or_below(
+        &dest_s,
+        &root.to_string_lossy(),
+    ) {
+        return Err("Symlink-Komponente im Zielpfad blockiert.".to_string());
+    }
+    hermes_tools::file_ops::write_file_no_symlink(&dest, bytes, false)
+        .map_err(|e| format!("Markdown-Datei konnte nicht geschrieben werden: {e}"))?;
+    Ok(dest)
+}
+
+fn run_markdown_doc_write(
+    args: &Value,
+    eff_guardrails: &hermes_tools::GuardrailConfig,
+    db: &hermes_state::StateDb,
+    session_id: &str,
+) -> String {
+    let title = args["title"].as_str().map(str::trim).unwrap_or("");
+    let content = args["content"].as_str().unwrap_or("");
+    if title.is_empty() || content.trim().is_empty() {
+        return json!({
+            "ok": false,
+            "error": "Parameter 'title' und 'content' sind erforderlich."
+        })
+        .to_string();
+    }
+    let kind = match args["kind"]
+        .as_str()
+        .unwrap_or("progress")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "plan" => "plan",
+        "analysis" => "analysis",
+        "handoff" => "handoff",
+        "debug" => "debug",
+        "note" => "note",
+        _ => "progress",
+    };
+    let mode = match args["mode"]
+        .as_str()
+        .unwrap_or("overwrite")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "append" => "append",
+        _ => "overwrite",
+    };
+    let req_scope = args["scope"].as_str().unwrap_or("auto");
+    let (scope_name, root) = match resolve_markdown_doc_write_root(eff_guardrails, req_scope) {
+        Ok(pair) => pair,
+        Err(e) => return json!({ "ok": false, "error": e }).to_string(),
+    };
+    let rel_segments = if let Some(raw_p) = args["path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match validate_relative_markdown_path(raw_p) {
+            Ok(segs) => segs,
+            Err(e) => return json!({ "ok": false, "error": e }).to_string(),
+        }
+    } else {
+        let slug = slugify_md_doc_name(title);
+        vec![".hermes-docs".to_string(), format!("{kind}-{slug}.md")]
+    };
+
+    let now_utc = chrono::Utc::now().format("%Y-%m-%d %H:%M UTC").to_string();
+    // Audit HIGH-2: Zielpfad VOR einem eventuellen Append-Read vollständig gegen Symlinks/Junctions,
+    // Containment und blocked_paths validieren.
+    let validated_dest = match validate_markdown_target_under_root(
+        &root,
+        scope_name,
+        &rel_segments,
+        eff_guardrails,
+        true,
+    ) {
+        Ok(p) => p,
+        Err(e) => return json!({ "ok": false, "error": e }).to_string(),
+    };
+    let existing = if mode == "append" {
+        read_file_bounded_no_symlink(&validated_dest, MAX_MARKDOWN_DOC_BYTES / 2, false)
+    } else {
+        None
+    };
+
+    let rendered = match existing {
+        Some(prev) if !prev.trim().is_empty() => {
+            format!(
+                "{}\n\n---\n\n## Update ({now_utc}) — {title}\n\n{}\n",
+                prev.trim_end(),
+                content.trim()
+            )
+        }
+        _ => {
+            format!(
+                "# {title}\n\n- **Typ:** `{kind}`\n- **Stand:** {now_utc}\n- **Bereich:** `{scope_name}`\n\n---\n\n{}\n",
+                content.trim()
+            )
+        }
+    };
+
+    match write_markdown_safe_under_root(
+        &root,
+        scope_name,
+        &rel_segments,
+        rendered.as_bytes(),
+        eff_guardrails,
+    ) {
+        Ok(written_path) => {
+            let rel_joined = rel_segments.join("/");
+            let display_path = if scope_name == "sandbox" {
+                format!("/sandbox/{rel_joined}")
+            } else {
+                written_path.to_string_lossy().into_owned()
+            };
+            let _ = db.record_audit_event(
+                Some(session_id),
+                "markdown_docs",
+                "written",
+                Some("markdown_doc_write"),
+                Some("mutating"),
+                &format!("scope={scope_name} kind={kind} mode={mode} path={display_path}"),
+            );
+            let note = if scope_name == "sandbox" {
+                "Gespeichert in isolierter Session-Sandbox (/sandbox). Kann über die Vorschau oder den Artefakte-Tab 'Sandbox-Dateien' ins Projekt übernommen werden."
+            } else if scope_name == "shared" {
+                "Gespeichert im beschreibbaren Immer-Mount (/shared)."
+            } else {
+                "Direkt im aktiven Projekt-/Arbeitsverzeichnis dokumentiert."
+            };
+            json!({
+                "ok": true,
+                "scope": scope_name,
+                "kind": kind,
+                "mode": mode,
+                "rel_path": rel_joined,
+                "path": display_path,
+                "bytes": rendered.len(),
+                "note": note,
+            })
+            .to_string()
+        }
+        Err(e) => json!({ "ok": false, "error": e }).to_string(),
+    }
+}
+
+/// Aktualisiert oder ergänzt einen benannten `## <section>`-Abschnitt in `FOLDER_MEMORY.md`.
+pub(crate) fn update_folder_memory_markdown(
+    existing: &str,
+    section: &str,
+    content: &str,
+    append: bool,
+    now_utc: &str,
+) -> String {
+    let sec_title = section.trim();
+    let body = content.trim();
+    let header_line = format!("## {sec_title}");
+    let base = if existing.trim().is_empty() {
+        format!(
+            "# FOLDER_MEMORY\n\n> Projektspezifisches Ordner-Gedächtnis (Agent-Doku, Übergabe-Kontext & Fehlersuche). Aktualisiert: {now_utc}\n"
+        )
+    } else {
+        existing.trim_end().to_string()
+    };
+
+    let lines: Vec<&str> = base.lines().collect();
+    let mut start_idx: Option<usize> = None;
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim().eq_ignore_ascii_case(&header_line) {
+            start_idx = Some(i);
+            break;
+        }
+    }
+
+    if let Some(s_idx) = start_idx {
+        let mut end_idx = lines.len();
+        for (i, line) in lines.iter().enumerate().skip(s_idx + 1) {
+            if line.trim_start().starts_with("## ") {
+                end_idx = i;
+                break;
+            }
+        }
+        let mut out_lines: Vec<String> = lines[..=s_idx].iter().map(|s| s.to_string()).collect();
+        if append {
+            let prev_body = lines[s_idx + 1..end_idx].join("\n");
+            if !prev_body.trim().is_empty() {
+                out_lines.push(String::new());
+                out_lines.push(prev_body.trim().to_string());
+            }
+            out_lines.push(String::new());
+            out_lines.push(format!("- *({now_utc})* {body}"));
+        } else {
+            out_lines.push(String::new());
+            out_lines.push(format!("*Stand: {now_utc}*"));
+            out_lines.push(String::new());
+            out_lines.push(body.to_string());
+        }
+        if end_idx < lines.len() {
+            out_lines.push(String::new());
+            out_lines.extend(lines[end_idx..].iter().map(|s| s.to_string()));
+        }
+        format!("{}\n", out_lines.join("\n").trim_end())
+    } else {
+        let entry_block = if append {
+            format!("- *({now_utc})* {body}")
+        } else {
+            format!("*Stand: {now_utc}*\n\n{body}")
+        };
+        format!("{base}\n\n{header_line}\n\n{entry_block}\n")
+    }
+}
+
+fn run_folder_memory(
+    args: &Value,
+    eff_guardrails: &hermes_tools::GuardrailConfig,
+    db: &hermes_state::StateDb,
+    session_id: &str,
+) -> String {
+    let action = args["action"]
+        .as_str()
+        .unwrap_or("read")
+        .trim()
+        .to_ascii_lowercase();
+
+    let mut read_locations: Vec<(&'static str, std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+    if let Some(proj) = eff_guardrails
+        .project_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let p = std::path::PathBuf::from(proj);
+        read_locations.push(("project", p.clone(), p.join("FOLDER_MEMORY.md")));
+        read_locations.push((
+            "project_docs",
+            p.clone(),
+            p.join(".hermes-docs").join("FOLDER_MEMORY.md"),
+        ));
+    }
+    let am_mode = hermes_tools::guardrails::parse_always_mount_mode(
+        &eff_guardrails.always_mount_mode,
+    );
+    if matches!(am_mode, "ro" | "rw")
+        && let Some(am_dir) = eff_guardrails
+            .always_mount_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let a = std::path::PathBuf::from(am_dir);
+        read_locations.push(("shared", a.clone(), a.join("FOLDER_MEMORY.md")));
+    }
+    if let Some(sb) = eff_guardrails
+        .session_sandbox_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let s = std::path::PathBuf::from(sb);
+        read_locations.push(("sandbox", s.clone(), s.join("FOLDER_MEMORY.md")));
+    }
+
+    if matches!(action.as_str(), "read" | "list" | "get") {
+        let mut entries: Vec<Value> = Vec::new();
+        for (scope_lbl, root_dir, path) in &read_locations {
+            let p_str = path.to_string_lossy();
+            let root_str = root_dir.to_string_lossy();
+            // Audit HIGH-1: Intermediate Symlinks/Junctions (z. B. `.hermes-docs` als NTFS-Junction)
+            // sowie Root-Containment & kanonisches `path_blocked` vor jedem Lesen prüfen.
+            if eff_guardrails.path_blocked(&p_str)
+                || hermes_tools::GuardrailConfig::has_symlink_component_at_or_below(
+                    &p_str,
+                    &root_str,
+                )
+            {
+                continue;
+            }
+            if let Ok(rm) = std::fs::symlink_metadata(root_dir)
+                && (hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&rm) || !rm.is_dir())
+            {
+                continue;
+            }
+            let root_real = hermes_tools::GuardrailConfig::canonical_or_normalized(&root_str);
+            let cand_real = hermes_tools::GuardrailConfig::canonical_or_normalized(&p_str);
+            if !hermes_tools::GuardrailConfig::path_within_root(&cand_real, &root_real)
+                || eff_guardrails.path_blocked(&cand_real)
+            {
+                continue;
+            }
+            if let Some(content) = read_file_bounded_no_symlink(path, MAX_FOLDER_MEMORY_READ_BYTES, true) {
+                let disp = if *scope_lbl == "sandbox" {
+                    "/sandbox/FOLDER_MEMORY.md".to_string()
+                } else {
+                    p_str.into_owned()
+                };
+                if action == "list" {
+                    entries.push(json!({
+                        "scope": scope_lbl,
+                        "path": disp,
+                        "bytes": content.len(),
+                    }));
+                } else {
+                    entries.push(json!({
+                        "scope": scope_lbl,
+                        "path": disp,
+                        "bytes": content.len(),
+                        "content": content,
+                    }));
+                }
+            }
+        }
+        let writable_target = resolve_markdown_doc_write_root(eff_guardrails, "auto")
+            .ok()
+            .map(|(s, _)| s);
+        return json!({
+            "ok": true,
+            "action": action,
+            "writable_target_scope": writable_target,
+            "entries": entries,
+        })
+        .to_string();
+    }
+
+    if !matches!(action.as_str(), "upsert" | "append") {
+        return json!({
+            "ok": false,
+            "error": format!("Unbekannte folder_memory-Aktion '{action}' (erlaubt: read, list, upsert, append).")
+        })
+        .to_string();
+    }
+
+    let section = args["section"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Aktueller Stand & Hinweise");
+    let content = args["content"].as_str().map(str::trim).unwrap_or("");
+    if content.is_empty() {
+        return json!({
+            "ok": false,
+            "error": "Parameter 'content' darf für upsert/append nicht leer sein."
+        })
+        .to_string();
+    }
+
+    let req_scope = args["scope"].as_str().unwrap_or("auto");
+    let (scope_name, root) = match resolve_markdown_doc_write_root(eff_guardrails, req_scope) {
+        Ok(pair) => pair,
+        Err(e) => return json!({ "ok": false, "error": e }).to_string(),
+    };
+    let rel_segments = vec!["FOLDER_MEMORY.md".to_string()];
+    // Audit R2-M1: Zielpfad VOR dem Lesen vollständig gegen Symlinks/Junctions, Containment & blocked_paths validieren!
+    let validated_target = match validate_markdown_target_under_root(
+        &root,
+        scope_name,
+        &rel_segments,
+        eff_guardrails,
+        true,
+    ) {
+        Ok(p) => p,
+        Err(e) => return json!({ "ok": false, "error": e }).to_string(),
+    };
+    let existing = read_file_bounded_no_symlink(&validated_target, MAX_MARKDOWN_DOC_BYTES / 2, false)
+        .unwrap_or_default();
+    let now_utc = chrono::Utc::now().format("%Y-%m-%d %H:%M UTC").to_string();
+    let updated = update_folder_memory_markdown(
+        &existing,
+        section,
+        content,
+        action == "append",
+        &now_utc,
+    );
+
+    match write_markdown_safe_under_root(
+        &root,
+        scope_name,
+        &rel_segments,
+        updated.as_bytes(),
+        eff_guardrails,
+    ) {
+        Ok(written_path) => {
+            let display_path = if scope_name == "sandbox" {
+                "/sandbox/FOLDER_MEMORY.md".to_string()
+            } else {
+                written_path.to_string_lossy().into_owned()
+            };
+            let _ = db.record_audit_event(
+                Some(session_id),
+                "markdown_docs",
+                "folder_memory_updated",
+                Some("folder_memory"),
+                Some("mutating"),
+                &format!("scope={scope_name} action={action} section={section} path={display_path}"),
+            );
+            json!({
+                "ok": true,
+                "scope": scope_name,
+                "action": action,
+                "section": section,
+                "path": display_path,
+                "bytes": updated.len(),
+            })
+            .to_string()
+        }
+        Err(e) => json!({ "ok": false, "error": e }).to_string(),
     }
 }
 

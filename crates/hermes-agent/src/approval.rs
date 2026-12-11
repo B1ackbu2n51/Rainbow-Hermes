@@ -383,6 +383,15 @@ pub fn classify_risk(
                 _ => RiskLevel::Mutating,
             }
         }
+        // v0.5.18: Projektspezifisches FolderMemory & Markdown-Dokumentation
+        "folder_memory" => {
+            let action = args["action"].as_str().unwrap_or("read").to_ascii_lowercase();
+            match action.as_str() {
+                "read" | "list" | "get" => RiskLevel::Safe,
+                _ => RiskLevel::Mutating,
+            }
+        }
+        "markdown_doc_write" => RiskLevel::Mutating,
         // Autonome Goals: list/get sind Safe, Mutationen sind Mutating
         "goal_manage" => {
             let action = args["action"].as_str().unwrap_or("list").to_ascii_lowercase();

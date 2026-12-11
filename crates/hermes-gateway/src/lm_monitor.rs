@@ -1051,21 +1051,90 @@ fn lms_log_loop(state: Arc<LmMonitorState>) {
     state.update(|s| s["lms_status"] = json!("stopped"));
 }
 
-/// Einfacher HTTP-GET (TcpStream, Connection: close) — ohne externe Abhängigkeit.
-pub(crate) fn http_get_json(url: &str) -> Option<Value> {
-    let url = url.trim_end_matches('/');
-    let rest = url.strip_prefix("http://")?;
+const MAX_HTTP_PROBE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_REPORTED_CONTEXT_TOKENS: u64 = 16_777_216;
+
+fn decode_http_json_body(raw_response: &[u8]) -> Option<Value> {
+    let sep = raw_response.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let headers = &raw_response[..sep];
+    let first_line_end = headers
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .unwrap_or(headers.len());
+    let status_line = std::str::from_utf8(&headers[..first_line_end]).ok()?;
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())?;
+    if !(200..300).contains(&status_code) {
+        return None;
+    }
+    let body = &raw_response[sep + 4..];
+    if let Ok(v) = serde_json::from_slice::<Value>(body) {
+        return Some(v);
+    }
+    // Chunked-Transfer-Encoding-Fallback (z. B. Ollama / llama.cpp HTTP/1.1) — direkt auf Rohbytes
+    // vor UTF-8-Dekodierung (Audit HIGH-4: kein Korruptionsfehler bei Chunk-Split mitten im UTF-8-Zeichen).
+    let mut dechunked: Vec<u8> = Vec::new();
+    let mut rest: &[u8] = body;
+    while let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
+        let hex_line = std::str::from_utf8(&rest[..pos]).ok()?;
+        let len_clean = hex_line.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(len_clean, 16) else {
+            break;
+        };
+        if chunk_len == 0 {
+            break;
+        }
+        let after_len = &rest[pos + 2..];
+        if after_len.len() < chunk_len
+            || dechunked.len().saturating_add(chunk_len) > MAX_HTTP_PROBE_BYTES
+        {
+            break;
+        }
+        dechunked.extend_from_slice(&after_len[..chunk_len]);
+        let rem = &after_len[chunk_len..];
+        rest = rem.strip_prefix(b"\r\n").unwrap_or(rem);
+    }
+    if !dechunked.is_empty() {
+        return serde_json::from_slice::<Value>(&dechunked).ok();
+    }
+    None
+}
+
+fn parse_validated_http_probe_target(url: &str) -> Option<(std::net::SocketAddr, String, String)> {
+    let trimmed = url.trim().trim_end_matches('/');
+    if trimmed.contains(['\r', '\n', '\0']) || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let rest = trimmed.strip_prefix("http://")?;
     let (hostport, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
+    if hostport.is_empty()
+        || path.contains(['\r', '\n', '\0'])
+        || hostport.contains(['\r', '\n', '\0', '@'])
+    {
+        return None;
+    }
     let (host, port) = match hostport.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse::<u16>().ok()?),
-        None => (hostport.to_string(), 80),
+        Some((h, p)) => (h, p.parse::<u16>().ok()?),
+        None => (hostport, 80),
     };
-    let addr = format!("{}:{}", host, port);
+    let sock_addr: std::net::SocketAddr = format!("{host}:{port}").parse().ok()?;
+    // Audit HIGH-4: Link-Local-/Cloud-Metadata-/Unspecified-/Multicast-IPs strikt blockieren (LAN/Loopback erlaubt).
+    if crate::custom_endpoints::is_blocked_probe_ip(sock_addr.ip(), true) {
+        return None;
+    }
+    Some((sock_addr, hostport.to_string(), path.to_string()))
+}
+
+/// Einfacher HTTP-GET (TcpStream, Connection: close) — ohne externe Abhängigkeit.
+pub(crate) fn http_get_json(url: &str) -> Option<Value> {
+    let (sock_addr, hostport, path) = parse_validated_http_probe_target(url)?;
     let mut stream = std::net::TcpStream::connect_timeout(
-        &addr.parse().ok()?,
+        &sock_addr,
         std::time::Duration::from_secs(2),
     )
     .ok()?;
@@ -1078,10 +1147,43 @@ pub(crate) fn http_get_json(url: &str) -> Option<Value> {
     stream.write_all(req.as_bytes()).ok()?;
 
     let mut buf = Vec::new();
-    let _ = stream.read_to_end(&mut buf);
-    let text = String::from_utf8_lossy(&buf).to_string();
-    let body = text.split("\r\n\r\n").nth(1)?;
-    serde_json::from_str(body).ok()
+    let _ = stream
+        .take((MAX_HTTP_PROBE_BYTES + 1) as u64)
+        .read_to_end(&mut buf);
+    if buf.len() > MAX_HTTP_PROBE_BYTES {
+        return None;
+    }
+    decode_http_json_body(&buf)
+}
+
+/// Einfacher HTTP-POST mit JSON-Body (z. B. Ollama `/api/show`) — ohne externe Abhängigkeit.
+pub(crate) fn http_post_json(url: &str, payload: &Value) -> Option<Value> {
+    let (sock_addr, hostport, path) = parse_validated_http_probe_target(url)?;
+    let mut stream = std::net::TcpStream::connect_timeout(
+        &sock_addr,
+        std::time::Duration::from_secs(2),
+    )
+    .ok()?;
+    use std::io::{Read, Write};
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+    let body_bytes = serde_json::to_vec(payload).ok()?;
+    let req = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\n\r\n",
+        path,
+        hostport,
+        body_bytes.len()
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    stream.write_all(&body_bytes).ok()?;
+
+    let mut buf = Vec::new();
+    let _ = stream
+        .take((MAX_HTTP_PROBE_BYTES + 1) as u64)
+        .read_to_end(&mut buf);
+    if buf.len() > MAX_HTTP_PROBE_BYTES {
+        return None;
+    }
+    decode_http_json_body(&buf)
 }
 
 /// Erkannte Kontextfenster-Metadaten eines Modells aus LM Studio / Ollama.
@@ -1114,8 +1216,8 @@ fn upsert_model_context(
     max_ctx: Option<u64>,
     loaded_ctx: Option<u64>,
 ) {
-    let max_pos = max_ctx.filter(|v| *v > 0);
-    let loaded_pos = loaded_ctx.filter(|v| *v > 0);
+    let max_pos = max_ctx.filter(|v| *v > 0 && *v <= MAX_REPORTED_CONTEXT_TOKENS);
+    let loaded_pos = loaded_ctx.filter(|v| *v > 0 && *v <= MAX_REPORTED_CONTEXT_TOKENS);
     if max_pos.is_none() && loaded_pos.is_none() {
         return;
     }
@@ -1143,13 +1245,92 @@ fn push_unique(out: &mut Vec<String>, id: &str) {
     }
 }
 
+/// v0.5.18: Extrahiert Kontextfenster-Limits aus einem `/v1/models`-Eintrag
+/// (vLLM `max_model_len`, llama.cpp `meta.n_ctx_train` / `n_ctx`, OpenAI-kompatible `context_length`).
+pub(crate) fn extract_openai_v1_model_context(m: &Value) -> (Option<u64>, Option<u64>) {
+    let vllm_max = m.get("max_model_len").and_then(|v| v.as_u64()).filter(|v| *v > 0);
+    let explicit_max = m
+        .get("max_context_length")
+        .or_else(|| m.pointer("/meta/n_ctx_train"))
+        .or_else(|| m.get("n_ctx_train"))
+        .and_then(|v| v.as_u64())
+        .filter(|v| *v > 0);
+    let explicit_loaded = m
+        .get("loaded_context_length")
+        .or_else(|| m.get("n_ctx"))
+        .or_else(|| m.get("context_length"))
+        .and_then(|v| v.as_u64())
+        .filter(|v| *v > 0);
+    // Bei vLLM/SGLang entspricht `max_model_len` dem aktuell geladenen Laufzeit-Kontextlimit.
+    let max_ctx = explicit_max.or(vllm_max);
+    let loaded_ctx = explicit_loaded.or(vllm_max);
+    (max_ctx, loaded_ctx)
+}
+
+/// v0.5.18: Liest das aktive Slot-Kontextfenster (`default_generation_settings.n_ctx`) und
+/// Trainings-Maximum aus llama.cpp `GET /props`.
+pub(crate) fn parse_llamacpp_props_context(props: &Value) -> (Option<u64>, Option<u64>) {
+    let loaded_ctx = props
+        .pointer("/default_generation_settings/n_ctx")
+        .or_else(|| props.get("n_ctx"))
+        .and_then(|v| v.as_u64())
+        .filter(|v| *v > 0);
+    let max_ctx = props
+        .pointer("/meta/n_ctx_train")
+        .or_else(|| props.get("n_ctx_train"))
+        .and_then(|v| v.as_u64())
+        .filter(|v| *v > 0);
+    (max_ctx, loaded_ctx)
+}
+
+/// v0.5.18: Liest das Modell-Kontextfenster aus Ollama `POST /api/show` (`model_info.*.context_length`
+/// sowie optionales `num_ctx` aus `parameters`).
+pub(crate) fn parse_ollama_show_context(show: &Value) -> (Option<u64>, Option<u64>) {
+    let mut max_ctx: Option<u64> = None;
+    if let Some(info) = show.get("model_info").and_then(|v| v.as_object()) {
+        for (k, v) in info {
+            if (k.ends_with(".context_length") || k == "context_length")
+                && let Some(n) = v.as_u64().filter(|n| *n > 0)
+            {
+                max_ctx = Some(max_ctx.map_or(n, |cur| cur.max(n)));
+            }
+        }
+    }
+    let mut configured_num_ctx: Option<u64> = None;
+    if let Some(params) = show.get("parameters").and_then(|v| v.as_str()) {
+        for line in params.lines() {
+            let mut parts = line.split_whitespace();
+            if parts.next() == Some("num_ctx")
+                && let Some(val_str) = parts.next()
+                && let Ok(n) = val_str.parse::<u64>()
+                && n > 0
+            {
+                configured_num_ctx = Some(n);
+            }
+        }
+    }
+    (max_ctx, configured_num_ctx)
+}
+
 /// Kombiniert Status-Antworten von LM Studio (`/api/v0/models`, `/api/v1/models`) und `/v1/models`.
+#[cfg(test)]
 pub(crate) fn parse_lm_models_snapshot(
     v0: Option<&Value>,
     v1: Option<&Value>,
     openai_v1: Option<&Value>,
 ) -> Option<ParsedLmModels> {
-    if v0.is_none() && v1.is_none() && openai_v1.is_none() {
+    parse_lm_models_snapshot_with_props(v0, v1, openai_v1, None)
+}
+
+/// v0.5.18: Erweiterter Parser inkl. llama.cpp `/props` (`default_generation_settings.n_ctx`)
+/// sowie vLLM `/v1/models` (`max_model_len`).
+pub(crate) fn parse_lm_models_snapshot_with_props(
+    v0: Option<&Value>,
+    v1: Option<&Value>,
+    openai_v1: Option<&Value>,
+    llamacpp_props: Option<&Value>,
+) -> Option<ParsedLmModels> {
+    if v0.is_none() && v1.is_none() && openai_v1.is_none() && llamacpp_props.is_none() {
         return None;
     }
     let mut running = Vec::new();
@@ -1247,6 +1428,17 @@ pub(crate) fn parse_lm_models_snapshot(
             let Some(id) = m.get("id").and_then(|i| i.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
                 continue;
             };
+            let (max_ctx, loaded_ctx) = extract_openai_v1_model_context(m);
+            upsert_model_context(&mut context_lengths, id, max_ctx, loaded_ctx);
+            details.entry(id.to_string()).or_insert_with(|| {
+                json!({
+                    "id": id,
+                    "type": if is_embedding_model_entry(id, None) { "embeddings" } else { "llm" },
+                    "state": if !used_status_api { "loaded" } else { "available" },
+                    "max_context_length": max_ctx,
+                    "loaded_context_length": loaded_ctx,
+                })
+            });
             if !used_status_api {
                 push_unique(&mut running, id);
             }
@@ -1254,6 +1446,41 @@ pub(crate) fn parse_lm_models_snapshot(
                 push_unique(&mut embed_available, id);
             } else {
                 push_unique(&mut llm_available, id);
+            }
+        }
+    }
+
+    if let Some(props) = llamacpp_props {
+        let (props_max, props_loaded) = parse_llamacpp_props_context(props);
+        if props_max.is_some() || props_loaded.is_some() {
+            let mut target_ids: Vec<String> = running.clone();
+            if target_ids.is_empty() {
+                target_ids = llm_available.clone();
+            }
+            if target_ids.is_empty()
+                && let Some(alias) = props
+                    .get("model_alias")
+                    .or_else(|| props.get("model_path"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                push_unique(&mut running, alias);
+                push_unique(&mut llm_available, alias);
+                target_ids.push(alias.to_string());
+            }
+            for id in &target_ids {
+                upsert_model_context(&mut context_lengths, id, props_max, props_loaded);
+                if let Some(det) = details.get_mut(id)
+                    && let Some(obj) = det.as_object_mut()
+                {
+                    if let Some(m) = props_max {
+                        obj.insert("max_context_length".to_string(), json!(m));
+                    }
+                    if let Some(l) = props_loaded {
+                        obj.insert("loaded_context_length".to_string(), json!(l));
+                    }
+                }
             }
         }
     }
@@ -1350,7 +1577,43 @@ pub(crate) fn parse_ollama_models_snapshot(
     })
 }
 
+/// v0.5.18: Ergänzt `ParsedLmModels` um Kontextfenster-Werte aus Ollama `/api/show`.
+pub(crate) fn merge_ollama_show_contexts(
+    parsed: &mut ParsedLmModels,
+    shows: &std::collections::HashMap<String, Value>,
+) {
+    for (name, show) in shows {
+        let (max_ctx, configured_ctx) = parse_ollama_show_context(show);
+        // `loaded_context_length` aus `/api/ps` hat Vorrang vor statischem `num_ctx` aus Modelfile.
+        let existing_loaded = parsed
+            .context_lengths
+            .get(name)
+            .and_then(|c| c.loaded_context_length);
+        upsert_model_context(
+            &mut parsed.context_lengths,
+            name,
+            max_ctx,
+            existing_loaded.or(configured_ctx),
+        );
+        if let Some(det) = parsed.details.get_mut(name)
+            && let Some(obj) = det.as_object_mut()
+        {
+            if let Some(m) = max_ctx {
+                obj.insert("max_context_length".to_string(), json!(m));
+            }
+            if existing_loaded.is_none()
+                && let Some(l) = configured_ctx
+            {
+                obj.insert("loaded_context_length".to_string(), json!(l));
+            }
+        }
+    }
+}
+
 fn model_poller_loop(state: Arc<LmMonitorState>) {
+    // Cache für Ollama `/api/show` (max_context_length ändert sich selten; verhindert Polling-Spam)
+    let mut ollama_show_cache: std::collections::HashMap<(String, String), Value> =
+        std::collections::HashMap::new();
     loop {
         let base_url = state
             .snapshot
@@ -1367,12 +1630,84 @@ fn model_poller_loop(state: Arc<LmMonitorState>) {
         let parsed = if root.ends_with(":11434") {
             let ps = http_get_json(&format!("{}/api/ps", root));
             let tags = http_get_json(&format!("{}/api/tags", root));
-            parse_ollama_models_snapshot(ps.as_ref(), tags.as_ref())
+            let mut p_opt = parse_ollama_models_snapshot(ps.as_ref(), tags.as_ref());
+            if let Some(ref mut p) = p_opt {
+                let mut shows = std::collections::HashMap::new();
+                for name in p.available.iter().take(8) {
+                    let key = (root.to_string(), name.clone());
+                    let show_val = if let Some(cached) = ollama_show_cache.get(&key) {
+                        Some(cached.clone())
+                    } else if let Some(fresh) =
+                        http_post_json(&format!("{}/api/show", root), &json!({ "name": name }))
+                    {
+                        if ollama_show_cache.len() > 64 {
+                            ollama_show_cache.clear();
+                        }
+                        ollama_show_cache.insert(key, fresh.clone());
+                        Some(fresh)
+                    } else {
+                        None
+                    };
+                    if let Some(sv) = show_val {
+                        shows.insert(name.clone(), sv);
+                    }
+                }
+                merge_ollama_show_contexts(p, &shows);
+            }
+            p_opt
         } else {
             let v0 = http_get_json(&format!("{}/api/v0/models", root));
             let v1 = http_get_json(&format!("{}/api/v1/models", root));
             let openai_v1 = http_get_json(&format!("{}/v1/models", root));
-            parse_lm_models_snapshot(v0.as_ref(), v1.as_ref(), openai_v1.as_ref())
+            // Port-unabhängige Ollama-Erkennung (falls Ollama nicht auf :11434 läuft)
+            if v0.is_none() && v1.is_none() {
+                let tags = http_get_json(&format!("{}/api/tags", root));
+                if tags.as_ref().and_then(|t| t.get("models")).and_then(|m| m.as_array()).is_some()
+                {
+                    let ps = http_get_json(&format!("{}/api/ps", root));
+                    let mut p_opt = parse_ollama_models_snapshot(ps.as_ref(), tags.as_ref());
+                    if let Some(ref mut p) = p_opt {
+                        let mut shows = std::collections::HashMap::new();
+                        for name in p.available.iter().take(8) {
+                            let key = (root.to_string(), name.clone());
+                            let show_val = if let Some(cached) = ollama_show_cache.get(&key) {
+                                Some(cached.clone())
+                            } else if let Some(fresh) = http_post_json(
+                                &format!("{}/api/show", root),
+                                &json!({ "name": name }),
+                            ) {
+                                if ollama_show_cache.len() > 64 {
+                                    ollama_show_cache.clear();
+                                }
+                                ollama_show_cache.insert(key, fresh.clone());
+                                Some(fresh)
+                            } else {
+                                None
+                            };
+                            if let Some(sv) = show_val {
+                                shows.insert(name.clone(), sv);
+                            }
+                        }
+                        merge_ollama_show_contexts(p, &shows);
+                    }
+                    p_opt
+                } else {
+                    let props = http_get_json(&format!("{}/props", root));
+                    parse_lm_models_snapshot_with_props(
+                        None,
+                        None,
+                        openai_v1.as_ref(),
+                        props.as_ref(),
+                    )
+                }
+            } else {
+                parse_lm_models_snapshot_with_props(
+                    v0.as_ref(),
+                    v1.as_ref(),
+                    openai_v1.as_ref(),
+                    None,
+                )
+            }
         };
 
         state.update(|s| match &parsed {
@@ -1649,5 +1984,89 @@ mod tests {
         assert_eq!(p2, (975, 1200));
         let pct = linux_native::cpu_pct_from_samples(p1, p2);
         assert!((pct - 37.5).abs() < 0.2, "expected 37.5%, got {pct}");
+    }
+
+    #[test]
+    fn v0518_inference_context_probes_support_vllm_llamacpp_and_ollama_show() {
+        // 1. vLLM `/v1/models` with `max_model_len`
+        let vllm_v1 = json!({
+            "data": [
+                { "id": "Qwen/Qwen3-32B", "max_model_len": 65536 }
+            ]
+        });
+        let parsed_vllm =
+            parse_lm_models_snapshot_with_props(None, None, Some(&vllm_v1), None).unwrap();
+        let vllm_ctx = parsed_vllm.context_lengths.get("Qwen/Qwen3-32B").unwrap();
+        assert_eq!(vllm_ctx.loaded_context_length, Some(65536));
+        assert_eq!(vllm_ctx.max_context_length, Some(65536));
+
+        // 2. llama.cpp `/v1/models` (`meta.n_ctx_train`) + `/props` (`default_generation_settings.n_ctx`)
+        let llama_v1 = json!({
+            "data": [
+                { "id": "qwen4-35b.gguf", "meta": { "n_ctx_train": 262144 } }
+            ]
+        });
+        let llama_props = json!({
+            "default_generation_settings": { "n_ctx": 32768 },
+            "total_slots": 2
+        });
+        let parsed_llama = parse_lm_models_snapshot_with_props(
+            None,
+            None,
+            Some(&llama_v1),
+            Some(&llama_props),
+        )
+        .unwrap();
+        let llama_ctx = parsed_llama.context_lengths.get("qwen4-35b.gguf").unwrap();
+        assert_eq!(llama_ctx.loaded_context_length, Some(32768));
+        assert_eq!(llama_ctx.max_context_length, Some(262144));
+
+        // 3. Ollama `/api/ps` + `/api/show` (`model_info.*.context_length`) — `/api/ps` loaded wins over Modelfile `num_ctx`
+        let ps = json!({
+            "models": [{ "name": "qwen3:32b", "context_length": 49152 }]
+        });
+        let tags = json!({
+            "models": [{ "name": "qwen3:32b" }, { "name": "gemma3:27b" }]
+        });
+        let mut parsed_ol = parse_ollama_models_snapshot(Some(&ps), Some(&tags)).unwrap();
+        let mut shows = std::collections::HashMap::new();
+        shows.insert(
+            "qwen3:32b".to_string(),
+            json!({
+                "model_info": { "qwen3.context_length": 131072 },
+                "parameters": "num_ctx 8192\ntemperature 0.2"
+            }),
+        );
+        shows.insert(
+            "gemma3:27b".to_string(),
+            json!({
+                "model_info": { "gemma3.context_length": 131072 },
+                "parameters": "num_ctx 16384"
+            }),
+        );
+        merge_ollama_show_contexts(&mut parsed_ol, &shows);
+        let q_ctx = parsed_ol.context_lengths.get("qwen3:32b").unwrap();
+        assert_eq!(q_ctx.loaded_context_length, Some(49152));
+        assert_eq!(q_ctx.max_context_length, Some(131072));
+        let g_ctx = parsed_ol.context_lengths.get("gemma3:27b").unwrap();
+        assert_eq!(g_ctx.loaded_context_length, Some(16384));
+        assert_eq!(g_ctx.max_context_length, Some(131072));
+
+        // 4. Audit HIGH-4: Chunked raw-byte decoding handles multi-byte UTF-8 split across chunks,
+        // rejects non-2xx HTTP status, and blocks link-local/CRLF probe targets.
+        let mut raw_chunked: Vec<u8> = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        let utf8_json = "{\"ok\":\"Ümlaut\"}".as_bytes(); // 'Ü' = 0xC3 0x9C at bytes 7..9
+        let split_at = 8; // split right in the middle of 'Ü'
+        raw_chunked.extend_from_slice(format!("{:x}\r\n", split_at).as_bytes());
+        raw_chunked.extend_from_slice(&utf8_json[..split_at]);
+        raw_chunked.extend_from_slice(b"\r\n");
+        raw_chunked.extend_from_slice(format!("{:x}\r\n", utf8_json.len() - split_at).as_bytes());
+        raw_chunked.extend_from_slice(&utf8_json[split_at..]);
+        raw_chunked.extend_from_slice(b"\r\n0\r\n\r\n");
+        let dec = decode_http_json_body(&raw_chunked).expect("split UTF-8 chunk must decode");
+        assert_eq!(dec["ok"], "Ümlaut");
+        assert!(decode_http_json_body(b"HTTP/1.1 500 ERR\r\n\r\n{\"ok\":true}").is_none());
+        assert!(parse_validated_http_probe_target("http://169.254.169.254/latest").is_none());
+        assert!(parse_validated_http_probe_target("http://127.0.0.1:1234/v1\r\nEvil: 1").is_none());
     }
 }

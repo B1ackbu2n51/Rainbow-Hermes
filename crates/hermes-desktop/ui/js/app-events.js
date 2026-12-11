@@ -2290,7 +2290,7 @@
                             <div class="card-hint">${escapeHtml(st('mm_ctx_hint', 'Aktivieren, um das erkannte Kontextfenster des gewählten Modells zu verwenden.'))}</div>
                         </div>
                         <label class="switch">
-                            <input type="checkbox" id="setting-input-model-auto-context-window" data-config-key="model.auto_context_window" ${savedAutoCtx ? 'checked' : ''} data-on-change="saveConfigField('model.auto_context_window', this.checked)">
+                            <input type="checkbox" id="setting-input-model-auto-context-window" data-config-key="model.auto_context_window" ${savedAutoCtx ? 'checked' : ''} data-on-change="saveConfigField('model.auto_context_window', this.checked); if (this.checked && typeof autoSyncContextToInferenceLimit === 'function') autoSyncContextToInferenceLimit(currentSelectedModel, { force: true });">
                             <span class="slider"></span>
                         </label>
                     </div>
@@ -2310,6 +2310,12 @@
             if (activeModelEl) activeModelEl.innerText = modelId;
             const compModelEl = document.getElementById("composer-model-pill-name");
             if (compModelEl) compModelEl.innerText = modelId.length > 25 ? modelId.slice(0, 25) + '...' : modelId;
+            if (typeof autoSyncContextToInferenceLimit === 'function') {
+                autoSyncContextToInferenceLimit(modelId);
+            }
+            if (typeof syncContextControlsUi === 'function') {
+                syncContextControlsUi();
+            }
             showButterbarNotice(`✔ Hauptmodell gesetzt: ${modelId}`);
         }
 
@@ -3440,6 +3446,8 @@
         let __liveLeaseState = { lease_active: false, remaining_secs: 0, allow_live_requests: false };
         let __liveLeaseTimer = null;
         let __liveLeaseSessionId = null;
+        let __sandboxLiveStatus = null;
+        let __sandboxLiveLoading = false;
 
         function currentLiveSessionId() {
             if (typeof getActiveChatTab === 'function') {
@@ -3455,7 +3463,161 @@
             if (!menu) return;
             const opening = !menu.classList.contains('open');
             menu.classList.toggle('open', opening);
-            if (opening) refreshSessionLiveLeaseBar();
+            if (opening) {
+                refreshSessionLiveLeaseBar();
+                refreshSandboxLiveStatus(true);
+            }
+        }
+
+        async function refreshSandboxLiveStatus(forceRefresh) {
+            if (__sandboxLiveLoading && !forceRefresh) return;
+            __sandboxLiveLoading = true;
+            renderSandboxDiagCard();
+            try {
+                const q = forceRefresh ? '?refresh=1' : '';
+                const res = await fetch(`${API_BASE}/api/security/sandbox-status${q}`, { cache: 'no-store' });
+                if (res && res.ok) {
+                    const data = await res.json();
+                    if (data && typeof data === 'object') {
+                        __sandboxLiveStatus = data;
+                    }
+                }
+            } catch (_) {
+                // Gateway noch nicht bereit
+            } finally {
+                __sandboxLiveLoading = false;
+                renderLiveLeaseUi();
+            }
+        }
+
+        function openSandboxSettingsFromMenu() {
+            const menu = document.getElementById('composer-live-menu');
+            if (menu) menu.classList.remove('open');
+            if (typeof openSettingsPage === 'function') {
+                openSettingsPage('permissions', 'sandbox');
+            } else if (typeof switchMainView === 'function') {
+                switchMainView('settings');
+            }
+        }
+
+        function copySandboxFixCommand(btn) {
+            const cmd = btn && btn.dataset ? String(btn.dataset.fixCmd || '') : '';
+            if (!cmd) return;
+            if (typeof copyTextReliable === 'function') {
+                copyTextReliable(cmd).then(() => {
+                    if (typeof showToast === 'function') showToast('📋 Befehl kopiert');
+                });
+            } else if (typeof copyToClipboard === 'function') {
+                copyToClipboard(cmd);
+            }
+        }
+
+        function getSandboxPillPresentation() {
+            const sb = __sandboxLiveStatus;
+            const probe = sb && sb.live_probe ? sb.live_probe : null;
+            if (!probe) {
+                return {
+                    icon: '🛡️',
+                    label: 'Sandbox-Modus',
+                    badge: '🛡️ Sandbox',
+                    badgeColor: '#34d399',
+                    pillClass: 'live-pill-sandbox',
+                    title: 'Ausführungsort: Sandbox (Live-Status wird geprüft…). Klicken für Diagnose oder Live-PC-Lease.',
+                };
+            }
+            const st = String(probe.state || '');
+            const b = String(probe.backend || sb.backend || 'os');
+            const lbl = String(probe.backend_label || b);
+            if (st === 'ready') {
+                const iconMap = { docker: '🐳', podman: '🦭', wsl_bwrap: '🐧', bwrap: '🛡️', os: '🛡️' };
+                const shortMap = {
+                    docker: 'Sandbox (Docker)',
+                    podman: 'Sandbox (Podman)',
+                    wsl_bwrap: 'Sandbox (WSL2)',
+                    bwrap: 'Sandbox (bwrap)',
+                    os: 'Sandbox (Linux)',
+                };
+                return {
+                    icon: iconMap[b] || '🛡️',
+                    label: shortMap[b] || `Sandbox (${lbl})`,
+                    badge: `${iconMap[b] || '🛡️'} ${lbl} bereit`,
+                    badgeColor: '#34d399',
+                    pillClass: 'live-pill-sandbox',
+                    title: `${probe.summary || 'Isolierte Sandbox bereit'} · /sandbox RW, Projektordner standardmäßig RO. Klicken für Diagnose oder Lease.`,
+                };
+            }
+            if (st === 'os_only') {
+                return {
+                    icon: '💻',
+                    label: 'Nur Live-PC',
+                    badge: '💻 Nur Live-PC (OS)',
+                    badgeColor: '#fbbf24',
+                    pillClass: 'live-pill-oneshot',
+                    title: `${probe.summary || 'Keine Container-/WSL-Sandbox aktiv (Windows OS-Guardrails)'}. Klicken für Details oder WSL2/Docker-Hinweis.`,
+                };
+            }
+            return {
+                icon: '⚠️',
+                label: `${lbl}-Fehler`,
+                badge: `⚠️ ${lbl}: Fehler`,
+                badgeColor: '#f87171',
+                pillClass: 'live-pill-active',
+                title: `${probe.summary || 'Sandbox-Backend-Fehler'}${probe.error_detail ? ' — ' + probe.error_detail : ''}. Klicken für Diagnose & Fix.`,
+            };
+        }
+
+        function renderSandboxDiagCard() {
+            const box = document.getElementById('live-menu-sandbox-diag');
+            if (!box) return;
+            const escFn = typeof escapeHtml === 'function'
+                ? escapeHtml
+                : (s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'));
+            if (__sandboxLiveLoading && !__sandboxLiveStatus) {
+                box.innerHTML = `<div style="display:flex; align-items:center; justify-content:space-between; color:var(--text-secondary);"><span>⏳ Prüfe Sandbox-Live-Status…</span></div>`;
+                return;
+            }
+            const sb = __sandboxLiveStatus;
+            const probe = sb && sb.live_probe ? sb.live_probe : null;
+            if (!probe) {
+                box.innerHTML = `
+                    <div style="display:flex; align-items:center; justify-content:space-between; gap:0.4rem;">
+                        <span style="color:var(--text-secondary);">Sandbox-Status noch nicht abgefragt</span>
+                        <button type="button" class="btn-outline" style="font-size:0.65rem; padding:1px 7px;" data-on-click="refreshSandboxLiveStatus(true)">🔄 Prüfen</button>
+                    </div>
+                `;
+                return;
+            }
+            const st = String(probe.state || '');
+            const isReady = st === 'ready';
+            const isOsOnly = st === 'os_only';
+            const borderCol = isReady ? 'rgba(52,211,153,0.4)' : (isOsOnly ? 'rgba(251,191,36,0.45)' : 'rgba(248,113,113,0.55)');
+            const bgCol = isReady ? 'rgba(16,185,129,0.08)' : (isOsOnly ? 'rgba(245,158,11,0.08)' : 'rgba(239,68,68,0.1)');
+            const titleCol = isReady ? '#34d399' : (isOsOnly ? '#fbbf24' : '#f87171');
+            const statusIcon = isReady ? '✅' : (isOsOnly ? '💻' : '⚠️');
+            const detailHtml = probe.error_detail
+                ? `<div style="font-family:monospace; font-size:0.66rem; color:var(--text-secondary); background:rgba(0,0,0,0.22); padding:0.28rem 0.4rem; border-radius:4px; word-break:break-word;">${escFn(probe.error_detail)}</div>`
+                : '';
+            const hintHtml = probe.remediation_hint
+                ? `<div style="font-size:0.67rem; color:var(--text-secondary); line-height:1.35;">${escFn(probe.remediation_hint)}</div>`
+                : '';
+            const fixBtnHtml = probe.remediation_cmd
+                ? `<button type="button" class="btn-outline" style="font-size:0.65rem; padding:1px 7px;" data-fix-cmd="${escFn(probe.remediation_cmd)}" data-on-click="copySandboxFixCommand(this)" title="${escFn(probe.remediation_cmd)}">📋 Fix-Befehl</button>`
+                : '';
+            box.innerHTML = `
+                <div style="border:1px solid ${borderCol}; background:${bgCol}; border-radius:6px; padding:0.4rem 0.5rem; display:flex; flex-direction:column; gap:0.28rem;">
+                    <div style="display:flex; align-items:center; justify-content:space-between; gap:0.35rem;">
+                        <strong style="font-size:0.71rem; color:${titleCol};">${statusIcon} ${escFn(probe.backend_label || probe.backend || 'Sandbox')}</strong>
+                        <button type="button" class="btn-outline" style="font-size:0.64rem; padding:1px 6px;" data-on-click="refreshSandboxLiveStatus(true)" title="Live-Status jetzt neu prüfen">${__sandboxLiveLoading ? '⏳' : '🔄 Neu prüfen'}</button>
+                    </div>
+                    <div style="font-size:0.68rem; color:var(--text-primary); line-height:1.35;">${escFn(probe.summary || '')}</div>
+                    ${detailHtml}
+                    ${hintHtml}
+                    <div style="display:flex; gap:0.3rem; flex-wrap:wrap; margin-top:0.1rem;">
+                        ${fixBtnHtml}
+                        <button type="button" class="btn-outline" style="font-size:0.65rem; padding:1px 7px;" data-on-click="openSandboxSettingsFromMenu()">⚙️ Sandbox-Einstellungen</button>
+                    </div>
+                </div>
+            `;
         }
 
         const MAX_LIVE_LEASE_MINUTES_UI = 720;
@@ -3528,17 +3690,19 @@
                     statusBadge.style.color = '#fbbf24';
                 }
             } else {
-                if (pillIco) pillIco.textContent = '🛡️';
-                if (pillLbl) pillLbl.textContent = 'Sandbox-Modus';
+                const pres = getSandboxPillPresentation();
+                if (pillIco) pillIco.textContent = pres.icon;
+                if (pillLbl) pillLbl.textContent = pres.label;
                 if (pill) {
-                    pill.classList.add('live-pill-sandbox');
-                    pill.title = 'Ausführungsort: Isolierte Sandbox (/sandbox RW, Projektordner standardmäßig RO). Klicken für Stufe 1/2 Lease (/live).';
+                    pill.classList.add(pres.pillClass);
+                    pill.title = pres.title;
                 }
                 if (statusBadge) {
-                    statusBadge.textContent = '🛡️ Sandbox';
-                    statusBadge.style.color = '#34d399';
+                    statusBadge.textContent = pres.badge;
+                    statusBadge.style.color = pres.badgeColor;
                 }
             }
+            renderSandboxDiagCard();
             if (!bar) return;
             if (st.lease_active && st.remaining_secs > 0) {
                 const remStr = formatLiveLeaseRemaining(st.remaining_secs);
@@ -3810,6 +3974,7 @@
             });
             loadInitialCwd();
             initEventWebSocket();
+            refreshSandboxLiveStatus(false);
             if (window.HermesStatusMetrics) window.HermesStatusMetrics.start(3000);
 
             // Automatische lokale Inferenz-Erkennung beim Start (lädt Modelle aus LM Studio :1234 & Ollama :11434 in die Auswahlliste)
@@ -3837,6 +4002,9 @@
                         });
                         RUNNING_MODEL_IDS = collectedRunning;
                         LOADED_MODEL_IDS = collectedLoaded;
+                        if (typeof autoSyncContextToInferenceLimit === 'function') {
+                            autoSyncContextToInferenceLimit(currentSelectedModel);
+                        }
                         syncContextControlsUi();
                         await refreshLoadedModels();
                     }

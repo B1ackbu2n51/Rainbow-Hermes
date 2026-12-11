@@ -957,9 +957,10 @@ impl GatewayServer {
     }
 
     /// `GET /api/security/sandbox-status` — Ehrlicher Isolations- & Shield-Status (OS, Sandbox-Backend,
-    /// Namespace-Isolation, Windows-Standardmodus-Warnung, Stage-2-Shield & Prompt-Guard-Flags).
+    /// Namespace-Isolation, Windows-Standardmodus-Warnung, Live-Probe (v0.5.18), Stage-2-Shield & Prompt-Guard-Flags).
     pub(super) async fn sandbox_status_handler(
         State(state): State<AppState>,
+        Query(params): Query<std::collections::HashMap<String, String>>,
     ) -> Json<serde_json::Value> {
         let configs = state.db.get_all_configs().unwrap_or_default();
         let backend = configs
@@ -971,37 +972,62 @@ impl GatewayServer {
             .get("permissions.sandbox_image")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let force_refresh = params
+            .get("refresh")
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
         let stage2_enabled = configs
             .get("security.untrusted_stage2")
             .map(|v| v != "false" && v != "0")
             .unwrap_or(true);
         let pg_cfg = hermes_agent::PromptGuardRuntimeConfig::from_configs(&configs);
-        let probe_img = matches!(backend.as_str(), "docker" | "podman");
+        let needs_blocking_probe = matches!(
+            backend.as_str(),
+            "docker" | "podman" | "wsl_bwrap" | "wsl-bwrap" | "bwrap" | "bubblewrap"
+        );
         let backend_for_probe = backend.clone();
         let img_for_probe = configured_image.clone();
         let active_profile = state.db.current().profile_name();
-        let mut summary = if probe_img {
+        let mut summary = if needs_blocking_probe {
             match tokio::time::timeout(
-                std::time::Duration::from_secs(3),
+                std::time::Duration::from_secs(6),
                 tokio::task::spawn_blocking(move || {
-                    hermes_tools::sandbox::sandbox_isolation_summary_with_image(
+                    hermes_tools::sandbox::sandbox_isolation_summary_live(
                         &backend_for_probe,
                         img_for_probe.as_deref(),
-                        true,
+                        force_refresh,
                     )
                 }),
             )
             .await
             {
                 Ok(Ok(val)) => val,
-                _ => hermes_tools::sandbox::sandbox_isolation_summary_with_image(
-                    &backend,
-                    configured_image.as_deref(),
-                    false,
-                ),
+                _ => {
+                    let mut fallback = hermes_tools::sandbox::sandbox_isolation_summary_with_image(
+                        &backend,
+                        configured_image.as_deref(),
+                        false,
+                    );
+                    if let Some(obj) = fallback.as_object_mut() {
+                        obj.insert(
+                            "live_probe".to_string(),
+                            json!({
+                                "state": "timeout",
+                                "ok": false,
+                                "isolated": false,
+                                "backend": backend,
+                                "backend_label": backend,
+                                "summary": format!("Live-Prüfung für '{backend}' abgelaufen (Timeout nach 6 s)"),
+                                "error_detail": "Die Hintergrundprüfung hat nicht rechtzeitig geantwortet (Daemon oder WSL2 startet ggf. noch).",
+                                "remediation_hint": "Prüfe, ob Docker Desktop bzw. WSL2 läuft, und klicke auf 'Neu prüfen'.",
+                                "remediation_cmd": serde_json::Value::Null
+                            }),
+                        );
+                    }
+                    fallback
+                }
             }
         } else {
-            hermes_tools::sandbox::sandbox_isolation_summary_with_image(
+            hermes_tools::sandbox::sandbox_isolation_summary_live(
                 &backend,
                 configured_image.as_deref(),
                 false,
@@ -1073,17 +1099,20 @@ impl GatewayServer {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
-        let probe_img = matches!(backend.as_str(), "docker" | "podman");
+        let needs_blocking_probe = matches!(
+            backend.as_str(),
+            "docker" | "podman" | "wsl_bwrap" | "wsl-bwrap" | "bwrap" | "bubblewrap"
+        );
         let backend_for_probe = backend.clone();
         let img_for_probe = configured_image.clone();
-        let sandbox_isolation = if probe_img {
+        let sandbox_isolation = if needs_blocking_probe {
             match tokio::time::timeout(
-                std::time::Duration::from_secs(3),
+                std::time::Duration::from_secs(4),
                 tokio::task::spawn_blocking(move || {
-                    hermes_tools::sandbox::sandbox_isolation_summary_with_image(
+                    hermes_tools::sandbox::sandbox_isolation_summary_live(
                         &backend_for_probe,
                         img_for_probe.as_deref(),
-                        true,
+                        false,
                     )
                 }),
             )
@@ -1097,7 +1126,7 @@ impl GatewayServer {
                 ),
             }
         } else {
-            hermes_tools::sandbox::sandbox_isolation_summary_with_image(
+            hermes_tools::sandbox::sandbox_isolation_summary_live(
                 &backend,
                 configured_image.as_deref(),
                 false,

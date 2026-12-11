@@ -227,7 +227,7 @@ fn dispatch_sessions_export(state: &AppState, id: Value, params: &Value) -> Stri
         include_reasoning: params
             .get("include_reasoning")
             .and_then(|v| v.as_bool())
-            .unwrap_or(true),
+            .unwrap_or(false),
         redact: params
             .get("redact")
             .and_then(|v| v.as_bool())

@@ -35,7 +35,8 @@ pub fn sanitize_memory_prompt_block(source: &str, raw: &str) -> String {
             || lower.contains("<system>")
             || lower.contains("</system>")
             || lower.contains("<<sys>>")
-            || lower.contains("<</sys>>");
+            || lower.contains("<</sys>>")
+            || lower.contains("[runtime-update");
         let shield = crate::untrusted_shield::inspect_untrusted_text(source, line);
         if has_raw_delimiter || shield.quarantined_count > 0 {
             sanitized_lines.push(format!(
@@ -376,6 +377,99 @@ impl AgentLoop {
             }
         }
 
+        // v0.5.18: Toolset `markdown_docs` ("Dokumentiere in Markdowns" & FOLDER_MEMORY.md)
+        if hermes_tools::toolsets::is_toolset_toggle_enabled(&cfg_map, "markdown_docs") {
+            let mut fm_candidates: Vec<(String, std::path::PathBuf, std::path::PathBuf)> =
+                Vec::new();
+            if let Some(ws) = &workspace_dir {
+                fm_candidates.push((
+                    "Projekt FOLDER_MEMORY.md".to_string(),
+                    ws.clone(),
+                    ws.join("FOLDER_MEMORY.md"),
+                ));
+                fm_candidates.push((
+                    "Projekt .hermes-docs/FOLDER_MEMORY.md".to_string(),
+                    ws.clone(),
+                    ws.join(".hermes-docs").join("FOLDER_MEMORY.md"),
+                ));
+            }
+            if let Some(am_dir) = cfg_map
+                .get("terminal.sandbox_always_mount_dir")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                let am_mode = hermes_tools::guardrails::parse_always_mount_mode(
+                    cfg_map
+                        .get("terminal.sandbox_always_mount_mode")
+                        .map(|s| s.as_str())
+                        .unwrap_or(""),
+                );
+                if matches!(am_mode, "ro" | "rw")
+                    && !hermes_tools::GuardrailConfig::is_broad_forbidden_workspace_root(am_dir)
+                {
+                    let am_path = std::path::PathBuf::from(am_dir);
+                    fm_candidates.push((
+                        "Shared FOLDER_MEMORY.md".to_string(),
+                        am_path.clone(),
+                        am_path.join("FOLDER_MEMORY.md"),
+                    ));
+                }
+            }
+            let fm_guard = hermes_tools::GuardrailConfig::from_configs(&cfg_map);
+            for (label, root_dir, cand) in fm_candidates {
+                let root_s = root_dir.to_string_lossy();
+                let cand_s = cand.to_string_lossy();
+                if let Ok(rm) = std::fs::symlink_metadata(&root_dir)
+                    && (hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&rm)
+                        || !rm.is_dir())
+                {
+                    continue;
+                }
+                // Audit HIGH-1 & MEDIUM-1: Intermediate Symlinks/Junctions (z. B. `.hermes-docs`)
+                // blockieren, kanonisches Containment prüfen und gebunden (6 KiB) per `O_NOFOLLOW` lesen.
+                if hermes_tools::GuardrailConfig::has_symlink_component_at_or_below(
+                    &cand_s, &root_s,
+                ) {
+                    continue;
+                }
+                let root_real = hermes_tools::GuardrailConfig::canonical_or_normalized(&root_s);
+                let cand_real = hermes_tools::GuardrailConfig::canonical_or_normalized(&cand_s);
+                if !hermes_tools::GuardrailConfig::path_within_root(&cand_real, &root_real)
+                    || fm_guard.path_blocked(&cand_s)
+                    || fm_guard.path_blocked(&cand_real)
+                {
+                    continue;
+                }
+                let Ok(mut f) = hermes_tools::file_ops::open_file_read_no_symlink(&cand) else {
+                    continue;
+                };
+                let mut buf: Vec<u8> = Vec::new();
+                use std::io::Read;
+                if f.by_ref().take(6145).read_to_end(&mut buf).is_err() {
+                    continue;
+                }
+                let truncated = buf.len() > 6144;
+                if truncated {
+                    buf.truncate(6144);
+                }
+                let mut doc = String::from_utf8_lossy(&buf).into_owned();
+                if truncated {
+                    doc.push_str("\n… [gekürzt]");
+                }
+                if !doc.trim().is_empty() {
+                    let sanitized = sanitize_memory_prompt_block(&label, &doc);
+                    soul.push_str(&format!("\n\n# Ordner-Gedächtnis ({label})\n{sanitized}"));
+                    break;
+                }
+            }
+            soul.push_str(
+                "\n\nMARKDOWN-DOKUMENTATION, ÜBERGABE-PROTOKOLL & FOLDER-MEMORY (`markdown_doc_write`, `folder_memory`):\n\
+                 - Nutze `markdown_doc_write` als fortlaufende Agent-Dokumentation, potenzielles Übergabe-Protokoll (`kind=\"handoff\"`) und Nachschlagewerk für spätere Fehlersuche (`kind=\"debug\"`): halte größere Arbeitsschritte, Analysen, Pläne, Checklisten (`- [x]` / `- [ ]`), verworfene Sackgassen, Ursachen und Lösungen strukturiert in Markdown fest.\n\
+                 - Zielort wird automatisch sauber gewählt: bei Programmierungen im aktiven Projekt-/Arbeitsverzeichnis (wenn schreibbar), ansonsten in einem schreibbaren Immer-Mount (`/shared`) oder isoliert in `/sandbox/.hermes-docs/`.\n\
+                 - Beachte bestehende `FOLDER_MEMORY.md`-Einträge stets und halte sie über `folder_memory` aktuell: `FOLDER_MEMORY.md` speichert ordner-/projektspezifisches Wissen (wichtige Dateien, Build-/Test-Eigenheiten, gelöste Bugs, Architektur-Hinweise, aktueller Wiedereinstiegspunkt), das zu spezifisch für das globale `MEMORY.md` ist, aber einer neuen Session auf demselben Code den sofortigen Wiedereinstieg ermöglicht.",
+            );
+        }
+
         soul.push_str(tool_instruction);
 
         let cwd_dir = workspace_dir
@@ -530,6 +624,9 @@ impl AgentLoop {
         if let Some(gk_block) = format_prompt_gatekeeper_directive(eff_gatekeeper) {
             soul.push_str(gk_block);
         }
+        soul.push_str(
+            "\n\nSESSION-STABILITÄT (KV-CACHE): Dieser System-Prompt bleibt für die gesamte Session unverändert eingefroren. Falls sich während der Session Arbeitsverzeichnis, Sandbox-Backend, Ordner-Freigaben, Freigabemodus oder ein Live-PC-Lease ändern, erhältst du dies als `[RUNTIME-UPDATE]`-Hinweis am jeweiligen Turn; diese Hinweise überschreiben den Initialzustand.",
+        );
 
         soul
     }

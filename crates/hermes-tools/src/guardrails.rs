@@ -441,7 +441,7 @@ fn ensure_attachment_dir_no_symlink(
     strict_private: bool,
 ) -> bool {
     let verify_existing = |meta: &std::fs::Metadata| -> bool {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        if GuardrailConfig::is_symlink_or_reparse_meta(meta) || !meta.is_dir() {
             return false;
         }
         #[cfg(unix)]
@@ -1255,13 +1255,63 @@ impl GuardrailConfig {
 
     /// v0.5.13 (Audit C2): Prüft ab `candidate` aufwärts bis einschließlich `root`, ob eine
     /// existierende Komponente ein Symlink (inkl. dangling Symlink / Junction) ist.
+    /// v0.5.18 (Audit HIGH-1): Erkennt Symlinks UND Windows-NTFS-Junctions/Reparse-Points
+    /// (`FILE_ATTRIBUTE_REPARSE_POINT = 0x0400`), da Rusts `file_type().is_symlink()` unter
+    /// Windows Directory-Junctions (`mklink /J`) sonst als normale Verzeichnisse meldet.
+    pub fn is_symlink_or_reparse_meta(meta: &std::fs::Metadata) -> bool {
+        if meta.file_type().is_symlink() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if (meta.file_attributes() & 0x0400) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// v0.5.18 (Audit HIGH-3): Erkennt reservierte Windows-DOS-Gerätenamen (`CON`, `PRN`, `AUX`,
+    /// `NUL`, `COM1..9`, `LPT1..9`, inkl. Erweiterungen wie `NUL.txt`).
+    pub fn is_windows_reserved_device_segment(seg: &str) -> bool {
+        let stem = seg.split('.').next().unwrap_or(seg).trim();
+        matches!(
+            stem.to_ascii_uppercase().as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+                | "CONIN$"
+                | "CONOUT$"
+        )
+    }
+
     pub fn has_symlink_component_at_or_below(candidate: &str, root: &str) -> bool {
         let root_norm = Self::normalize_path(root);
         for raw in [candidate.to_string(), Self::normalize_path(candidate)] {
             let mut cur = std::path::Path::new(&raw);
             loop {
                 if let Ok(meta) = std::fs::symlink_metadata(cur)
-                    && meta.file_type().is_symlink()
+                    && Self::is_symlink_or_reparse_meta(&meta)
                 {
                     return true;
                 }
@@ -1900,7 +1950,7 @@ impl GuardrailConfig {
         let mut cur = p;
         loop {
             if let Ok(meta) = std::fs::symlink_metadata(cur)
-                && meta.file_type().is_symlink()
+                && Self::is_symlink_or_reparse_meta(&meta)
                 && let Ok(link_target) = std::fs::read_link(cur)
             {
                 let mut resolved = if link_target.is_absolute() {
@@ -2754,7 +2804,7 @@ impl GuardrailConfig {
         let Ok(meta) = std::fs::symlink_metadata(&dir) else {
             return false;
         };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        if Self::is_symlink_or_reparse_meta(&meta) || !meta.is_dir() {
             return false;
         }
         #[cfg(unix)]
@@ -2793,7 +2843,7 @@ impl GuardrailConfig {
         let Ok(meta) = std::fs::symlink_metadata(&profile_dir) else {
             return false;
         };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        if Self::is_symlink_or_reparse_meta(&meta) || !meta.is_dir() {
             return false;
         }
         #[cfg(unix)]
@@ -2986,6 +3036,18 @@ impl GuardrailConfig {
                     trimmed
                 ));
             }
+            if seg.ends_with('.') || seg.ends_with(' ') {
+                return Err(format!(
+                    "Ungültiges Pfadsegment (abschließender Punkt/Leerzeichen) in /sandbox blockiert: {}",
+                    trimmed
+                ));
+            }
+            if Self::is_windows_reserved_device_segment(seg) {
+                return Err(format!(
+                    "Reservierter Gerätename in /sandbox blockiert: {}",
+                    trimmed
+                ));
+            }
             segments.push(seg);
         }
         let own_base = if is_parent_explicit {
@@ -3009,7 +3071,7 @@ impl GuardrailConfig {
         let mut bases: Vec<std::path::PathBuf> = Vec::new();
         for b in [own_base, parent_base].into_iter().flatten() {
             if let Ok(meta) = std::fs::symlink_metadata(&b)
-                && !meta.file_type().is_symlink()
+                && !Self::is_symlink_or_reparse_meta(&meta)
                 && meta.is_dir()
             {
                 bases.push(b);
@@ -3030,14 +3092,14 @@ impl GuardrailConfig {
             for seg in &segments {
                 joined.push(seg);
             }
-            // Prüfe bestehende Zwischen- und Zielsegmente auf Symlinks (keine Symlink-Escapes!)
+            // Prüfe bestehende Zwischen- und Zielsegmente auf Symlinks/Junctions (keine Symlink-/Reparse-Escapes!)
             let mut cursor = base.clone();
             for seg in &segments {
                 cursor.push(seg);
                 if let Ok(meta) = std::fs::symlink_metadata(&cursor)
-                    && meta.file_type().is_symlink()
+                    && Self::is_symlink_or_reparse_meta(&meta)
                 {
-                    return Err(format!("Symlink in /sandbox blockiert: {}", trimmed));
+                    return Err(format!("Symlink/Junction in /sandbox blockiert: {}", trimmed));
                 }
             }
             let base_real = Self::canonical_or_normalized(&base.to_string_lossy());
@@ -3124,9 +3186,9 @@ impl GuardrailConfig {
                 raw_base
             ));
         };
-        if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
+        if Self::is_symlink_or_reparse_meta(&base_meta) || !base_meta.is_dir() {
             return Err(format!(
-                "Immer-Mount-Verzeichnis (/shared) ist kein gültiger Ordner (Symlink blockiert): {}",
+                "Immer-Mount-Verzeichnis (/shared) ist kein gültiger Ordner (Symlink/Junction blockiert): {}",
                 raw_base
             ));
         }
@@ -3134,9 +3196,9 @@ impl GuardrailConfig {
         for seg in &segments {
             joined.push(seg);
             if let Ok(meta) = std::fs::symlink_metadata(&joined)
-                && meta.file_type().is_symlink()
+                && Self::is_symlink_or_reparse_meta(&meta)
             {
-                return Err(format!("Symlink in /shared blockiert: {}", trimmed));
+                return Err(format!("Symlink/Junction in /shared blockiert: {}", trimmed));
             }
         }
         let base_real = Self::canonical_or_normalized(&base.to_string_lossy());
@@ -3210,9 +3272,9 @@ impl GuardrailConfig {
                 raw_base
             ));
         };
-        if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
+        if Self::is_symlink_or_reparse_meta(&base_meta) || !base_meta.is_dir() {
             return Err(format!(
-                "Skill-Verzeichnis (/skills) ist kein gültiger Ordner (Symlink blockiert): {}",
+                "Skill-Verzeichnis (/skills) ist kein gültiger Ordner (Symlink/Junction blockiert): {}",
                 raw_base
             ));
         }
@@ -3220,9 +3282,9 @@ impl GuardrailConfig {
         for seg in &segments {
             joined.push(seg);
             if let Ok(meta) = std::fs::symlink_metadata(&joined)
-                && meta.file_type().is_symlink()
+                && Self::is_symlink_or_reparse_meta(&meta)
             {
-                return Err(format!("Symlink in /skills blockiert: {}", trimmed));
+                return Err(format!("Symlink/Junction in /skills blockiert: {}", trimmed));
             }
         }
         let base_real = Self::canonical_or_normalized(&base.to_string_lossy());
@@ -3254,7 +3316,7 @@ impl GuardrailConfig {
         let Ok(meta) = std::fs::symlink_metadata(raw_base) else {
             return false;
         };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        if Self::is_symlink_or_reparse_meta(&meta) || !meta.is_dir() {
             return false;
         }
         let base_real = Self::canonical_or_normalized(raw_base);
@@ -3531,7 +3593,7 @@ impl GuardrailConfig {
         let Ok(meta) = std::fs::symlink_metadata(&dir) else {
             return false;
         };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        if Self::is_symlink_or_reparse_meta(&meta) || !meta.is_dir() {
             return false;
         }
         #[cfg(unix)]
@@ -3571,7 +3633,7 @@ impl GuardrailConfig {
         let Ok(meta) = std::fs::symlink_metadata(&profile_dir) else {
             return false;
         };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        if Self::is_symlink_or_reparse_meta(&meta) || !meta.is_dir() {
             return false;
         }
         #[cfg(unix)]

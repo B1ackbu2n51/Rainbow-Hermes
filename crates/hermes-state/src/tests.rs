@@ -1792,4 +1792,83 @@ use hermes_types::{Message, Role, ToolCall};
         );
         Ok(())
     }
+
+    #[test]
+    fn v0518_session_runtime_state_and_deltas_persist_and_cascade_on_delete() -> Result<()> {
+        let db = StateDb::open_in_memory()?;
+        db.create_session("s-rt-1", "desktop", Some("qwen4"))?;
+        assert_eq!(db.get_session_last_runtime_state("s-rt-1")?, None);
+
+        db.set_session_last_runtime_state("s-rt-1", r#"{"cwd":"C:\\work","lease_active":false}"#)?;
+        assert_eq!(
+            db.get_session_last_runtime_state("s-rt-1")?.as_deref(),
+            Some(r#"{"cwd":"C:\\work","lease_active":false}"#)
+        );
+
+        db.save_message_runtime_delta("s-rt-1", "msg-u2", "[RUNTIME-UPDATE]\n- Lease aktiv")?;
+        let deltas = db.get_session_runtime_deltas("s-rt-1")?;
+        assert_eq!(
+            deltas.get("msg-u2").map(String::as_str),
+            Some("[RUNTIME-UPDATE]\n- Lease aktiv")
+        );
+
+        // Audit MEDIUM-5: Fork copies runtime state and remaps deltas to fresh message_uids;
+        // rewind clears stale runtime state and deactivated deltas.
+        let u1 = hermes_types::Message {
+            id: "msg-u1".into(),
+            role: hermes_types::Role::User,
+            content: Some("Turn 1".into()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            reasoning: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        };
+        db.append_message("s-rt-1", &u1)?;
+        let u2 = hermes_types::Message {
+            id: "msg-u2".into(),
+            role: hermes_types::Role::User,
+            content: Some("Turn 2".into()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            reasoning: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        };
+        db.append_message("s-rt-1", &u2)?;
+        db.fork_session_with_options("s-rt-1", "s-rt-fork", None, None, None)?;
+        assert_eq!(
+            db.get_session_last_runtime_state("s-rt-fork")?.as_deref(),
+            Some(r#"{"cwd":"C:\\work","lease_active":false}"#)
+        );
+        let fork_deltas = db.get_session_runtime_deltas("s-rt-fork")?;
+        assert_eq!(fork_deltas.len(), 1, "fork must remap message_uid delta");
+        assert!(
+            fork_deltas.values().any(|v| v == "[RUNTIME-UPDATE]\n- Lease aktiv"),
+            "forked delta content mismatch: {fork_deltas:?}"
+        );
+        assert!(
+            !fork_deltas.contains_key("msg-u2"),
+            "forked delta must use fresh_uid, not parent uid"
+        );
+        db.rewind_to_user_turn("s-rt-1", 2)?;
+        assert_eq!(
+            db.get_session_last_runtime_state("s-rt-1")?,
+            None,
+            "rewind must reset runtime state so next turn reconciles cleanly"
+        );
+        assert!(
+            db.get_session_runtime_deltas("s-rt-1")?.is_empty(),
+            "rewind must remove deltas of deactivated messages"
+        );
+
+        // Cascade delete cleans up both runtime tables cleanly
+        db.delete_session("s-rt-1")?;
+        db.delete_session("s-rt-fork")?;
+        assert_eq!(db.get_session_last_runtime_state("s-rt-1")?, None);
+        assert!(db.get_session_runtime_deltas("s-rt-1")?.is_empty());
+        Ok(())
+    }
 }

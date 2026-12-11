@@ -268,6 +268,18 @@ impl GatewayServer {
                 post(Self::session_sandbox_files_promote_handler),
             )
             .route(
+                "/api/sessions/{id}/sandbox-files/to-artifact",
+                post(Self::session_sandbox_files_to_artifact_handler),
+            )
+            .route(
+                "/api/sessions/{id}/sandbox-files/delete",
+                post(Self::session_sandbox_files_delete_handler),
+            )
+            .route(
+                "/api/sessions/{id}/sandbox-files/download",
+                get(Self::session_sandbox_files_download_handler),
+            )
+            .route(
                 "/api/security/prompt-guard/scan",
                 post(Self::prompt_guard_scan_handler),
             )
@@ -415,6 +427,10 @@ impl GatewayServer {
             .route("/api/messaging/telegram/me", get(Self::telegram_me_handler))
             // Artifacts & Desktop Preview Bridge Routes
             .route("/api/artifacts/list", get(Self::artifacts_list_handler))
+            .route(
+                "/api/artifacts/sandbox-files",
+                get(Self::artifacts_sandbox_files_list_handler),
+            )
             .route("/api/artifacts/read", get(Self::artifacts_read_handler))
             .route("/api/artifacts/open", post(Self::artifacts_open_handler))
             .route("/api/artifacts/save", post(Self::artifacts_save_handler))

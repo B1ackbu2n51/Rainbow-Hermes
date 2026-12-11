@@ -116,9 +116,13 @@ function applyLanguage() {
         const lbl = rewBtn.querySelector('span:last-child');
         if (lbl) lbl.textContent = t('btn_rewind');
     }
-    const livePillName = document.getElementById('composer-live-pill-name');
-    if (livePillName && /^(Sandbox-Modus|Sandbox mode)$/i.test(String(livePillName.textContent || '').trim())) {
-        livePillName.textContent = t('live_sandbox_mode');
+    if (typeof renderLiveLeaseUi === 'function') {
+        renderLiveLeaseUi();
+    } else {
+        const livePillName = document.getElementById('composer-live-pill-name');
+        if (livePillName && /^(Sandbox-Modus|Sandbox mode)$/i.test(String(livePillName.textContent || '').trim())) {
+            livePillName.textContent = t('live_sandbox_mode');
+        }
     }
     const rPill = document.getElementById('composer-reasoning-pill-name');
     if (rPill) {
@@ -551,11 +555,134 @@ let _inChatSearchMatches = [];
 let _inChatSearchCursor = -1;
 let _activeInChatHitRowId = null;
 
+function stripInlineThinkingForExport(raw) {
+    const src = String(raw || '');
+    const pairs = [
+        ['<think>', '</think>'],
+        ['<thought>', '</thought>'],
+        ['<reasoning>', '</reasoning>'],
+    ];
+    const len = src.length;
+    let out = '';
+    let i = 0;
+    let atLineStart = true;
+    let fence = null; // { ch, count }
+    let inlineTicks = 0;
+
+    function startsWithCI(pos, needle) {
+        return src.slice(pos, pos + needle.length).toLowerCase() === needle;
+    }
+
+    while (i < len) {
+        // 1. Fenced-Codeblocks schützen (``` oder ~~~ am Zeilenanfang)
+        if (inlineTicks === 0 && atLineStart) {
+            let ws = i;
+            let spaces = 0;
+            while (ws < len && src[ws] === ' ' && spaces < 3) { ws++; spaces++; }
+            if (ws < len && (src[ws] === '`' || src[ws] === '~')) {
+                const ch = src[ws];
+                let cnt = 0;
+                while (ws + cnt < len && src[ws + cnt] === ch) cnt++;
+                if (cnt >= 3) {
+                    const nl = src.indexOf('\n', i);
+                    const lineEnd = nl >= 0 ? nl + 1 : len;
+                    if (!fence) {
+                        fence = { ch, count: cnt };
+                        out += src.slice(i, lineEnd);
+                        i = lineEnd;
+                        atLineStart = true;
+                        continue;
+                    }
+                    if (fence.ch === ch && cnt >= fence.count && !src.slice(ws + cnt, lineEnd).trim()) {
+                        fence = null;
+                        out += src.slice(i, lineEnd);
+                        i = lineEnd;
+                        atLineStart = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        if (fence) {
+            const nl = src.indexOf('\n', i);
+            const lineEnd = nl >= 0 ? nl + 1 : len;
+            out += src.slice(i, lineEnd);
+            i = lineEnd;
+            atLineStart = true;
+            continue;
+        }
+        // 2. Inline-Code-Spans schützen (`<think>`)
+        if (src[i] === '`') {
+            let cnt = 0;
+            while (i + cnt < len && src[i + cnt] === '`') cnt++;
+            if (inlineTicks === 0) inlineTicks = cnt;
+            else if (cnt === inlineTicks) inlineTicks = 0;
+            out += src.slice(i, i + cnt);
+            i += cnt;
+            atLineStart = false;
+            continue;
+        }
+        if (inlineTicks === 0 && src[i] === '<') {
+            let matched = null;
+            for (const p of pairs) {
+                if (startsWithCI(i, p[0])) { matched = p; break; }
+            }
+            if (matched) {
+                const [open, close] = matched;
+                const lowerTail = src.slice(i + open.length).toLowerCase();
+                const relEnd = lowerTail.indexOf(close);
+                if (relEnd >= 0) {
+                    i = i + open.length + relEnd + close.length;
+                    atLineStart = i === 0 || src[i - 1] === '\n';
+                    continue;
+                }
+                break;
+            }
+            let closeLen = 0;
+            for (const [, close] of pairs) {
+                if (startsWithCI(i, close)) { closeLen = close.length; break; }
+            }
+            if (closeLen > 0) {
+                out = '';
+                i += closeLen;
+                atLineStart = true;
+                continue;
+            }
+        }
+        const ch = src[i];
+        out += ch;
+        atLineStart = ch === '\n';
+        i++;
+    }
+    return out.replace(/\n{3,}/g, '\n\n').trim();
+}
+
+function messageHasThinkingChain(m) {
+    if (!m || typeof m !== 'object') return false;
+    if (typeof m.reasoning === 'string' && m.reasoning.trim()) return true;
+    const txt = String((m.role === 'assistant' && m.finalText) ? m.finalText : (m.text || m.content || ''));
+    if (!/<\/?(?:think|thought|reasoning)>/i.test(txt)) return false;
+    return stripInlineThinkingForExport(txt) !== txt.replace(/\n{3,}/g, '\n\n').trim();
+}
+
 function toggleChatExportMenu(e) {
     if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
     if (typeof closeAllHeaderMenus === 'function') closeAllHeaderMenus('chat-export-menu');
     const menu = document.getElementById('chat-export-menu');
-    if (menu) menu.classList.toggle('open');
+    if (menu) {
+        const opening = !menu.classList.contains('open');
+        if (opening) {
+            const curTab = (typeof chatTabs !== 'undefined' && Array.isArray(chatTabs) && typeof activeChatTabIndex === 'number')
+                ? chatTabs[activeChatTabIndex]
+                : null;
+            const hasThink = Boolean(curTab && Array.isArray(curTab.messages) && curTab.messages.some(messageHasThinkingChain));
+            const row = document.getElementById('cexp-thinking-row');
+            const chk = document.getElementById('cexp-include-thinking');
+            if (chk) chk.checked = false;
+            if (row) row.style.display = hasThink ? 'flex' : 'none';
+        }
+        menu.classList.toggle('open');
+    }
 }
 
 function closeChatExportMenu() {
@@ -579,9 +706,20 @@ async function exportActiveSession(format, sessionIdOverride) {
     const msgQuery = (arguments.length >= 3 && arguments[2] && Number.isFinite(Number(arguments[2])))
         ? `&message_id=${encodeURIComponent(String(arguments[2]))}`
         : '';
+    let includeReasoning = false;
+    if (arguments.length >= 4 && typeof arguments[3] === 'boolean') {
+        includeReasoning = arguments[3];
+    } else if (!msgQuery) {
+        const chk = document.getElementById('cexp-include-thinking');
+        const row = document.getElementById('cexp-thinking-row');
+        if (chk && row && row.style.display !== 'none') {
+            includeReasoning = !!chk.checked;
+        }
+    }
+    const reasonQuery = `&include_reasoning=${includeReasoning ? 'true' : 'false'}`;
     try {
         // Primär: direkt im lokalen Export-Ordner speichern, damit der volle Pfad sichtbar & per Explorer öffenbar ist.
-        const saveRes = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sid)}/export/save?format=${fmt}${msgQuery}`, {
+        const saveRes = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sid)}/export/save?format=${fmt}${msgQuery}${reasonQuery}`, {
             method: 'POST'
         });
         const saved = await saveRes.json().catch(() => null);
@@ -597,7 +735,7 @@ async function exportActiveSession(format, sessionIdOverride) {
             return;
         }
         // Fallback (z. B. reiner Remote-Browser): klassischer Blob-Download
-        const r = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sid)}/export?format=${fmt}${msgQuery}`);
+        const r = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sid)}/export?format=${fmt}${msgQuery}${reasonQuery}`);
         const d = await r.json();
         if (!d.ok) {
             if (typeof showButterbarNotice === 'function') showButterbarNotice('Export fehlgeschlagen: ' + (d.error || '?'));
@@ -870,6 +1008,11 @@ function openMsgContextMenu(clientX, clientY, bubble) {
         sessionId: curTab.sessionId,
         role: resolved.role,
         text: resolved.text,
+        reasoning: String(resolved.reasoning || ''),
+        hasReasoning: Boolean(
+            resolved.hasReasoning
+            || messageHasThinkingChain({ role: resolved.role, text: resolved.text, reasoning: resolved.reasoning })
+        ),
         selectedText: activeSel,
         attachments: Array.isArray(resolved.attachments) ? resolved.attachments : [],
         index: resolved.index
@@ -877,6 +1020,10 @@ function openMsgContextMenu(clientX, clientY, bubble) {
     const menu = document.getElementById('msg-context-menu'); if (!menu) return;
     const copySelItem = menu.querySelector('[data-ctx-action="copy-selection"]');
     if (copySelItem) copySelItem.style.display = activeSel ? '' : 'none';
+    const thinkRow = document.getElementById('mctx-thinking-row');
+    const thinkChk = document.getElementById('mctx-include-thinking');
+    if (thinkChk) thinkChk.checked = false;
+    if (thinkRow) thinkRow.style.display = ctxMenuTarget.hasReasoning ? 'flex' : 'none';
     // Rewind/Branch brauchen eine persistierte rowId → sonst ausblenden.
     ['rewind', 'branch'].forEach(a => {
         const item = menu.querySelector('[data-ctx-action="' + a + '"]');
@@ -967,23 +1114,35 @@ async function ctxMenuAction(action) {
         }
         if (action && action.startsWith('export-')) {
             const fmt = action.slice('export-'.length);
+            const thinkRow = document.getElementById('mctx-thinking-row');
+            const thinkChk = document.getElementById('mctx-include-thinking');
+            const includeThinking = Boolean(thinkRow && thinkRow.style.display !== 'none' && thinkChk && thinkChk.checked);
             if (rowId && sessionId) {
-                await exportActiveSession(fmt, sessionId, rowId);
+                await exportActiveSession(fmt, sessionId, rowId, includeThinking);
             } else {
                 // Fallback für noch nicht persistierte Live-Nachrichten: lokaler Datei-Download
-                const txt = String(ctxMenuTarget.text || '');
+                const rawTxt = String(ctxMenuTarget.text || '');
+                const txt = (!includeThinking && ctxMenuTarget.role === 'assistant')
+                    ? stripInlineThinkingForExport(rawTxt)
+                    : rawTxt;
+                const reasoningTxt = includeThinking ? String(ctxMenuTarget.reasoning || '').trim() : '';
                 const roleLabel = ctxMenuTarget.role === 'user' ? 'Nutzer' : 'Hermes';
-                let payload = txt;
+                let payload = reasoningTxt ? `--- Denkprozess ---\n${reasoningTxt}\n-------------------\n${txt}` : txt;
                 if (fmt === 'json') {
-                    payload = JSON.stringify({ session_id: sessionId, role: ctxMenuTarget.role, content: txt, exported_at: new Date().toISOString() }, null, 2);
+                    const obj = { session_id: sessionId, role: ctxMenuTarget.role, content: txt, exported_at: new Date().toISOString() };
+                    if (reasoningTxt) obj.reasoning = reasoningTxt;
+                    payload = JSON.stringify(obj, null, 2);
                 } else if (fmt === 'html') {
-                    const esc = txt.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-                    payload = `<!DOCTYPE html><html lang="de"><head><meta charset="utf-8"><title>Hermes Antwort</title><style>body{font-family:system-ui,sans-serif;max-width:860px;margin:24px auto;padding:0 16px;white-space:pre-wrap;line-height:1.55;}</style></head><body><h2>${roleLabel}</h2><div>${esc}</div></body></html>`;
+                    const escH = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+                    const rBlock = reasoningTxt ? `<details><summary>Denkprozess / CoT</summary><pre>${escH(reasoningTxt)}</pre></details>` : '';
+                    payload = `<!DOCTYPE html><html lang="de"><head><meta charset="utf-8"><title>Hermes Antwort</title><style>body{font-family:system-ui,sans-serif;max-width:860px;margin:24px auto;padding:0 16px;white-space:pre-wrap;line-height:1.55;}</style></head><body><h2>${roleLabel}</h2>${rBlock}<div>${escH(txt)}</div></body></html>`;
                 } else if (fmt === 'rtf') {
-                    const rtfEsc = txt.replace(/\\/g, '\\\\').replace(/\{/g, '\\{').replace(/\}/g, '\\}').replace(/\r?\n/g, '\\line\n').replace(/[^\x20-\x7e\n]/g, c => `\\u${c.charCodeAt(0)}?`);
-                    payload = `{\\rtf1\\ansi\\ansicpg1252\\deff0{\\fonttbl{\\f0 Segoe UI;}}\\f0\\fs22{\\b ${roleLabel}}\\par\n${rtfEsc}\\par\n}`;
+                    const toRtf = s => String(s).replace(/\\/g, '\\\\').replace(/\{/g, '\\{').replace(/\}/g, '\\}').replace(/\r?\n/g, '\\line\n').replace(/[^\x20-\x7e\n]/g, c => `\\u${c.charCodeAt(0)}?`);
+                    const rRtf = reasoningTxt ? `{\\i\\fs19 [Denkprozess]\\line ${toRtf(reasoningTxt)}}\\par\n` : '';
+                    payload = `{\\rtf1\\ansi\\ansicpg1252\\deff0{\\fonttbl{\\f0 Segoe UI;}}\\f0\\fs22{\\b ${roleLabel}}\\par\n${rRtf}${toRtf(txt)}\\par\n}`;
                 } else if (fmt === 'md') {
-                    payload = `## ${roleLabel}\n\n${txt}\n`;
+                    const rMd = reasoningTxt ? `<details>\n<summary>🧠 Denkprozess / CoT</summary>\n\n${reasoningTxt}\n\n</details>\n\n` : '';
+                    payload = `## ${roleLabel}\n\n${rMd}${txt}\n`;
                 }
                 const blob = new Blob([payload], { type: 'text/plain;charset=utf-8' });
                 const url = URL.createObjectURL(blob);
@@ -2236,11 +2395,11 @@ function wizardRenderStepContent(stepIdx, readiness) {
                     <div class="wizard-label">VRAM-Schutzdeckel (<code>compression.max_active_tokens</code>) — <strong id="wizard-max-active-lbl">${maxTok > 0 ? (maxTok >= 1048576 ? `${(maxTok / 1048576).toFixed(2).replace(/\.?0+$/, '')}M` : `${Math.round(maxTok / 1024)}k`) : 'Aus'}</strong></div>
                     <div class="wizard-hint">Optionales Limit aktiver Tokens bis 1M+ (standardmäßig deaktiviert: 0 = Aus).</div>
                     <div style="display:flex; align-items:center; gap:0.5rem; margin-top:0.3rem;">
-                        <input type="range" min="0" max="${Math.max(1048576, maxTok)}" step="8192" class="input-range" style="flex:1; min-width:140px;" value="${wizardEscAttr(maxTok)}" data-wiz-key="compression.max_active_tokens" data-on-input="wizardHandleControl(this)">
-                        <input type="number" min="0" max="2097152" step="8192" class="input-text" style="width:115px;" value="${wizardEscAttr(wizardVal('compression.max_active_tokens'))}" data-wiz-key="compression.max_active_tokens" data-on-input="wizardHandleControl(this)">
+                        <input type="range" min="0" max="${(() => { const l = (typeof getEffectiveInferenceContextLimits === 'function') ? getEffectiveInferenceContextLimits(wizardVal('model')).effectiveMax : 0; return l > 0 ? l : Math.max(1048576, maxTok); })()}" step="8192" class="input-range" style="flex:1; min-width:140px;" value="${wizardEscAttr(maxTok)}" data-wiz-key="compression.max_active_tokens" data-on-input="wizardHandleControl(this)">
+                        <input type="number" min="0" max="${(() => { const l = (typeof getEffectiveInferenceContextLimits === 'function') ? getEffectiveInferenceContextLimits(wizardVal('model')).effectiveMax : 0; return l > 0 ? l : 2097152; })()}" step="8192" class="input-text" style="width:115px;" value="${wizardEscAttr(wizardVal('compression.max_active_tokens'))}" data-wiz-key="compression.max_active_tokens" data-on-input="wizardHandleControl(this)">
                     </div>
                     <div class="wizard-chip-row" style="margin-top:0.3rem;">
-                        ${[0, 65536, 131072, 262144, 524288, 1048576].map((n) => `<button type="button" class="wizard-chip ${maxTok === n ? 'active' : ''}" data-max-tok="${n}" data-on-click="wizardSetMaxTokens(this.dataset.maxTok)">${n === 0 ? 'Aus (0) ★' : (n >= 1048576 ? '1M' : `${Math.round(n / 1024)}k`)}</button>`).join('')}
+                        ${(() => { const lim = (typeof getEffectiveInferenceContextLimits === 'function') ? getEffectiveInferenceContextLimits(wizardVal('model')).effectiveMax : 0; const chips = [0, 65536, 131072, 262144, 524288, 1048576].filter((n) => n === 0 || lim <= 0 || n <= lim); return chips.map((n) => `<button type="button" class="wizard-chip ${maxTok === n ? 'active' : ''}" data-max-tok="${n}" data-on-click="wizardSetMaxTokens(this.dataset.maxTok)">${n === 0 ? 'Aus (0) ★' : (n >= 1048576 ? '1M' : `${Math.round(n / 1024)}k`)}</button>`).join(''); })()}
                     </div>
                 </div>
             </div>

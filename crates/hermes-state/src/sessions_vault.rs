@@ -117,6 +117,78 @@ impl StateDb {
         self.write_session_system_prompt(session_id, prompt, true)
     }
 
+    /// v0.5.18: Liest den zuletzt für diese Session angekündigten Laufzeit-/Berechtigungs-Snapshot.
+    pub fn get_session_last_runtime_state(&self, session_id: &str) -> Result<Option<String>> {
+        let conn = self.read_conn();
+        let val: Option<String> = conn
+            .query_row(
+                "SELECT snapshot_json FROM session_runtime_state WHERE session_id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .ok();
+        Ok(val.filter(|s| !s.trim().is_empty()))
+    }
+
+    /// v0.5.18: Speichert den aktuellen Laufzeit-/Berechtigungs-Snapshot einer Session (Upsert).
+    pub fn set_session_last_runtime_state(
+        &self,
+        session_id: &str,
+        snapshot_json: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock();
+        let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+        conn.execute(
+            "INSERT INTO session_runtime_state (session_id, snapshot_json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(session_id) DO UPDATE SET snapshot_json = excluded.snapshot_json, updated_at = excluded.updated_at",
+            params![session_id, snapshot_json, now],
+        )?;
+        Ok(())
+    }
+
+    /// v0.5.18: Persistiert einen KV-Cache-stabilen `[RUNTIME-UPDATE]`-Delta-Hinweis für genau
+    /// eine User-Nachricht (`message_uid`), sodass spätere Turns denselben Byte-Präfix erzeugen,
+    /// ohne die sichtbare Nutzernachricht in der UI zu verändern.
+    pub fn save_message_runtime_delta(
+        &self,
+        session_id: &str,
+        message_uid: &str,
+        delta_text: &str,
+    ) -> Result<()> {
+        if message_uid.trim().is_empty() || delta_text.trim().is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock();
+        let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+        conn.execute(
+            "INSERT INTO session_runtime_deltas (message_uid, session_id, delta_text, created_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(message_uid) DO UPDATE SET delta_text = excluded.delta_text",
+            params![message_uid, session_id, delta_text, now],
+        )?;
+        Ok(())
+    }
+
+    /// v0.5.18: Lädt alle persistierten `[RUNTIME-UPDATE]`-Deltas einer Session (`message_uid -> delta_text`).
+    pub fn get_session_runtime_deltas(
+        &self,
+        session_id: &str,
+    ) -> Result<std::collections::HashMap<String, String>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT message_uid, delta_text FROM session_runtime_deltas WHERE session_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![session_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut map = std::collections::HashMap::new();
+        for row in rows.flatten() {
+            map.insert(row.0, row.1);
+        }
+        Ok(map)
+    }
+
     fn write_session_system_prompt(
         &self,
         session_id: &str,

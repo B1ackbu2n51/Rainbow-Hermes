@@ -2698,7 +2698,9 @@
            ARTIFACTS VIEWER & BROWSER CONTROLLER
            ---------------------------------------------------------------------- */
         let activeArtifactsList = [];
+        let activeSandboxFilesList = [];
         let selectedArtifact = null;
+        let selectedSandboxFile = null;
 
         function switchArtTab(tab) {
             document.querySelectorAll("#view-artifacts .nav-item").forEach(i => i.classList.remove("active"));
@@ -2709,34 +2711,37 @@
 
         async function renderArtifacts(tab) {
             const body = document.getElementById("artifacts-body");
+            const isSandboxTab = tab === 'sandbox';
             body.innerHTML = `
                 <div class="page-header">
                     <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem;">
                         <div>
-                            <h1 class="page-title">📦 Artefakte &amp; Berichte</h1>
-                            <p class="page-desc">Durchsuche, öffne und verwalte vom Agenten generierte Berichte, HTML-Dashboards, Bilder und Dateien.</p>
+                            <h1 class="page-title">${isSandboxTab ? '🧪 Sandbox-Dateien (Sessions)' : '📦 Artefakte &amp; Berichte'}</h1>
+                            <p class="page-desc">${isSandboxTab
+                                ? 'Isolierte Arbeitsdateien aus <code>/sandbox</code> deiner Sessions. Bleiben bewusst von den dauerhaften Artefakten getrennt — per Klick prüfen, herunterladen, als Artefakt speichern oder ins Projekt übernehmen.'
+                                : 'Durchsuche, öffne und verwalte vom Agenten generierte Berichte, HTML-Dashboards, Bilder und Dateien.'}</p>
                         </div>
                         <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
                             <span class="badge-status" id="art-count-badge">Lade...</span>
-                            <button type="button" class="btn-outline" style="font-size:0.76rem; padding:0.35rem 0.7rem;" data-on-click="reloadActiveArtifactsView()" title="Artefakt-Liste neu laden">↻ Aktualisieren</button>
-                            <button type="button" class="btn-outline" id="btn-clear-all-artifacts" style="font-size:0.76rem; padding:0.35rem 0.75rem; border-color:#ef4444; color:#f87171;" data-on-click="clearAllArtifacts()" title="Alle Artefakte und Vorschauen löschen">🗑️ Alle Artefakte löschen</button>
+                            <button type="button" class="btn-outline" style="font-size:0.76rem; padding:0.35rem 0.7rem;" data-on-click="reloadActiveArtifactsView()" title="Liste neu laden">↻ Aktualisieren</button>
+                            ${isSandboxTab ? '' : `<button type="button" class="btn-outline" id="btn-clear-all-artifacts" style="font-size:0.76rem; padding:0.35rem 0.75rem; border-color:#ef4444; color:#f87171;" data-on-click="clearAllArtifacts()" title="Alle Artefakte und Vorschauen löschen">🗑️ Alle Artefakte löschen</button>`}
                         </div>
                     </div>
                 </div>
 
                 <div style="margin-bottom:0.75rem;">
-                    <input type="text" class="input-text" id="artifacts-search-input" placeholder="🔍 Artefakte nach Name, Typ oder Session durchsuchen..." data-on-input="filterArtifacts(this.value)" style="width:100%;">
+                    <input type="text" class="input-text" id="artifacts-search-input" placeholder="${isSandboxTab ? '🔍 Sandbox-Dateien nach Name, Pfad oder Session durchsuchen...' : '🔍 Artefakte nach Name, Typ oder Session durchsuchen...'}" data-on-input="filterArtifacts(this.value)" style="width:100%;">
                 </div>
 
                 <div style="display:grid; grid-template-columns:330px 1fr; gap:1rem; height:calc(100vh - 240px); overflow:hidden;">
                     <!-- Linke Spalte: Dateiliste -->
                     <div id="artifacts-file-list" style="overflow-y:auto; background:var(--bg-sidebar); border:1px solid var(--border); border-radius:8px; padding:0.5rem; display:flex; flex-direction:column; gap:0.4rem;">
-                        <div style="color:var(--text-secondary); font-size:0.8rem; padding:1rem; text-align:center;">Lade Artefakte...</div>
+                        <div style="color:var(--text-secondary); font-size:0.8rem; padding:1rem; text-align:center;">Lade Dateien...</div>
                     </div>
                     <!-- Rechte Spalte: Live-Vorschau -->
                     <div id="artifacts-preview-pane" style="overflow-y:auto; background:var(--bg-main); border:1px solid var(--border); border-radius:8px; padding:1.25rem; display:flex; flex-direction:column;">
                         <div style="color:var(--text-secondary); font-size:0.85rem; margin:auto; text-align:center;">
-                            Wähle links ein Artefakt aus, um die Vorschau anzuzeigen.
+                            ${isSandboxTab ? 'Wähle links eine Sandbox-Datei aus, um sie isoliert anzuzeigen oder zu übernehmen.' : 'Wähle links ein Artefakt aus, um die Vorschau anzuzeigen.'}
                         </div>
                     </div>
                 </div>
@@ -2746,18 +2751,31 @@
 
         async function loadArtifactsData(filterKind) {
             try {
-                const res = await fetch(`${API_BASE}/api/artifacts/list`, { cache: 'no-store' });
-                const data = await res.json();
-                activeArtifactsList = data.artifacts || [];
+                const [artRes, sbRes] = await Promise.allSettled([
+                    fetch(`${API_BASE}/api/artifacts/list`, { cache: 'no-store' }).then(r => r.json()),
+                    fetch(`${API_BASE}/api/artifacts/sandbox-files`, { cache: 'no-store' }).then(r => r.json()),
+                ]);
+                activeArtifactsList = (artRes.status === 'fulfilled' && artRes.value && Array.isArray(artRes.value.artifacts))
+                    ? artRes.value.artifacts
+                    : [];
+                activeSandboxFilesList = (sbRes.status === 'fulfilled' && sbRes.value && Array.isArray(sbRes.value.files))
+                    ? sbRes.value.files
+                    : [];
 
                 const countBadge = document.getElementById("art-count-badge");
-                if (countBadge) countBadge.innerText = `${activeArtifactsList.length} Artefakte gefunden`;
+                if (countBadge) {
+                    countBadge.innerText = filterKind === 'sandbox'
+                        ? `${activeSandboxFilesList.length} Sandbox-Dateien`
+                        : `${activeArtifactsList.length} Artefakte gefunden`;
+                }
                 const clearBtn = document.getElementById("btn-clear-all-artifacts");
                 if (clearBtn) {
                     clearBtn.disabled = activeArtifactsList.length === 0;
                     clearBtn.style.opacity = activeArtifactsList.length === 0 ? '0.45' : '1';
                 }
-                if (window.HermesArtifacts) window.HermesArtifacts.updateArtifactSidebarCounts(activeArtifactsList);
+                if (window.HermesArtifacts) {
+                    window.HermesArtifacts.updateArtifactSidebarCounts(activeArtifactsList, activeSandboxFilesList.length);
+                }
 
                 const curSearch = document.getElementById("artifacts-search-input")?.value || '';
                 renderArtifactsListItems(filterKind, curSearch);
@@ -2767,7 +2785,143 @@
             }
         }
 
+        function renderSandboxFilesTabItems(query = '') {
+            const listEl = document.getElementById("artifacts-file-list");
+            if (!listEl) return;
+            let filtered = activeSandboxFilesList;
+            if (query) {
+                const q = query.toLowerCase();
+                filtered = filtered.filter(f =>
+                    (f.name || '').toLowerCase().includes(q)
+                    || (f.rel_path || '').toLowerCase().includes(q)
+                    || (f.session_title || '').toLowerCase().includes(q)
+                    || (f.session_id || '').toLowerCase().includes(q)
+                );
+            }
+            if (filtered.length === 0) {
+                listEl.innerHTML = `<div style="color:var(--text-secondary); font-size:0.78rem; padding:1.5rem; text-align:center;">Keine Sandbox-Dateien vorhanden.</div>`;
+                const pane = document.getElementById("artifacts-preview-pane");
+                if (pane) {
+                    pane.innerHTML = `<div style="color:var(--text-secondary); font-size:0.85rem; margin:auto; text-align:center;">Aktuell liegen keine Dateien in <code>/sandbox</code> deiner Sessions. Dateien, die der Agent im Sandbox-Modus erstellt, erscheinen hier.</div>`;
+                }
+                return;
+            }
+            listEl.innerHTML = filtered.map((f, idx) => {
+                const key = `${f.session_id}::${f.rel_path}`;
+                const isSelected = selectedSandboxFile && `${selectedSandboxFile.session_id}::${selectedSandboxFile.rel_path}` === key;
+                const sz = f.size >= 1024 ? `${Math.round(f.size / 1024)} KB` : `${f.size} B`;
+                const modStr = f.mtime_ms ? new Date(f.mtime_ms).toLocaleString('de-DE', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
+                const ico = ['html', 'htm'].includes(f.ext) ? '🌐' : (f.ext === 'svg' ? '🎨' : (['md', 'markdown'].includes(f.ext) ? '📝' : '🧪'));
+                return `
+                    <div class="card" data-sb-idx="${idx}" data-sb-sid="${escapeHtml(f.session_id)}" data-sb-rel="${escapeHtml(f.rel_path)}" style="padding:0.6rem 0.65rem; margin-bottom:0; cursor:pointer; background:${isSelected ? 'rgba(34,211,238,0.12)' : 'var(--bg-card)'}; border-color:${isSelected ? '#22d3ee' : 'var(--border)'}; transition:all 0.15s ease;" data-on-click="selectSandboxArtifactItem(this.dataset.sbSid, this.dataset.sbRel)">
+                        <div style="display:flex; align-items:center; justify-content:space-between; gap:0.4rem; margin-bottom:0.2rem;">
+                            <div style="display:flex; align-items:center; gap:0.4rem; min-width:0; flex:1;">
+                                <span>${ico}</span>
+                                <strong style="font-size:0.82rem; color:var(--text-primary); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${escapeHtml(f.virtual_path || f.rel_path)}">${escapeHtml(f.name)}</strong>
+                            </div>
+                            <button type="button" class="btn-outline" data-sb-sid="${escapeHtml(f.session_id)}" data-sb-rel="${escapeHtml(f.rel_path)}" style="border:none; padding:2px 5px; font-size:0.72rem; color:#94a3b8; flex-shrink:0;" data-on-click="event.stopPropagation(); deleteSandboxFileFromArtifacts(this.dataset.sbSid, this.dataset.sbRel)" title="Sandbox-Datei löschen">🗑️</button>
+                        </div>
+                        <div style="display:flex; justify-content:space-between; font-size:0.7rem; color:var(--text-secondary); gap:0.4rem;">
+                            <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${sz} · 💬 ${escapeHtml(f.session_title || f.session_id)}</span>
+                            <span style="white-space:nowrap;">${escapeHtml(modStr)}</span>
+                        </div>
+                    </div>
+                `;
+            }).join('');
+            if (!selectedSandboxFile || !filtered.some(f => f.session_id === selectedSandboxFile.session_id && f.rel_path === selectedSandboxFile.rel_path)) {
+                void selectSandboxArtifactItem(filtered[0].session_id, filtered[0].rel_path);
+            }
+        }
+
+        async function deleteSandboxFileFromArtifacts(sessionId, relPath) {
+            if (!window.HermesArtifacts || typeof window.HermesArtifacts.deleteSandboxFile !== 'function') return;
+            const deleted = await window.HermesArtifacts.deleteSandboxFile(relPath, sessionId);
+            if (deleted) {
+                selectedSandboxFile = null;
+                loadArtifactsData('sandbox');
+            }
+        }
+
+        async function selectSandboxArtifactItem(sessionId, relPath) {
+            const item = activeSandboxFilesList.find(f => f.session_id === sessionId && f.rel_path === relPath);
+            if (!item) return;
+            selectedSandboxFile = item;
+            const curSearch = document.getElementById("artifacts-search-input")?.value || '';
+            const listEl = document.getElementById("artifacts-file-list");
+            if (listEl) {
+                listEl.querySelectorAll('.card[data-sb-sid]').forEach(el => {
+                    const hit = el.dataset.sbSid === sessionId && el.dataset.sbRel === relPath;
+                    el.style.background = hit ? 'rgba(34,211,238,0.12)' : 'var(--bg-card)';
+                    el.style.borderColor = hit ? '#22d3ee' : 'var(--border)';
+                });
+            }
+            const pane = document.getElementById("artifacts-preview-pane");
+            if (!pane) return;
+            const vPath = item.virtual_path || `/sandbox/${item.rel_path}`;
+            const sz = item.size >= 1024 ? `${Math.round(item.size / 1024)} KB` : `${item.size} B`;
+            let bodyHtml = `<div style="color:var(--text-secondary); font-size:0.82rem;">Binärdatei (${escapeHtml(item.ext || 'bin')}, ${sz}). Über „⬇️ Herunterladen“ oder „📌 In Artefakte übernehmen“ sichern.</div>`;
+            let loadedHtmlContent = null;
+            if (item.previewable) {
+                try {
+                    const res = await fetch(`${API_BASE}/api/files/read?path=${encodeURIComponent(vPath)}&session_id=${encodeURIComponent(sessionId)}`);
+                    const data = await res.json();
+                    if (data && data.ok && typeof data.content === 'string') {
+                        const content = data.content;
+                        if (['html', 'htm'].includes(item.ext)) {
+                            loadedHtmlContent = content;
+                            bodyHtml = `
+                                <iframe id="artifacts-sandbox-html-frame" sandbox="allow-scripts" style="width:100%; height:440px; border:1px solid var(--border); border-radius:8px; background:#ffffff; margin-bottom:0.75rem;"></iframe>
+                                <details style="font-size:0.75rem; color:var(--text-secondary);">
+                                    <summary style="cursor:pointer;">HTML Source anzeigen</summary>
+                                    <pre style="white-space:pre-wrap; background:var(--bg-input); padding:0.75rem; border-radius:6px; border:1px solid var(--border); overflow:auto;">${escapeHtml(content)}</pre>
+                                </details>
+                            `;
+                        } else if (item.ext === 'svg') {
+                            const safeSvg = (typeof DOMPurify !== 'undefined')
+                                ? DOMPurify.sanitize(content, { USE_PROFILES: { svg: true, svgFilters: true }, ALLOW_DATA_ATTR: false })
+                                : '<div style="color:#ef4444;">DOMPurify fehlt — SVG blockiert.</div>';
+                            bodyHtml = `<div style="text-align:center; padding:1rem; background:var(--bg-card); border:1px solid var(--border); border-radius:8px;">${safeSvg}</div>`;
+                        } else if (['md', 'markdown'].includes(item.ext) && typeof renderMarkdown === 'function') {
+                            bodyHtml = `<div class="md-content" style="line-height:1.6; font-size:0.86rem; background:var(--bg-card); border:1px solid var(--border); border-radius:8px; padding:1rem;">${renderMarkdown(content)}</div>`;
+                        } else {
+                            let codeHtml = escapeHtml(content);
+                            if (typeof hljs !== 'undefined') {
+                                try { codeHtml = hljs.highlightAuto(content).value; } catch (_) {}
+                            }
+                            bodyHtml = `<pre style="white-space:pre-wrap; font-family:'JetBrains Mono', Consolas, monospace; font-size:0.8rem; background:var(--bg-input); padding:1rem; border-radius:6px; border:1px solid var(--border); line-height:1.45; overflow-x:auto;"><code>${codeHtml}</code></pre>`;
+                        }
+                    }
+                } catch (_) {}
+            }
+            pane.innerHTML = `
+                <div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:1rem; padding-bottom:0.75rem; border-bottom:1px solid var(--border); flex-wrap:wrap; gap:0.5rem;">
+                    <div>
+                        <div style="font-size:1.05rem; font-weight:700; color:var(--text-primary); margin-bottom:0.2rem;">🧪 ${escapeHtml(item.name)}</div>
+                        <div style="font-family:monospace; font-size:0.74rem; color:#22d3ee; word-break:break-all;">${escapeHtml(vPath)} · ${sz}</div>
+                    </div>
+                    <div style="display:flex; gap:0.35rem; flex-wrap:wrap;">
+                        <button type="button" class="btn-outline" style="font-size:0.73rem; padding:4px 8px;" data-sb-sid="${escapeHtml(sessionId)}" data-on-click="window.HermesArtifacts.jumpToSession(this.dataset.sbSid)">💬 ${escapeHtml(item.session_title || sessionId)}</button>
+                        <button type="button" class="btn-send" style="font-size:0.73rem; padding:4px 10px;" data-sb-sid="${escapeHtml(sessionId)}" data-sb-rel="${escapeHtml(relPath)}" data-sb-name="${escapeHtml(item.name)}" data-on-click="window.HermesArtifacts.saveSandboxFileToArtifact(this.dataset.sbRel, this.dataset.sbName, this.dataset.sbSid)">📌 In Artefakte übernehmen</button>
+                        <button type="button" class="btn-outline" style="font-size:0.73rem; padding:4px 8px; border-color:#38bdf8; color:#38bdf8;" data-sb-sid="${escapeHtml(sessionId)}" data-sb-rel="${escapeHtml(relPath)}" data-on-click="window.HermesArtifacts.promoteSandboxFile(this.dataset.sbRel, false, this.dataset.sbSid)">📂 In Projekt</button>
+                        <button type="button" class="btn-outline" style="font-size:0.73rem; padding:4px 8px;" data-sb-sid="${escapeHtml(sessionId)}" data-sb-vpath="${escapeHtml(vPath)}" data-sb-name="${escapeHtml(item.name)}" data-on-click="window.HermesArtifacts.downloadSandboxFile(this.dataset.sbVpath, this.dataset.sbName, this.dataset.sbSid)">⬇️ Download</button>
+                        ${item.previewable ? `<button type="button" class="btn-outline" style="font-size:0.73rem; padding:4px 8px;" data-sb-sid="${escapeHtml(sessionId)}" data-sb-vpath="${escapeHtml(vPath)}" data-sb-name="${escapeHtml(item.name)}" data-on-click="window.HermesArtifacts.openRawInSidePreview({ url: this.dataset.sbVpath, title: this.dataset.sbName, sessionId: this.dataset.sbSid })">🖥️ Side-Preview</button>` : ''}
+                        <button type="button" class="btn-outline" style="font-size:0.73rem; padding:4px 8px; color:var(--danger);" data-sb-sid="${escapeHtml(sessionId)}" data-sb-rel="${escapeHtml(relPath)}" data-on-click="deleteSandboxFileFromArtifacts(this.dataset.sbSid, this.dataset.sbRel)">🗑️ Löschen</button>
+                    </div>
+                </div>
+                ${bodyHtml}
+            `;
+            if (loadedHtmlContent !== null && window.HermesArtifacts && typeof window.HermesArtifacts.mountSandboxedHtmlFrame === 'function') {
+                const ifr = document.getElementById('artifacts-sandbox-html-frame');
+                if (ifr) void window.HermesArtifacts.mountSandboxedHtmlFrame(ifr, loadedHtmlContent);
+            }
+            void curSearch;
+        }
+
         function renderArtifactsListItems(filterKind, query = '') {
+            if (filterKind === 'sandbox') {
+                renderSandboxFilesTabItems(query);
+                return;
+            }
             const listEl = document.getElementById("artifacts-file-list");
             if (!listEl) return;
 

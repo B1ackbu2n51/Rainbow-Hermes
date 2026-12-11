@@ -685,19 +685,84 @@ pub async fn probe_backends(primary_lm_url: &str) -> Vec<Value> {
                     "active_model": Value::Null,
                 });
             }
+            async fn read_json_bounded(mut resp: reqwest::Response) -> Option<Value> {
+                const MAX_PROBE_JSON_BYTES: usize = 4 * 1024 * 1024;
+                if let Some(len) = resp.content_length()
+                    && len > MAX_PROBE_JSON_BYTES as u64
+                {
+                    return None;
+                }
+                let mut buf: Vec<u8> = Vec::new();
+                loop {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if buf.len().saturating_add(chunk.len()) > MAX_PROBE_JSON_BYTES {
+                                return None;
+                            }
+                            buf.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => break,
+                        Err(_) => return None,
+                    }
+                }
+                serde_json::from_slice::<Value>(&buf).ok()
+            }
             let t0 = Instant::now();
             let probe_url = format!("{url}/v1/models");
             match c.get(&probe_url).send().await {
                 Ok(resp) if resp.status().is_success() => {
-                    let body: Value = resp.json().await.unwrap_or(Value::Null);
-                    let models: Vec<String> = body["data"]
-                        .as_array()
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|m| m["id"].as_str().map(str::to_string))
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    let body: Value = read_json_bounded(resp).await.unwrap_or(Value::Null);
+                    let parsed = if name == "ollama" {
+                        let ps = match c.get(format!("{url}/api/ps")).send().await {
+                            Ok(r) if r.status().is_success() => read_json_bounded(r).await,
+                            _ => None,
+                        };
+                        let tags = match c.get(format!("{url}/api/tags")).send().await {
+                            Ok(r) if r.status().is_success() => read_json_bounded(r).await,
+                            _ => None,
+                        };
+                        crate::lm_monitor::parse_ollama_models_snapshot(ps.as_ref(), tags.as_ref())
+                    } else if name == "lmstudio" {
+                        let v0 = match c.get(format!("{url}/api/v0/models")).send().await {
+                            Ok(r) if r.status().is_success() => read_json_bounded(r).await,
+                            _ => None,
+                        };
+                        crate::lm_monitor::parse_lm_models_snapshot_with_props(
+                            v0.as_ref(),
+                            None,
+                            Some(&body),
+                            None,
+                        )
+                    } else {
+                        let props = if name == "llamacpp" {
+                            match c.get(format!("{url}/props")).send().await {
+                                Ok(r) if r.status().is_success() => read_json_bounded(r).await,
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        crate::lm_monitor::parse_lm_models_snapshot_with_props(
+                            None,
+                            None,
+                            Some(&body),
+                            props.as_ref(),
+                        )
+                    };
+                    let (models, ctx_map) = match parsed {
+                        Some(p) => (p.available, p.context_lengths),
+                        None => (
+                            body["data"]
+                                .as_array()
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|m| m["id"].as_str().map(str::to_string))
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                            std::collections::BTreeMap::new(),
+                        ),
+                    };
                     json!({
                         "name": name,
                         "title": title,
@@ -706,6 +771,7 @@ pub async fn probe_backends(primary_lm_url: &str) -> Vec<Value> {
                         "latency_ms": t0.elapsed().as_millis() as u64,
                         "models": models,
                         "active_model": models.first().cloned(),
+                        "model_context_lengths": ctx_map,
                     })
                 }
                 _ => json!({
@@ -716,6 +782,7 @@ pub async fn probe_backends(primary_lm_url: &str) -> Vec<Value> {
                     "latency_ms": Value::Null,
                     "models": [],
                     "active_model": Value::Null,
+                    "model_context_lengths": {},
                 }),
             }
         }

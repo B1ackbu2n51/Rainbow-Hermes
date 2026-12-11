@@ -66,6 +66,10 @@ impl GatewayServer {
                 "rust-native",
                 "Profil-isoliertes Langzeitgedächtnis (MEMORY.md / USER.md)",
             ),
+            "markdown_docs" => (
+                "rust-native",
+                "Automatisches Markdown-Fortschritts- & FolderMemory-System (FOLDER_MEMORY.md)",
+            ),
             "developer" | "timeline" => (
                 "alias",
                 "Legacy-Alias (keine eigenen Tools; nutzt moderne Standard-Toolsets)",
@@ -99,6 +103,7 @@ impl GatewayServer {
             ("computer_use", "Desktop Computer Use", "Automation", "Grafische Oberflächen bedienen (Experimentell).", &["computer_use"]),
             ("desktop_ui", "Desktop GUI Bridge", "Automation", "Vorschau-Panel, Terminal-Buffer, Theme und Tour direkt steuern.", &["desktop_preview", "drive_preview", "read_terminal", "set_theme", "annotate_preview", "read_window_below", "focus_pane", "show_tip", "gui_tour", "close_terminal"]),
             ("todos", "Session Aufgabenliste", "Workflow", "Strukturierte To-dos pro Session verfolgen.", &["todo_list"]),
+            ("markdown_docs", "Dokumentiere in Markdowns & FolderMemory", "Workflow", "Hält größere Schritte, Analysen, Pläne, Fortschritt und projektspezifisches FolderMemory (FOLDER_MEMORY.md) strukturiert als Markdown im Projekt- oder RW-Mount-/Sandbox-Ordner fest.", &["markdown_doc_write", "folder_memory"]),
             ("session_search", "Session-Verlaufssuche", "Workflow", "FTS5-Volltextsuche über vergangene Konversationen.", &["session_search"]),
             ("skills", "Skills (On-Demand Laden)", "Workflow", "Aktive Skills auflisten und SKILL.md gezielt per skill_view laden.", &["skills_list", "skill_view", "skill_manage"]),
             ("delegation", "Subagenten & Delegation", "Workflow", "Aufgaben an spezialisierte Subagenten delegieren.", &["delegate_task", "send_session_message", "goal_manage"]),

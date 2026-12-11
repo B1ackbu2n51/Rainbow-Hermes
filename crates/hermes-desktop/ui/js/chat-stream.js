@@ -963,6 +963,11 @@
             m.role === 'assistant' && typeof m.finalText === 'string' && m.finalText.trim()
                 ? m.finalText
                 : (m.text || '');
+        const reasoningText = typeof m.reasoning === 'string' ? m.reasoning : '';
+        const hasInlineThink = (typeof messageHasThinkingChain === 'function')
+            ? messageHasThinkingChain({ role: m.role, text: rawText, reasoning: '' })
+            : /<\/?(?:think|thought|reasoning)>/i.test(String(rawText || ''));
+        const hasReasoning = Boolean(reasoningText.trim() || hasInlineThink);
         const attachments = Array.isArray(m.attachments)
             ? m.attachments.map(normalizeAttachmentForComposer).filter(Boolean)
             : [];
@@ -972,6 +977,8 @@
             rowId: m.rowId !== undefined && m.rowId !== null ? m.rowId : rowIdVal,
             index: resolvedIdx,
             text: String(rawText),
+            reasoning: reasoningText,
+            hasReasoning,
             attachments,
         };
     }

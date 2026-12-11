@@ -96,6 +96,18 @@ pub struct SandboxPromoteRequest {
 }
 
 #[derive(Deserialize)]
+pub struct SandboxFileRelRequest {
+    pub rel_path: String,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct SandboxFileDownloadQuery {
+    pub rel_path: String,
+}
+
+#[derive(Deserialize)]
 pub struct SetSessionCwdRequest {
     /// `None` oder leerer String setzt die Session zurück auf das globale Standard-Arbeitsverzeichnis.
     #[serde(default)]

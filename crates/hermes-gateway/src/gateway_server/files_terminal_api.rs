@@ -6,8 +6,9 @@ use axum::{
 };
 use serde_json::json;
 use super::types::{
-    DirQuery, ExecRequest, FileQuery, FileWriteRequest, PickFolderRequest, SandboxPromoteRequest,
-    SetCwdRequest, SetSessionCwdRequest, WorkspacesUpdateRequest,
+    DirQuery, ExecRequest, FileQuery, FileWriteRequest, PickFolderRequest,
+    SandboxFileDownloadQuery, SandboxFileRelRequest, SandboxPromoteRequest, SetCwdRequest,
+    SetSessionCwdRequest, WorkspacesUpdateRequest,
 };
 
 impl GatewayServer {
@@ -886,100 +887,23 @@ impl GatewayServer {
         axum::extract::Path(session_id): axum::extract::Path<String>,
     ) -> Json<serde_json::Value> {
         let db_cur = state.db.current();
+        if db_cur.get_session_summary(&session_id).ok().flatten().is_none() {
+            return Json(json!({
+                "ok": false,
+                "error": "Session im aktiven Profil nicht gefunden.",
+                "files": []
+            }));
+        }
         let profile_name = db_cur.profile_name();
         let sb_dir = hermes_tools::GuardrailConfig::session_sandbox_dir(&profile_name, &session_id);
         let mut files: Vec<serde_json::Value> = Vec::new();
         if let Ok(meta) = std::fs::symlink_metadata(&sb_dir)
-            && !meta.file_type().is_symlink()
+            && !hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&meta)
             && meta.is_dir()
         {
-            fn walk_sandbox(
-                base: &std::path::Path,
-                cur: &std::path::Path,
-                depth: usize,
-                out: &mut Vec<serde_json::Value>,
-            ) {
-                const MAX_FILES: usize = 200;
-                if depth > 4 || out.len() >= MAX_FILES {
-                    return;
-                }
-                let Ok(rd) = std::fs::read_dir(cur) else {
-                    return;
-                };
-                let mut entries: Vec<_> = rd.flatten().collect();
-                entries.sort_by_key(|e| e.file_name());
-                for entry in entries {
-                    if out.len() >= MAX_FILES {
-                        break;
-                    }
-                    let p = entry.path();
-                    let Ok(m) = std::fs::symlink_metadata(&p) else {
-                        continue;
-                    };
-                    if m.file_type().is_symlink() {
-                        continue;
-                    }
-                    if m.is_dir() {
-                        walk_sandbox(base, &p, depth + 1, out);
-                    } else if m.is_file()
-                        && let Ok(rel) = p.strip_prefix(base)
-                    {
-                        let rel_slash = rel.to_string_lossy().replace('\\', "/");
-                        let name = p
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or(&rel_slash)
-                            .to_string();
-                        let ext = p
-                            .extension()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("")
-                            .to_ascii_lowercase();
-                        let previewable = matches!(
-                            ext.as_str(),
-                            "html"
-                                | "htm"
-                                | "svg"
-                                | "md"
-                                | "markdown"
-                                | "mmd"
-                                | "mermaid"
-                                | "json"
-                                | "js"
-                                | "mjs"
-                                | "ts"
-                                | "css"
-                                | "txt"
-                                | "csv"
-                                | "xml"
-                                | "yaml"
-                                | "yml"
-                                | "py"
-                                | "rs"
-                                | "sh"
-                                | "ps1"
-                                | "sql"
-                                | "toml"
-                        );
-                        let mtime_ms = m
-                            .modified()
-                            .ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_millis() as u64)
-                            .unwrap_or(0);
-                        out.push(json!({
-                            "name": name,
-                            "rel_path": rel_slash,
-                            "virtual_path": format!("/sandbox/{rel_slash}"),
-                            "size": m.len(),
-                            "ext": ext,
-                            "mtime_ms": mtime_ms,
-                            "previewable": previewable,
-                        }));
-                    }
-                }
-            }
-            walk_sandbox(&sb_dir, &sb_dir, 0, &mut files);
+            let base_real =
+                hermes_tools::GuardrailConfig::canonical_or_normalized(&sb_dir.to_string_lossy());
+            Self::collect_sandbox_dir_entries(&sb_dir, &base_real, &sb_dir, 0, 200, &mut files);
             files.sort_by(|a, b| {
                 b["mtime_ms"]
                     .as_u64()
@@ -1010,6 +934,12 @@ impl GatewayServer {
             }));
         }
         let db_cur = state.db.current();
+        if db_cur.get_session_summary(&session_id).ok().flatten().is_none() {
+            return Json(json!({
+                "ok": false,
+                "error": "Session im aktiven Profil nicht gefunden."
+            }));
+        }
         let profile_name = db_cur.profile_name();
         let configs = db_cur.get_all_configs().unwrap_or_default();
         let sess_cwd = db_cur
@@ -1043,6 +973,15 @@ impl GatewayServer {
             }
             Err(e) => return Json(json!({ "ok": false, "error": e })),
         };
+        if hermes_tools::GuardrailConfig::has_symlink_component_at_or_below(
+            &src_path.to_string_lossy(),
+            &sb_dir.to_string_lossy(),
+        ) {
+            return Json(json!({
+                "ok": false,
+                "error": "Symlink/Junction im Sandbox-Pfad blockiert."
+            }));
+        }
         const MAX_PROMOTE_BYTES: u64 = 32 * 1024 * 1024;
         // Audit H8: Quell-Handle symlinksicher (O_NOFOLLOW) öffnen und gebunden lesen (kein Größen-/Symlink-TOCTOU).
         let mut src_file = match hermes_tools::file_ops::open_file_read_no_symlink(&src_path) {
@@ -1147,18 +1086,20 @@ impl GatewayServer {
         let Ok(proj_meta) = std::fs::symlink_metadata(&proj_root) else {
             return Json(json!({ "ok": false, "error": "Ziel-Projektverzeichnis existiert nicht." }));
         };
-        if proj_meta.file_type().is_symlink() || !proj_meta.is_dir() {
+        if hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&proj_meta)
+            || !proj_meta.is_dir()
+        {
             return Json(json!({ "ok": false, "error": "Ziel-Projektverzeichnis ist ungültig." }));
         }
         let mut dest_path = proj_root.clone();
         for seg in &dest_segments {
             dest_path.push(seg);
             if let Ok(m) = std::fs::symlink_metadata(&dest_path)
-                && m.file_type().is_symlink()
+                && hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&m)
             {
                 return Json(json!({
                     "ok": false,
-                    "error": "Symlink im Zielpfad des Projektverzeichnisses blockiert."
+                    "error": "Symlink/Junction im Zielpfad des Projektverzeichnisses blockiert."
                 }));
             }
         }
@@ -1178,6 +1119,10 @@ impl GatewayServer {
             || hermes_tools::GuardrailConfig::path_overlaps_any_sandboxes_root(&dest_real)
             || hermes_tools::GuardrailConfig::path_overlaps_any_skills_root(&dest_real)
             || !hermes_tools::GuardrailConfig::path_within_root(&dest_real, &proj_real)
+            || hermes_tools::GuardrailConfig::has_symlink_component_at_or_below(
+                &dest_str,
+                &proj_root.to_string_lossy(),
+            )
         {
             return Json(json!({
                 "ok": false,
@@ -1242,6 +1187,429 @@ impl GatewayServer {
                 "error": format!("Übernahme fehlgeschlagen: {e}")
             })),
         }
+    }
+
+    /// v0.5.18: `GET /api/artifacts/sandbox-files` — Aggregiert Sandbox-Dateien aller Sessions
+    /// des aktiven Profils für den eigenen Tab `🧪 Sandbox-Dateien` in der Artefakte-Ansicht
+    /// (strikt profil-isoliert, symlink-frei, read-only).
+    pub(super) async fn artifacts_sandbox_files_list_handler(
+        State(state): State<AppState>,
+    ) -> Json<serde_json::Value> {
+        let db_cur = state.db.current();
+        let profile_name = db_cur.profile_name();
+        let sessions = db_cur.list_sessions().unwrap_or_default();
+        let mut all_files: Vec<serde_json::Value> = Vec::new();
+        const MAX_TOTAL_FILES: usize = 300;
+        for sess in sessions.into_iter().take(60) {
+            if all_files.len() >= MAX_TOTAL_FILES {
+                break;
+            }
+            let sb_dir =
+                hermes_tools::GuardrailConfig::session_sandbox_dir(&profile_name, &sess.id);
+            let Ok(meta) = std::fs::symlink_metadata(&sb_dir) else {
+                continue;
+            };
+            if hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&meta) || !meta.is_dir() {
+                continue;
+            }
+            let base_real =
+                hermes_tools::GuardrailConfig::canonical_or_normalized(&sb_dir.to_string_lossy());
+            let sess_title = sess
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .unwrap_or(&sess.id)
+                .to_string();
+            let mut per_sess: Vec<serde_json::Value> = Vec::new();
+            Self::collect_sandbox_dir_entries(&sb_dir, &base_real, &sb_dir, 0, 80, &mut per_sess);
+            for mut item in per_sess {
+                if all_files.len() >= MAX_TOTAL_FILES {
+                    break;
+                }
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("session_id".to_string(), json!(sess.id));
+                    obj.insert("session_title".to_string(), json!(sess_title));
+                }
+                all_files.push(item);
+            }
+        }
+        all_files.sort_by(|a, b| {
+            b["mtime_ms"]
+                .as_u64()
+                .unwrap_or(0)
+                .cmp(&a["mtime_ms"].as_u64().unwrap_or(0))
+        });
+        Json(json!({
+            "ok": true,
+            "profile": profile_name,
+            "total": all_files.len(),
+            "files": all_files,
+        }))
+    }
+
+    fn collect_sandbox_dir_entries(
+        base: &std::path::Path,
+        base_real: &str,
+        cur: &std::path::Path,
+        depth: usize,
+        max_files: usize,
+        out: &mut Vec<serde_json::Value>,
+    ) {
+        if depth > 4 || out.len() >= max_files {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(cur) else {
+            return;
+        };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            if out.len() >= max_files {
+                break;
+            }
+            let p = entry.path();
+            let Ok(m) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            // Audit HIGH-1: Sowohl Symlinks als auch Windows-NTFS-Junctions/Reparse-Points
+            // blockieren + kanonisches Containment unter `base_real` erzwingen.
+            if hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&m) {
+                continue;
+            }
+            let p_real =
+                hermes_tools::GuardrailConfig::canonical_or_normalized(&p.to_string_lossy());
+            if !hermes_tools::GuardrailConfig::path_within_root(&p_real, base_real) {
+                continue;
+            }
+            if m.is_dir() {
+                Self::collect_sandbox_dir_entries(base, base_real, &p, depth + 1, max_files, out);
+            } else if m.is_file()
+                && let Ok(rel) = p.strip_prefix(base)
+            {
+                let rel_slash = rel.to_string_lossy().replace('\\', "/");
+                let name = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&rel_slash)
+                    .to_string();
+                let ext = p
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let previewable = matches!(
+                    ext.as_str(),
+                    "html"
+                        | "htm"
+                        | "svg"
+                        | "md"
+                        | "markdown"
+                        | "mmd"
+                        | "mermaid"
+                        | "json"
+                        | "js"
+                        | "mjs"
+                        | "ts"
+                        | "css"
+                        | "txt"
+                        | "csv"
+                        | "xml"
+                        | "yaml"
+                        | "yml"
+                        | "py"
+                        | "rs"
+                        | "sh"
+                        | "ps1"
+                        | "sql"
+                        | "toml"
+                );
+                let mtime_ms = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                out.push(json!({
+                    "name": name,
+                    "rel_path": rel_slash,
+                    "virtual_path": format!("/sandbox/{rel_slash}"),
+                    "size": m.len(),
+                    "ext": ext,
+                    "mtime_ms": mtime_ms,
+                    "previewable": previewable,
+                }));
+            }
+        }
+    }
+
+    /// v0.5.18: `POST /api/sessions/{id}/sandbox-files/to-artifact` — Übernimmt eine Datei aus
+    /// `/sandbox/<rel>` bewusst in die dauerhafte Artefakte-Galerie (`<artifacts>/sandbox-exports/`).
+    pub(super) async fn session_sandbox_files_to_artifact_handler(
+        State(state): State<AppState>,
+        axum::extract::Path(session_id): axum::extract::Path<String>,
+        Json(req): Json<SandboxFileRelRequest>,
+    ) -> Json<serde_json::Value> {
+        if hermes_agent::is_external_protocol_or_platform_session(&session_id) {
+            return Json(json!({
+                "ok": false,
+                "error": "Externe Protokoll- und Plattform-Sessions dürfen keine Sandbox-Dateien als Artefakt speichern."
+            }));
+        }
+        let db_cur = state.db.current();
+        if db_cur.get_session_summary(&session_id).ok().flatten().is_none() {
+            return Json(json!({
+                "ok": false,
+                "error": "Session im aktiven Profil nicht gefunden."
+            }));
+        }
+        let profile_name = db_cur.profile_name();
+        let configs = db_cur.get_all_configs().unwrap_or_default();
+        let sb_dir = hermes_tools::GuardrailConfig::session_sandbox_dir(&profile_name, &session_id);
+        let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs)
+            .with_session_sandbox_dir(sb_dir.to_str());
+        let clean_rel = req
+            .rel_path
+            .trim()
+            .trim_start_matches("/sandbox/")
+            .trim_start_matches("\\sandbox\\")
+            .trim_start_matches(['/', '\\']);
+        if clean_rel.is_empty() {
+            return Json(json!({ "ok": false, "error": "rel_path darf nicht leer sein." }));
+        }
+        let src_path = match guardrails
+            .resolve_virtual_sandbox_path(&format!("/sandbox/{clean_rel}"), false)
+        {
+            Ok(Some(p)) => p,
+            Ok(None) => return Json(json!({ "ok": false, "error": "Ungültiger Sandbox-Dateipfad." })),
+            Err(e) => return Json(json!({ "ok": false, "error": e })),
+        };
+        if hermes_tools::GuardrailConfig::has_symlink_component_at_or_below(
+            &src_path.to_string_lossy(),
+            &sb_dir.to_string_lossy(),
+        ) {
+            return Json(json!({
+                "ok": false,
+                "error": "Symlink im Sandbox-Pfad blockiert."
+            }));
+        }
+        const MAX_ARTIFACT_BYTES: u64 = 32 * 1024 * 1024;
+        let mut src_file = match hermes_tools::file_ops::open_file_read_no_symlink(&src_path) {
+            Ok(f) => f,
+            Err(_) => {
+                return Json(json!({
+                    "ok": false,
+                    "error": "Sandbox-Datei nicht gefunden oder kein reguläres, symlink-freies File."
+                }));
+            }
+        };
+        let mut bytes: Vec<u8> = Vec::new();
+        {
+            use std::io::Read;
+            if let Err(e) = src_file
+                .by_ref()
+                .take(MAX_ARTIFACT_BYTES + 1)
+                .read_to_end(&mut bytes)
+            {
+                return Json(json!({
+                    "ok": false,
+                    "error": format!("Sandbox-Datei konnte nicht gelesen werden: {e}")
+                }));
+            }
+        }
+        if bytes.len() as u64 > MAX_ARTIFACT_BYTES {
+            return Json(json!({
+                "ok": false,
+                "error": "Sandbox-Datei überschreitet das Artefakt-Limit von 32 MiB."
+            }));
+        }
+        let orig_name = src_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("sandbox-datei");
+        match crate::artifacts::ArtifactsManager::save_sandbox_export_bytes(
+            orig_name,
+            req.title.as_deref(),
+            &bytes,
+            Some(&db_cur),
+        ) {
+            Ok(item) => {
+                Self::record_workspace_audit(
+                    &state,
+                    Some(&session_id),
+                    "sandbox_to_artifact",
+                    &format!("/sandbox/{clean_rel} -> {} ({} Bytes)", item.path, bytes.len()),
+                );
+                Json(json!({ "ok": true, "artifact": item }))
+            }
+            Err(e) => Json(json!({ "ok": false, "error": e })),
+        }
+    }
+
+    /// v0.5.18: `POST /api/sessions/{id}/sandbox-files/delete` — Löscht gezielt eine Datei
+    /// innerhalb des isolierten Session-Sandbox-Ordners (Symlink- & Traversal-geschützt).
+    pub(super) async fn session_sandbox_files_delete_handler(
+        State(state): State<AppState>,
+        axum::extract::Path(session_id): axum::extract::Path<String>,
+        Json(req): Json<SandboxFileRelRequest>,
+    ) -> Json<serde_json::Value> {
+        if hermes_agent::is_external_protocol_or_platform_session(&session_id) {
+            return Json(json!({
+                "ok": false,
+                "error": "Externe Protokoll- und Plattform-Sessions dürfen keine Sandbox-Dateien löschen."
+            }));
+        }
+        let db_cur = state.db.current();
+        if db_cur.get_session_summary(&session_id).ok().flatten().is_none() {
+            return Json(json!({
+                "ok": false,
+                "error": "Session im aktiven Profil nicht gefunden."
+            }));
+        }
+        let profile_name = db_cur.profile_name();
+        let configs = db_cur.get_all_configs().unwrap_or_default();
+        let sb_dir = hermes_tools::GuardrailConfig::session_sandbox_dir(&profile_name, &session_id);
+        let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs)
+            .with_session_sandbox_dir(sb_dir.to_str());
+        let clean_rel = req
+            .rel_path
+            .trim()
+            .trim_start_matches("/sandbox/")
+            .trim_start_matches("\\sandbox\\")
+            .trim_start_matches(['/', '\\']);
+        if clean_rel.is_empty() {
+            return Json(json!({ "ok": false, "error": "rel_path darf nicht leer sein." }));
+        }
+        let src_path = match guardrails
+            .resolve_virtual_sandbox_path(&format!("/sandbox/{clean_rel}"), true)
+        {
+            Ok(Some(p)) => p,
+            Ok(None) => return Json(json!({ "ok": false, "error": "Ungültiger Sandbox-Dateipfad." })),
+            Err(e) => return Json(json!({ "ok": false, "error": e })),
+        };
+        if hermes_tools::GuardrailConfig::has_symlink_component_at_or_below(
+            &src_path.to_string_lossy(),
+            &sb_dir.to_string_lossy(),
+        ) {
+            return Json(json!({
+                "ok": false,
+                "error": "Symlink im Sandbox-Pfad blockiert."
+            }));
+        }
+        let rel_segments: Vec<&str> = clean_rel
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+        match hermes_tools::file_ops::remove_file_under_root_no_symlink(&sb_dir, &rel_segments) {
+            Ok(()) => {
+                Self::record_workspace_audit(
+                    &state,
+                    Some(&session_id),
+                    "sandbox_file_deleted",
+                    &format!("/sandbox/{clean_rel}"),
+                );
+                Json(json!({ "ok": true, "deleted": clean_rel }))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Json(json!({ "ok": false, "error": "Sandbox-Datei nicht gefunden." }))
+            }
+            Err(e) => Json(json!({
+                "ok": false,
+                "error": format!("Sandbox-Datei konnte nicht gelöscht werden: {e}")
+            })),
+        }
+    }
+
+    /// v0.5.18: `GET /api/sessions/{id}/sandbox-files/download?rel_path=...` — Sicherer Download
+    /// einer Datei aus `/sandbox` (Text & Binär, `O_NOFOLLOW`, `nosniff`, `attachment`).
+    pub(super) async fn session_sandbox_files_download_handler(
+        State(state): State<AppState>,
+        axum::extract::Path(session_id): axum::extract::Path<String>,
+        Query(q): Query<SandboxFileDownloadQuery>,
+    ) -> axum::response::Response {
+        use axum::http::{HeaderValue, StatusCode, header};
+        use axum::response::IntoResponse;
+
+        if hermes_agent::is_external_protocol_or_platform_session(&session_id) {
+            return (StatusCode::FORBIDDEN, "Externer Session-Download blockiert").into_response();
+        }
+        let db_cur = state.db.current();
+        if db_cur.get_session_summary(&session_id).ok().flatten().is_none() {
+            return (StatusCode::NOT_FOUND, "Session im aktiven Profil nicht gefunden")
+                .into_response();
+        }
+        let profile_name = db_cur.profile_name();
+        let configs = db_cur.get_all_configs().unwrap_or_default();
+        let sb_dir = hermes_tools::GuardrailConfig::session_sandbox_dir(&profile_name, &session_id);
+        let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs)
+            .with_session_sandbox_dir(sb_dir.to_str());
+        let clean_rel = q
+            .rel_path
+            .trim()
+            .trim_start_matches("/sandbox/")
+            .trim_start_matches("\\sandbox\\")
+            .trim_start_matches(['/', '\\']);
+        if clean_rel.is_empty() {
+            return (StatusCode::BAD_REQUEST, "rel_path erforderlich").into_response();
+        }
+        let Ok(Some(src_path)) =
+            guardrails.resolve_virtual_sandbox_path(&format!("/sandbox/{clean_rel}"), false)
+        else {
+            return (StatusCode::BAD_REQUEST, "Ungültiger Sandbox-Pfad").into_response();
+        };
+        if hermes_tools::GuardrailConfig::has_symlink_component_at_or_below(
+            &src_path.to_string_lossy(),
+            &sb_dir.to_string_lossy(),
+        ) {
+            return (StatusCode::FORBIDDEN, "Symlink im Sandbox-Pfad blockiert").into_response();
+        }
+        const MAX_DOWNLOAD_BYTES: u64 = 32 * 1024 * 1024;
+        let Ok(mut f) = hermes_tools::file_ops::open_file_read_no_symlink(&src_path) else {
+            return (StatusCode::NOT_FOUND, "Sandbox-Datei nicht gefunden").into_response();
+        };
+        let mut bytes: Vec<u8> = Vec::new();
+        {
+            use std::io::Read;
+            if f.by_ref()
+                .take(MAX_DOWNLOAD_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .is_err()
+            {
+                return (StatusCode::INTERNAL_SERVER_ERROR, "Lesefehler").into_response();
+            }
+        }
+        if bytes.len() as u64 > MAX_DOWNLOAD_BYTES {
+            return (StatusCode::PAYLOAD_TOO_LARGE, "Datei größer als 32 MiB").into_response();
+        }
+        let raw_name = src_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("sandbox-file");
+        let safe_name: String = raw_name
+            .chars()
+            .filter(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ')
+            })
+            .collect();
+        let final_name = if safe_name.trim().is_empty() {
+            "sandbox-file".to_string()
+        } else {
+            safe_name.trim().to_string()
+        };
+        let mut resp = (StatusCode::OK, bytes).into_response();
+        let headers = resp.headers_mut();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{final_name}\"")) {
+            headers.insert(header::CONTENT_DISPOSITION, cd);
+        }
+        resp
     }
 
     /// v0.5.7: `GET /api/sessions/{id}/cwd` — Effektives Arbeitsverzeichnis eines Chats (Session-Override oder geerbter Standard).
