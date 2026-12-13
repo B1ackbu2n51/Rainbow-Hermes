@@ -3750,6 +3750,16 @@ mod wp71b_tests {
         );
         assert!(
             !EMBEDDED_STATE.iter().any(|(rel, _)| {
+                let fname = rel.rsplit(['/', '\\']).next().unwrap_or(rel).to_ascii_lowercase();
+                matches!(
+                    fname.as_str(),
+                    "memory.md" | "user.md" | "memory_archive.md" | "folder_memory.md"
+                )
+            }),
+            "installer must never embed personal memory files (MEMORY.md / USER.md / MEMORY_ARCHIVE.md / FOLDER_MEMORY.md)"
+        );
+        assert!(
+            !EMBEDDED_STATE.iter().any(|(rel, _)| {
                 rel.starts_with("skills/ghidra/ghidra/")
                     || rel.starts_with("skills/graphify/graphify/")
             }),
@@ -4050,6 +4060,12 @@ mod wp71b_tests {
         assert!(should_skip_bundled_artifact("profiles/Blacky/hermes.db-wal"));
         assert!(should_skip_bundled_artifact("profiles/Blacky/hermes.db-journal"));
         assert!(!should_skip_bundled_artifact("profiles/Blacky/hermes.db"));
+        assert!(should_skip_bundled_artifact("MEMORY.md"));
+        assert!(should_skip_bundled_artifact("profiles/Blacky/USER.md"));
+        assert!(should_skip_bundled_artifact("profiles/Blacky/memory_archive.md"));
+        assert!(should_skip_bundled_artifact("workspace/FOLDER_MEMORY.md"));
+        assert!(!should_skip_bundled_artifact("SOUL.md"));
+        assert!(!should_skip_bundled_artifact("AGENTS.md"));
 
         // Verify EMBEDDED_STATE never ships any SQLite lock/WAL sidecars
         assert!(

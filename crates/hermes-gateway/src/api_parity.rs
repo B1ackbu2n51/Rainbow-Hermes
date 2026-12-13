@@ -1442,6 +1442,7 @@ mod tests {
 
     #[tokio::test]
     async fn v0511_session_attachments_handler_lists_staged_files_and_rejects_traversal() {
+        let _env_guard = crate::test_env::ENV_LOCK.lock().await;
         let db = std::sync::Arc::new(hermes_state::StateDb::open_in_memory().unwrap());
         let agent = std::sync::Arc::new(hermes_agent::AgentLoop::new(db.clone()));
         let remote_manager = std::sync::Arc::new(crate::remote_support::RemoteSessionManager::new());

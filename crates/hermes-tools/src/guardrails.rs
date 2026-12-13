@@ -6030,6 +6030,9 @@ mod tests {
 
     #[test]
     fn v055_scratch_dir_allowed_in_project_sandbox_and_blocked_paths_stay_blocked() {
+        let _env_guard = crate::tts::VOICE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut cfg = HashMap::new();
         cfg.insert("permissions.sandbox_mode".into(), "project".into());
         cfg.insert("terminal.cwd".into(), r"D:\mycode".into());
@@ -6316,6 +6319,9 @@ mod tests {
 
     #[test]
     fn v0511_attachments_guardrail_enforces_readonly_and_session_profile_isolation() {
+        let _env_guard = crate::tts::VOICE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let uniq = format!(
             "v0511_guard_{}",
             std::time::SystemTime::now()
@@ -6409,6 +6415,9 @@ mod tests {
 
     #[test]
     fn v0511_audit_fixes_non_ascii_utf8_no_panic_and_collision_free_scopes_and_readonly_stage() {
+        let _env_guard = crate::tts::VOICE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // M2: Non-ASCII UTF-8 paths spanning byte 12 MUST NEVER panic
         for path in [
             "/äöüäöü",
@@ -6508,6 +6517,9 @@ mod tests {
 
     #[test]
     fn v0513_sandbox_dir_per_folder_ro_rw_and_always_mount_isolation() {
+        let _env_guard = crate::tts::VOICE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let base = std::env::temp_dir().join(format!(
             "hermes-v0513-gr-{}",
             uuid::Uuid::new_v4().simple()

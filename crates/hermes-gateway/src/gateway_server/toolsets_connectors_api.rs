@@ -70,6 +70,10 @@ impl GatewayServer {
                 "rust-native",
                 "Automatisches Markdown-Fortschritts- & FolderMemory-System (FOLDER_MEMORY.md)",
             ),
+            "langflow" => (
+                "requires-config",
+                "Langflow-URL und Flow-Allowlist unter Connectors → Langflow konfigurieren",
+            ),
             "developer" | "timeline" => (
                 "alias",
                 "Legacy-Alias (keine eigenen Tools; nutzt moderne Standard-Toolsets)",
@@ -119,6 +123,7 @@ impl GatewayServer {
             ("platform", "Messaging Plattform-Versand", "Integrations", "Nachrichten und Reaktionen auf aktive Plattformen senden.", &["send_message", "react_to_message"]),
             ("email", "E-Mail (IMAP / SMTP)", "Integrations", "E-Mails lesen und versenden (erfordert konfigurierte Zugangsdaten).", &["email_send", "email_read"]),
             ("sms", "SMS Versand", "Integrations", "SMS über konfigurierten SMS-Provider versenden.", &["sms_send"]),
+            ("langflow", "Langflow Workflows (Bridge)", "Integrations", "Freigegebene Langflow-Workflows auflisten und direkt aus Rainbow Hermes starten (Allowlist-geschützt).", &["langflow_list_flows", "langflow_run"]),
             ("discord", "Discord Admin & Kanäle", "Integrations", "Erweiterte Discord-Verwaltungsfunktionen.", &["discord", "discord_admin"]),
             ("feishu", "Feishu / Lark Docs & Drive", "Integrations", "Dokumente und Drive-Kommentare auf Feishu verwalten.", &["feishu_doc_read", "feishu_drive_list_comments"]),
             ("yuanbao", "Yuanbao Chat Integration", "Integrations", "Gruppenabfragen und Direktnachrichten in Yuanbao.", &["yb_query_group_info", "yb_send_dm"]),
@@ -162,6 +167,21 @@ impl GatewayServer {
             if *id == "memory" && !memory_globally_enabled {
                 status = "requires-config";
                 status_note = "Hinweis: memory.memory_enabled ist in den Einstellungen deaktiviert (blockiert das Memory-Tool trotz aktivem Schalter)";
+            } else if *id == "langflow" {
+                let has_url = configs
+                    .get("langflow.base_url")
+                    .is_some_and(|v| !v.trim().is_empty());
+                let allowed_cnt = hermes_tools::parse_allowed_flows(
+                    configs.get("langflow.allowed_flows").map(String::as_str),
+                )
+                .len();
+                if has_url && allowed_cnt > 0 {
+                    status = "rust-native";
+                    status_note = "Langflow-Instanz und freigegebene Flows konfiguriert";
+                } else if has_url {
+                    status = "requires-config";
+                    status_note = "Langflow-URL gesetzt — bitte mindestens einen Flow unter Connectors → Langflow freigeben";
+                }
             }
             catalog.push(json!({
                 "id": id,

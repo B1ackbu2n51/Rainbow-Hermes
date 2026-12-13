@@ -945,7 +945,8 @@ function loadController(ctx, filename) {
     assert.match(indexHtml, /id="composer-resize-handle"/);
     assert.match(indexHtml, /function resizeComposerInput/);
     assert.match(indexHtml, /function initComposerResizer/);
-    assert.match(appCss, /\.composer-textarea\s*\{[^}]*min-height:\s*76px/);
+    assert.match(appCss, /\.composer-textarea\s*\{[^}]*min-height:\s*28px/);
+    assert.match(appCss, /\.composer-box\.is-slim\b/);
     assert.match(appCss, /\.h-queue-bar\s*\{[^}]*flex:\s*1 1 100%/);
     assert.match(queueJs, /window\.syncComposerLayout/);
 
@@ -1345,7 +1346,7 @@ function loadController(ctx, filename) {
     assert.match(appCss, /\.msg-bubble\.assistant\s+\.msg-body\s*\{[^}]*flex:\s*1/);
     assert.doesNotMatch(appCss, /min\(100%,\s*1480px\)/);
     assert.doesNotMatch(indexHtml, /Math\.min\(1480/);
-    assert.match(indexHtml, /const responsiveFloor = Math\.max\(minH,\s*Math\.min\(136,\s*Math\.round\(paneH \* 0\.095\)\)\)/);
+    assert.match(indexHtml, /const responsiveFloor = Math\.max\(44,\s*Math\.min\(84,\s*Math\.round\(paneH \* 0\.06\)\)\)/);
 
     // 15b. Buttons clickable during active stream (surgical in-place update + pointer guard + non-destructive subagent timer)
     assert.match(indexHtml, /function computeStreamStructureSig/);
@@ -5287,6 +5288,350 @@ await (async () => {
     await bulkCtx.sandbox.saveAllSettingsInCurrentView();
     assert.ok(cfgPosts.some((p) => p.key === 'toolsets' && p.value === ''));
     assert.equal(Object.prototype.hasOwnProperty.call(bulkCtx.sandbox.window.__configCache, 'toolsets'), false);
+})();
+
+// ── Test 69 (v0.5.21): Slim Chatbar, Nested Skill Groups, Screen-Learn & Langflow Bridge ──
+await (async () => {
+    // 1) Feature 2: Slim persistent chatbar (28px floor, .is-slim toggle <= 52px & compact-chat, localStorage persistence, dblclick reset)
+    const composerSrc = fs.readFileSync(path.join(jsDir, 'app-composer.js'), 'utf8');
+    const cStart = composerSrc.indexOf('const COMPOSER_HEIGHT_STORAGE_KEY');
+    const cEnd = composerSrc.indexOf('const CONTEXT_MENTION_PRESETS', cStart);
+    assert.ok(cStart !== -1 && cEnd > cStart, 'must locate slim composer layout & resizer helpers in app-composer.js');
+    const store = new Map();
+    const composerAreaEl = createFakeElement('chat-composer-area');
+    const composerBoxEl = createFakeElement('composer-box', { closestEl: composerAreaEl });
+    const chatMessagesEl = createFakeElement('chat-messages');
+    const resizeHandleEl = createFakeElement('composer-resize-handle');
+    const chatInputEl = createFakeElement('chat-input', { rect: { left: 0, top: 0, width: 500, height: 60 } });
+    chatInputEl.scrollHeight = 28;
+    const compCtx = createSandbox();
+    compCtx.sandbox.window.innerHeight = 900;
+    compCtx.sandbox.localStorage = {
+        getItem: (k) => (store.has(k) ? store.get(k) : null),
+        setItem: (k, v) => store.set(k, String(v)),
+        removeItem: (k) => store.delete(k),
+    };
+    const compElements = {
+        'chat-input': chatInputEl,
+        'composer-box': composerBoxEl,
+        'chat-messages': chatMessagesEl,
+        'composer-resize-handle': resizeHandleEl,
+    };
+    compCtx.sandbox.document.getElementById = (id) => compElements[id] || null;
+    vm.runInContext(composerSrc.slice(cStart, cEnd), compCtx.sandbox, { filename: 'app-composer-slim.js' });
+    compCtx.sandbox.initComposerResizer();
+    // Drag down by 30px (from 60px -> 30px) toggles .is-slim and persists to localStorage
+    resizeHandleEl.dispatchEvent({ type: 'pointerdown', pointerId: 1, clientY: 500 });
+    resizeHandleEl.dispatchEvent({ type: 'pointermove', pointerId: 1, clientY: 530 });
+    resizeHandleEl.dispatchEvent({ type: 'pointerup', pointerId: 1 });
+    assert.equal(chatInputEl.style.height, '30px');
+    assert.equal(composerBoxEl.classList.contains('is-slim'), true);
+    assert.equal(composerAreaEl.classList.contains('is-slim'), true);
+    assert.equal(store.get('hermes_composer_manual_height'), '30');
+    // Drag far down clamps at 28px floor
+    resizeHandleEl.dispatchEvent({ type: 'pointerdown', pointerId: 2, clientY: 500 });
+    resizeHandleEl.dispatchEvent({ type: 'pointermove', pointerId: 2, clientY: 620 });
+    resizeHandleEl.dispatchEvent({ type: 'pointerup', pointerId: 2 });
+    assert.equal(chatInputEl.style.height, '28px');
+    assert.equal(store.get('hermes_composer_manual_height'), '28');
+    // Taller manual height (>52px) removes .is-slim unless compact-chat is active
+    chatInputEl.dataset.manualHeight = '110';
+    compCtx.sandbox.resizeComposerInput();
+    assert.equal(chatInputEl.style.height, '110px');
+    assert.equal(composerBoxEl.classList.contains('is-slim'), false);
+    chatMessagesEl.classList.add('compact-chat');
+    compCtx.sandbox.window.syncComposerLayout();
+    assert.equal(composerBoxEl.classList.contains('is-slim'), true);
+    // Double-click reset clears persisted height
+    chatMessagesEl.classList.remove('compact-chat');
+    resizeHandleEl.dispatchEvent({ type: 'dblclick' });
+    assert.equal(store.has('hermes_composer_manual_height'), false);
+    assert.equal(chatInputEl.dataset.manualHeight, undefined);
+
+    // 2) Feature 1: Nested Skill Groups tree, kind filter, group toggle & explicit includes clear
+    const skillRequests = [];
+    const capCtx = createSandbox({
+        fetchImpl: async (url, init = {}) => {
+            const u = String(url);
+            const body = init.body ? JSON.parse(init.body) : null;
+            skillRequests.push({ url: u, method: init.method || 'GET', body });
+            if (u.endsWith('/api/skills/list')) {
+                return {
+                    ok: true,
+                    json: async () => ({
+                        ok: true,
+                        skills: [
+                            { name: 'design-system', group: 'design', kind: 'group', includes: ['color-tokens', 'typography'], enabled: true, provenance: 'local', description: 'Master design group' },
+                            { name: 'color-tokens', group: 'design/tokens', kind: 'design', includes: [], enabled: true, provenance: 'local', description: 'Brand palette' },
+                            { name: 'typography', group: 'design/tokens', kind: 'definition', includes: [], enabled: true, provenance: 'local', description: 'Type scale' },
+                        ],
+                    }),
+                };
+            }
+            if (u.endsWith('/api/skills/toggle-group')) {
+                return { ok: true, json: async () => ({ ok: true, group: body.group, enabled: body.enabled, count: 2 }) };
+            }
+            if (u.endsWith('/api/skills/save')) {
+                return { ok: true, json: async () => ({ ok: true, name: body.name, path: '/skills/design/design-system', content: body.content }) };
+            }
+            return { ok: true, json: async () => ({ ok: true }) };
+        },
+    });
+    const skillsMount = createFakeElement('skills-panel-mount');
+    const subBody = createFakeElement('cap-skills-subbody');
+    skillsMount.querySelector = (sel) => (sel === '#cap-skills-subbody' ? subBody : null);
+    const modalEl = createFakeElement('modal-skill-details');
+    const modalTitle = createFakeElement('modal-skill-details-title');
+    const modalProv = createFakeElement('modal-skill-details-prov');
+    const modalPath = createFakeElement('modal-skill-details-path');
+    const modalEditor = createFakeElement('modal-skill-details-editor', { value: '---\nname: design-system\n---\n# Master' });
+    const modalGroup = createFakeElement('modal-skill-group', { value: 'design' });
+    const modalKind = createFakeElement('modal-skill-kind', { value: 'group' });
+    const modalIncludes = createFakeElement('modal-skill-includes', { value: '' });
+    const modalNewName = createFakeElement('modal-skill-new-name', { value: 'design-system' });
+    const modalMetaWrap = createFakeElement('modal-skill-meta-wrap');
+    const modalMd = createFakeElement('modal-skill-details-md');
+    for (const el of [skillsMount, subBody, modalEl, modalTitle, modalProv, modalPath, modalEditor, modalGroup, modalKind, modalIncludes, modalNewName, modalMetaWrap, modalMd]) {
+        capCtx.elements.set(el.id, el);
+    }
+    capCtx.sandbox.document.getElementById = (id) => capCtx.elements.get(id) || null;
+    loadController(capCtx, 'capabilities-panel.js');
+    await capCtx.sandbox.HermesCapabilities.renderSkillsTab(skillsMount);
+    assert.ok(subBody.innerHTML.includes('design/tokens') || subBody.innerHTML.includes('design'), 'group tree must render nested group nodes');
+    assert.ok(subBody.innerHTML.includes('Gruppe'), 'must show group badge');
+    assert.ok(subBody.innerHTML.includes('+2 Sub-Skills'), 'must show included sub-skill count');
+
+    await capCtx.sandbox.HermesCapabilities.toggleSkillGroup('design/tokens', false);
+    const grpReq = skillRequests.find((r) => r.url.endsWith('/api/skills/toggle-group'));
+    assert.ok(grpReq, 'toggleSkillGroup must POST /api/skills/toggle-group');
+    assert.deepEqual(grpReq.body, { group: 'design/tokens', enabled: false });
+
+    // Open group modal and clear includes -> saveSkillModal must send explicit includes: [] so backend clears frontmatter!
+    capCtx.sandbox.HermesCapabilities.openNewGroupSkillModal('design');
+    modalNewName.value = 'design-system';
+    modalIncludes.value = '';
+    await capCtx.sandbox.HermesCapabilities.saveSkillModal();
+    const saveReq = skillRequests.find((r) => r.url.endsWith('/api/skills/save'));
+    assert.ok(saveReq, 'saveSkillModal must POST /api/skills/save');
+    assert.deepEqual(saveReq.body.includes, [], 'clearing includes input must transmit [] so backend removes includes frontmatter');
+    assert.equal(saveReq.body.group, 'design');
+    assert.equal(saveReq.body.kind, 'group');
+
+    // 3) Feature 3: Screenrecord -> Skill-Learn controller (MAD diff, REAL gateway_label fail-closed verdicts: pass/warn/danger)
+    const slRequests = [];
+    let mockGuardVerdict = 'danger';
+    let mockGuardFindings = [{ severity: 'HIGH', message: '<script>curl exfil</script>', line: 7 }];
+    const slCtx = createSandbox({
+        fetchImpl: async (url, init = {}) => {
+            const u = String(url);
+            const body = init.body ? JSON.parse(init.body) : null;
+            slRequests.push({ url: u, method: init.method || 'GET', body });
+            if (u.endsWith('/api/skills/learn-from-recording')) {
+                return {
+                    ok: true,
+                    json: async () => ({
+                        ok: true,
+                        name: 'erp-invoice-flow',
+                        group: 'erp',
+                        kind: 'workflow',
+                        model: 'qwen2.5-vl',
+                        frames_used: body.frames.length,
+                        content: '---\nname: erp-invoice-flow\nkind: workflow\n---\n# ERP Flow\n1. Click Save',
+                        guard_verdict: mockGuardVerdict,
+                        guard_findings: mockGuardFindings,
+                    }),
+                };
+            }
+            if (u.endsWith('/api/skills/save')) {
+                return { ok: true, json: async () => ({ ok: true, name: body.name }) };
+            }
+            return { ok: true, json: async () => ({ ok: true }) };
+        },
+    });
+    const slDom = new Map();
+    slCtx.sandbox.document.body = { appendChild: (el) => { if (el && el.id) slDom.set(el.id, el); return el; } };
+    slCtx.sandbox.document.createElement = (tag) => createFakeElement(tag);
+    slCtx.sandbox.document.getElementById = (id) => {
+        if (!slDom.has(id)) slDom.set(id, createFakeElement(id));
+        return slDom.get(id);
+    };
+    loadController(slCtx, 'screen-learn.js');
+    const SL = slCtx.sandbox.HermesScreenLearn;
+    assert.ok(SL, 'HermesScreenLearn must be exported');
+    const identicalA = new Uint8ClampedArray([10, 20, 30, 255, 40, 50, 60, 255]);
+    const identicalB = new Uint8ClampedArray([10, 20, 30, 255, 40, 50, 60, 255]);
+    const changedC = new Uint8ClampedArray([210, 220, 230, 255, 240, 250, 200, 255]);
+    assert.equal(SL.computeFrameDiffMad(identicalA, identicalB), 0);
+    assert.ok(SL.computeFrameDiffMad(identicalA, changedC) > 100);
+
+    SL._state.frames = [
+        { data_url: 'data:image/jpeg;base64,/9j/4AAQ', timestamp_ms: 500, note: null },
+        { data_url: 'data:image/jpeg;base64,/9j/4AAQ', timestamp_ms: 3500, note: 'Step 2' },
+    ];
+    SL.removeFrame(0);
+    assert.equal(SL._state.frames.length, 1);
+
+    // 3a. Real backend `danger` verdict MUST block save button and render HTML-escaped findings!
+    await SL.analyzeRecording();
+    assert.equal(slRequests.length, 1, 'analyzeRecording must NOT auto-save before user review');
+    assert.ok(slRequests[0].url.endsWith('/api/skills/learn-from-recording'));
+    assert.equal(slDom.get('sl-guard-badge').textContent.includes('Blockiert'), true);
+    assert.equal(slDom.get('sl-btn-save').disabled, true, 'danger verdict must disable Save button');
+    assert.ok(!slDom.get('sl-guard-findings').innerHTML.includes('<script>'), 'findings must be HTML-escaped');
+    assert.ok(slDom.get('sl-guard-findings').innerHTML.includes('&lt;script&gt;curl exfil'));
+
+    // 3a-ii. Editing the draft after a `danger` verdict switches badge to amber re-check and unlocks Save (server still enforces skills_guard)
+    SL.onDraftEdited();
+    assert.equal(SL._state.draftGuardVerdict, 'warn');
+    assert.equal(slDom.get('sl-btn-save').disabled, false);
+    assert.equal(slDom.get('sl-guard-badge').textContent.includes('Bearbeitet'), true);
+
+    // 3b. Real backend `warn` verdict MUST show amber warning (never green Sicher!)
+    mockGuardVerdict = 'warn';
+    mockGuardFindings = [{ severity: 'MEDIUM', message: 'External URL mentioned' }];
+    await SL.analyzeRecording();
+    assert.equal(slDom.get('sl-guard-badge').textContent.includes('Warnung'), true);
+    assert.equal(slDom.get('sl-guard-badge').textContent.includes('Sicher'), false);
+    assert.equal(slDom.get('sl-btn-save').disabled, false);
+
+    // 3c. Real backend `pass` verdict shows green Sicher and allows saving
+    mockGuardVerdict = 'pass';
+    mockGuardFindings = [];
+    await SL.analyzeRecording();
+    assert.equal(SL._state.draftName, 'erp-invoice-flow');
+    assert.equal(slDom.get('sl-guard-badge').textContent.includes('Sicher'), true);
+    assert.equal(slDom.get('sl-btn-save').disabled, false);
+    await SL.saveLearnedSkill();
+    assert.equal(slRequests[slRequests.length - 1].url.endsWith('/api/skills/save'), true);
+    assert.equal(slRequests[slRequests.length - 1].body.name, 'erp-invoice-flow');
+
+    // 3d. Audit NEW-HIGH-02: Hitting MAX_FRAMES (16) while recording stops cleanly with ZERO stack overflow & stops display tracks!
+    let trackStopped = false;
+    SL._state.recording = true;
+    SL._state.videoEl = { videoWidth: 1280, videoHeight: 720, pause() {}, srcObject: null };
+    SL._state.displayStream = { getTracks: () => [{ stop: () => { trackStopped = true; } }] };
+    SL._state.frames = Array.from({ length: 16 }, (_, i) => ({
+        data_url: 'data:image/jpeg;base64,/9j/4AAQ',
+        timestamp_ms: i * 1000,
+        note: null,
+    }));
+    SL.captureManualFrame();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(SL._state.recording, false, 'MAX_FRAMES auto-stop must terminate recording without stack overflow');
+    assert.equal(trackStopped, true, 'MAX_FRAMES auto-stop must release display stream tracks');
+    SL.clearFrames();
+    assert.equal(SL._state.draftGuardVerdict, '');
+    assert.equal(SL._state.draftGuardFindings.length, 0);
+
+    // 4) Feature 4: Bidirectional Langflow Bridge UI controller (redaction, allowlist, XSS escaping, component copy)
+    const lfRequests = [];
+    const copiedCode = [];
+    const lfPanel = createFakeElement('langflow-bridge-panel');
+    const lfInputs = {
+        'langflow-bridge-panel': lfPanel,
+        'lf-base-url-input': createFakeElement('lf-base-url-input', { value: 'http://127.0.0.1:7860' }),
+        'lf-api-key-input': createFakeElement('lf-api-key-input', { value: '' }),
+        'lf-allowed-flows-input': createFakeElement('lf-allowed-flows-input', { value: 'rag-flow' }),
+        'lf-timeout-input': createFakeElement('lf-timeout-input', { value: '90' }),
+        'lf-toolset-enabled': Object.assign(createFakeElement('lf-toolset-enabled'), { checked: true }),
+        'lf-status-line': createFakeElement('lf-status-line'),
+    };
+    const lfCtx = createSandbox({
+        fetchImpl: async (url, init = {}) => {
+            const u = String(url);
+            const body = init.body ? JSON.parse(init.body) : null;
+            lfRequests.push({ url: u, method: init.method || 'GET', body });
+            if (u.endsWith('/api/integrations/langflow/config') && (!init.method || init.method === 'GET')) {
+                return {
+                    ok: true,
+                    json: async () => ({
+                        ok: true,
+                        base_url: 'http://127.0.0.1:7860',
+                        api_key_configured: true,
+                        allowed_flows: ['rag-flow'],
+                        timeout_secs: 90,
+                        toolset_enabled: true,
+                        profile: 'default',
+                        trigger_url: 'http://127.0.0.1:8808/api/integrations/langflow/trigger',
+                    }),
+                };
+            }
+            if (u.endsWith('/api/integrations/langflow/config') && init.method === 'POST') {
+                return {
+                    ok: true,
+                    json: async () => ({
+                        ok: true,
+                        base_url: body.base_url,
+                        api_key_configured: !body.clear_api_key,
+                        allowed_flows: body.allowed_flows,
+                        timeout_secs: body.timeout_secs,
+                        toolset_enabled: body.toolset_enabled,
+                        trigger_url: 'http://127.0.0.1:8808/api/integrations/langflow/trigger',
+                    }),
+                };
+            }
+            if (u.endsWith('/api/integrations/langflow/flows')) {
+                return {
+                    ok: true,
+                    json: async () => ({
+                        ok: true,
+                        flows: [
+                            { id: 'rag-flow', name: 'RAG Flow', endpoint_name: 'rag-flow', allowed: true },
+                            { id: `bad'" onclick="alert(1)`, name: `<img src=x>`, endpoint_name: null, allowed: false },
+                        ],
+                    }),
+                };
+            }
+            if (u.includes('/api/integrations/langflow/component')) {
+                return {
+                    ok: true,
+                    json: async () => ({
+                        ok: true,
+                        filename: 'rainbow_hermes_component.py',
+                        code: 'class RainbowHermesAgentComponent(Component): pass',
+                    }),
+                };
+            }
+            return { ok: true, json: async () => ({ ok: true }) };
+        },
+    });
+    const panelsSrcLf = fs.readFileSync(path.join(jsDir, 'app-panels.js'), 'utf8');
+    const evSrcForEsc = fs.readFileSync(path.join(jsDir, 'app-events.js'), 'utf8');
+    const escMatchForLf = evSrcForEsc.match(/function escapeHtml\(text\)\s*\{[\s\S]*?\n\s*\}/);
+    const escPanelsMatch = panelsSrcLf.match(/function escPanelsAttr\(s\)\s*\{[\s\S]*?\n        \}/);
+    const lfStart = panelsSrcLf.indexOf('let __langflowState =');
+    const lfEnd = panelsSrcLf.indexOf('/* ----------------------------------------------------------------------\n           MESSAGING & BOTS CONTROLLER', lfStart);
+    assert.ok(escMatchForLf && escPanelsMatch && lfStart !== -1 && lfEnd > lfStart, 'must locate Langflow controller in app-panels.js');
+    lfCtx.sandbox.API_BASE = 'http://127.0.0.1:8808';
+    lfCtx.sandbox.URLSearchParams = URLSearchParams;
+    lfCtx.sandbox.showButterbarNotice = () => {};
+    lfCtx.sandbox.copyToClipboard = async (txt) => copiedCode.push(txt);
+    lfCtx.sandbox.document.getElementById = (id) => lfInputs[id] || null;
+    vm.runInContext(
+        `${escMatchForLf[0]}\n${escPanelsMatch[0]}\n${panelsSrcLf.slice(lfStart, lfEnd)}`,
+        lfCtx.sandbox,
+        { filename: 'app-panels-langflow.js' }
+    );
+    await lfCtx.sandbox.loadLangflowBridgePanel();
+    assert.ok(lfPanel.innerHTML.includes('Langflow Workflow-Bridge'));
+    assert.ok(lfPanel.innerHTML.includes('verschlüsselt'));
+    assert.ok(lfPanel.innerHTML.includes('/api/integrations/langflow/trigger'));
+
+    await lfCtx.sandbox.discoverLangflowFlows();
+    assert.ok(lfPanel.innerHTML.includes('data-lf-flow-id="bad&#39;&quot; onclick=&quot;alert(1)"'), 'flow IDs must be strictly attribute-escaped');
+    assert.ok(!lfPanel.innerHTML.includes('<img src=x>'), 'flow names must be HTML-escaped');
+
+    lfCtx.sandbox.toggleLangflowAllowedFlow('invoice-flow', true);
+    assert.equal(lfInputs['lf-allowed-flows-input'].value, 'rag-flow, invoice-flow');
+    await lfCtx.sandbox.saveLangflowConfig();
+    const lfSave = lfRequests.find((r) => r.url.endsWith('/api/integrations/langflow/config') && r.method === 'POST');
+    assert.deepEqual(lfSave.body.allowed_flows, ['rag-flow', 'invoice-flow']);
+    assert.equal(lfSave.body.toolset_enabled, true);
+    assert.equal(Object.prototype.hasOwnProperty.call(lfSave.body, 'api_key'), false, 'blank API key input must NOT overwrite stored encrypted key');
+
+    await lfCtx.sandbox.copyLangflowComponent();
+    assert.equal(copiedCode.length, 1);
+    assert.ok(copiedCode[0].includes('RainbowHermesAgentComponent'));
 })();
 
 console.log('ui_controllers_test.mjs: all assertions passed');

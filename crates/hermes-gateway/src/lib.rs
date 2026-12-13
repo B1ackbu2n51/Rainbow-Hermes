@@ -185,7 +185,7 @@ pub fn canonical_path_within(candidate: &std::path::Path, allowed_roots: &[std::
     // `symlink_metadata().is_ok()` with `is_symlink() == true`) are rejected outright and
     // can NEVER escape `allowed_roots` via parent-directory fallback!
     let check_path = match std::fs::symlink_metadata(candidate) {
-        Ok(meta) if meta.file_type().is_symlink() => {
+        Ok(meta) if hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&meta) => {
             if !candidate.exists() {
                 return false;
             }
@@ -198,7 +198,7 @@ pub fn canonical_path_within(candidate: &std::path::Path, allowed_roots: &[std::
                     return false;
                 }
                 if let Ok(pmeta) = std::fs::symlink_metadata(parent)
-                    && pmeta.file_type().is_symlink()
+                    && hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&pmeta)
                     && !parent.exists()
                 {
                     return false;

@@ -1678,10 +1678,12 @@ impl AppState {
                     .ok()
                     .flatten()
                     .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
-            // RH-006: HTTP MCP endpoint (`/api/mcp/serve`) ALWAYS requires gateway authentication
-            // — even for read-only tools and local resource reads — so unauthenticated local
-            // processes cannot query profile memory, sessions, or skills over loopback.
-            let mcp_http_requires_auth = req_path == "/api/mcp/serve";
+            // RH-006 / v0.5.21: Externe Machine-to-Machine-Integrationsendpunkte (`/api/mcp/serve`
+            // und `/api/integrations/langflow/trigger`) erfordern IMMER Gateway-Authentifizierung —
+            // auch auf Loopback — damit unauthentifizierte lokale Prozesse keine Agent-Turns starten
+            // oder Profil-Daten auslesen können.
+            let mcp_http_requires_auth =
+                req_path == "/api/mcp/serve" || req_path == "/api/integrations/langflow/trigger";
             let mode_enforces_loopback = matches!(auth_mode.as_str(), "basic" | "self_hosted")
                 || mcp_http_requires_auth
                 || require_loopback_token

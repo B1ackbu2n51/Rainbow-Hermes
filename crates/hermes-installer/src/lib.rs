@@ -654,8 +654,14 @@ pub fn should_overwrite_on_reinstall(rel: &str) -> bool {
         || rel.starts_with("optional-mcps/")
 }
 
-/// Never ship user/agent artifacts, media, screenshots, workspace outputs, or SQLite lock/WAL sidecars via installer.
+/// Never ship user/agent artifacts, media, screenshots, workspace outputs,
+/// SQLite lock/WAL sidecars, or personal memory files via installer.
 pub fn should_skip_bundled_artifact(rel: &str) -> bool {
+    let fname_lower = rel
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(rel)
+        .to_ascii_lowercase();
     rel.starts_with("artifacts/")
         || rel.starts_with("media/")
         || rel.starts_with("screenshots/")
@@ -664,6 +670,10 @@ pub fn should_skip_bundled_artifact(rel: &str) -> bool {
         || rel.ends_with(".db-shm")
         || rel.ends_with(".db-wal")
         || rel.ends_with(".db-journal")
+        || matches!(
+            fname_lower.as_str(),
+            "memory.md" | "user.md" | "memory_archive.md" | "folder_memory.md"
+        )
 }
 
 pub fn desktop_bin_name() -> &'static str {

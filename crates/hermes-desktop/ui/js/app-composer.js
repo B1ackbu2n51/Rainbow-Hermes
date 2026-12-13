@@ -117,19 +117,63 @@
         let slashSuggestionsIndex = 0;
         let activeSlashSuggestions = [];
 
+        const COMPOSER_HEIGHT_STORAGE_KEY = 'hermes_composer_manual_height';
+        const COMPOSER_MIN_HEIGHT_PX = 28;
+        const COMPOSER_MAX_MANUAL_HEIGHT_PX = 520;
+        const COMPOSER_SLIM_THRESHOLD_PX = 52;
+
+        function loadPersistedComposerHeight() {
+            try {
+                const raw = localStorage.getItem(COMPOSER_HEIGHT_STORAGE_KEY);
+                if (!raw) return 0;
+                const parsed = parseFloat(raw);
+                if (Number.isFinite(parsed) && parsed >= COMPOSER_MIN_HEIGHT_PX && parsed <= COMPOSER_MAX_MANUAL_HEIGHT_PX) {
+                    return Math.round(parsed);
+                }
+            } catch {}
+            return 0;
+        }
+
+        function savePersistedComposerHeight(px) {
+            try {
+                if (px >= COMPOSER_MIN_HEIGHT_PX && px <= COMPOSER_MAX_MANUAL_HEIGHT_PX) {
+                    localStorage.setItem(COMPOSER_HEIGHT_STORAGE_KEY, String(Math.round(px)));
+                } else {
+                    localStorage.removeItem(COMPOSER_HEIGHT_STORAGE_KEY);
+                }
+            } catch {}
+        }
+
         function resizeComposerInput(opts) {
             const inp = document.getElementById('chat-input');
             if (!inp || !inp.style) return;
             const o = opts || {};
-            if (o.resetManual) delete inp.dataset.manualHeight;
+            if (o.resetManual) {
+                delete inp.dataset.manualHeight;
+                savePersistedComposerHeight(0);
+            } else if (!inp.dataset.manualHeight) {
+                const persisted = loadPersistedComposerHeight();
+                if (persisted >= COMPOSER_MIN_HEIGHT_PX) {
+                    inp.dataset.manualHeight = String(persisted);
+                }
+            }
             const center = document.getElementById('pane-chat-center');
             const paneH = (center && center.clientHeight) || window.innerHeight || 800;
-            const minH = 76;
-            const responsiveFloor = Math.max(minH, Math.min(136, Math.round(paneH * 0.095)));
-            const autoMaxH = Math.max(240, Math.min(560, Math.round(paneH * 0.42)));
-            const manualMaxH = Math.max(380, Math.min(720, Math.round(paneH * 0.62)));
+            const minH = COMPOSER_MIN_HEIGHT_PX;
+            const responsiveFloor = Math.max(44, Math.min(84, Math.round(paneH * 0.06)));
+            const autoMaxH = Math.max(220, Math.min(520, Math.round(paneH * 0.42)));
+            const manualMaxH = Math.max(360, Math.min(COMPOSER_MAX_MANUAL_HEIGHT_PX, Math.round(paneH * 0.62)));
             const manualH = parseFloat(inp.dataset.manualHeight || '0') || 0;
             const baseFloor = manualH >= minH ? Math.min(manualMaxH, manualH) : responsiveFloor;
+
+            const chatMsgs = document.getElementById('chat-messages');
+            const compactMode = !!(chatMsgs && chatMsgs.classList && chatMsgs.classList.contains('compact-chat'));
+            const isSlim = compactMode || baseFloor <= COMPOSER_SLIM_THRESHOLD_PX;
+            const box = document.getElementById('composer-box');
+            const area = box ? box.closest('.chat-composer-area') : null;
+            if (box && box.classList) box.classList.toggle('is-slim', isSlim);
+            if (area && area.classList) area.classList.toggle('is-slim', isSlim);
+
             inp.style.height = baseFloor + 'px';
             const scrollH = Number(inp.scrollHeight) || baseFloor;
             const maxCeiling = Math.max(autoMaxH, baseFloor);
@@ -145,12 +189,17 @@
             const inp = document.getElementById('chat-input');
             if (!handle || !box || !inp || handle.dataset.bound) return;
             handle.dataset.bound = '1';
-            let dragging = false, activePointerId = null, startY = 0, startH = 76;
+            const persisted = loadPersistedComposerHeight();
+            if (persisted >= COMPOSER_MIN_HEIGHT_PX && !inp.dataset.manualHeight) {
+                inp.dataset.manualHeight = String(persisted);
+                resizeComposerInput();
+            }
+            let dragging = false, activePointerId = null, startY = 0, startH = 48;
             handle.addEventListener('pointerdown', e => {
                 dragging = true;
                 activePointerId = e.pointerId;
                 startY = e.clientY;
-                startH = inp.getBoundingClientRect().height || 76;
+                startH = inp.getBoundingClientRect().height || 48;
                 box.classList.add('resizing');
                 try { handle.setPointerCapture(e.pointerId); } catch {}
                 e.preventDefault();
@@ -158,7 +207,7 @@
             handle.addEventListener('pointermove', e => {
                 if (!dragging) return;
                 const delta = startY - e.clientY;
-                const nextH = Math.max(76, Math.min(520, Math.round(startH + delta)));
+                const nextH = Math.max(COMPOSER_MIN_HEIGHT_PX, Math.min(COMPOSER_MAX_MANUAL_HEIGHT_PX, Math.round(startH + delta)));
                 inp.dataset.manualHeight = String(nextH);
                 resizeComposerInput();
             });
@@ -168,6 +217,10 @@
                 const pid = activePointerId;
                 activePointerId = null;
                 box.classList.remove('resizing');
+                const saved = parseFloat(inp.dataset.manualHeight || '0') || 0;
+                if (saved >= COMPOSER_MIN_HEIGHT_PX) {
+                    savePersistedComposerHeight(saved);
+                }
                 if (pid !== null && typeof handle.releasePointerCapture === 'function') {
                     try { handle.releasePointerCapture(pid); } catch {}
                 }

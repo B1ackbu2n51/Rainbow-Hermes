@@ -28,6 +28,7 @@ pub mod guardrails;
 pub mod feishu;
 // WP-1.4: Kanban board & dispatcher (upstream plugins/kanban + hermes_cli/kanban_db*.py + cron/jobs.py semantics).
 pub mod kanban;
+pub mod langflow;
 pub mod mcp_and_browser;
 pub mod memory;
 pub mod memory_provider;
@@ -115,6 +116,12 @@ pub use computer_use::{
 pub use kanban::{
     DispatcherConfig, KANBAN_TOOL_NAMES, KanbanBoard, KanbanError, all_kanban_tool_schemas,
     kanban_schedule_schema, kanban_state_root, run_kanban_tool,
+};
+pub use langflow::{
+    extract_langflow_output_text, is_allowed_langflow_ip, is_flow_allowed,
+    langflow_list_flows_schema, langflow_run_schema, list_langflow_flows, parse_allowed_flows,
+    run_langflow_flow, test_langflow_connection, validate_langflow_base_url,
+    validate_langflow_flow_id,
 };
 // WP-1.3a: Discord bot tools (upstream tools/discord_tool.py).
 pub use discord::{

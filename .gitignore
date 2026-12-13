@@ -51,3 +51,13 @@ crates/hermes-gateway/_shots/cat-dash-textur-20261207.png
 crates/hermes-gateway/_shots/cat-hd-textur-20261207.png
 /crates/hermes-gateway/_shots/
 /hermes-*.json
+
+# Personal runtime memory files (never commit or ship in default-state/)
+MEMORY.md
+memory.md
+USER.md
+user.md
+MEMORY_ARCHIVE.md
+memory_archive.md
+FOLDER_MEMORY.md
+folder_memory.md

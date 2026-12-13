@@ -312,6 +312,7 @@ pub fn classify_risk(
         | "focus_pane"
         | "annotate_preview"
         | "desktop_preview"
+        | "langflow_list_flows"
         | "x_search" => RiskLevel::Safe,
         // Datei-Mutationen: Schreibzugriffe auf Agent-Instruktionsdateien (AGENTS.md / CLAUDE.md / SOUL.md)
         // werden gemäß Audit F1 immer als Dangerous eingestuft (Bestätigung auch im Smart-Modus).
@@ -374,7 +375,8 @@ pub fn classify_risk(
         | "kanban_request_review"
         | "kanban_request_changes"
         | "kanban_link"
-        | "kanban_schedule" => RiskLevel::Mutating,
+        | "kanban_schedule"
+        | "langflow_run" => RiskLevel::Mutating,
         // Persistentes Gedächtnis: nur Lesen ist Safe, Schreiben ist Mutating
         "memory" => {
             let action = args["action"].as_str().unwrap_or("read").to_ascii_lowercase();

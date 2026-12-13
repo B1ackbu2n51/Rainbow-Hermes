@@ -76,11 +76,15 @@ pub use prompt::{
     inject_hermes_tools_into_prompt, resolve_personality_instruction, safe_tail_lines_preview,
 };
 pub use skills_runtime::{
-    SkillMetadata, SkillPreloadMatch, SkillPreloadPlan, collect_already_loaded_skills,
-    extract_skill_description, format_active_skills_prompt, parse_skill_metadata,
-    primary_skills_dir, resolve_active_skills, resolve_active_skills_from_roots,
-    resolve_active_skills_with_paths, resolve_active_skills_with_paths_from_roots,
-    select_and_preload_skills_for_turn,
+    RecordedSkillFrame, ResolvedSkillBundle, SkillLearnDraft, SkillMetadata, SkillPreloadMatch,
+    SkillPreloadPlan, build_screen_learn_messages, clean_extracted_skill_markdown,
+    collect_already_loaded_skills, extract_skill_description, extract_skill_from_recording,
+    find_existing_skill_dir, format_active_skills_prompt, format_skill_bundle_markdown,
+    infer_skill_group_from_path, normalize_skill_group_path, normalize_skill_kind,
+    parse_skill_metadata, primary_skills_dir, resolve_active_skills,
+    resolve_active_skills_from_roots, resolve_active_skills_with_paths,
+    resolve_active_skills_with_paths_from_roots, resolve_skill_bundle_with_includes,
+    select_and_preload_skills_for_turn, upsert_skill_frontmatter, validate_recorded_frames,
 };
 pub use tool_dispatch::{
     PermissionBlockKind, classify_permission_block, closest_tool_names, execute_tool_guarded,

@@ -10,6 +10,15 @@
         skillsFilter: '',
         skillsProvenance: 'all',
         skillsStatusFilter: 'all', // 'all' | 'active' | 'inactive'
+        skillsKindFilter: 'all', // 'all' | 'group' | 'definition' | 'design' | 'workflow'
+        skillsViewMode: (() => {
+            try {
+                return (typeof localStorage !== 'undefined' && localStorage.getItem('hermes_skills_view_mode') === 'grid') ? 'grid' : 'tree';
+            } catch {
+                return 'tree';
+            }
+        })(),
+        skillsCollapsedGroups: Object.create(null),
         skillsSort: 'name', // 'name' | 'active_first' | 'inactive_first' | 'provenance'
         localSkills: [],
         hubSources: [],
@@ -189,6 +198,8 @@
                     </div>
                     <div style="display:flex; gap:0.45rem; flex-wrap:wrap;">
                         <button class="topbar-btn" style="background:rgba(56,189,248,0.16); border-color:rgba(56,189,248,0.55); color:var(--accent, #0284c7); font-weight:600;" data-on-click="window.HermesCapabilities.openNewSkillModal()">＋ Neuer Skill</button>
+                        <button class="topbar-btn" style="background:rgba(168,85,247,0.15); border-color:rgba(168,85,247,0.45); color:#c084fc; font-weight:600;" data-on-click="window.HermesCapabilities.openNewGroupSkillModal()">📦 Neue Gruppe</button>
+                        <button class="topbar-btn" style="background:rgba(244,63,94,0.15); border-color:rgba(244,63,94,0.45); color:#fb7185; font-weight:600;" data-on-click="if(window.HermesScreenLearn) window.HermesScreenLearn.openModal()">🎥 Aus Screenrecord lernen</button>
                         <button class="topbar-btn" data-on-click="if(typeof toggleSkillImportPanel==='function') toggleSkillImportPanel(); else window.HermesCapabilities.promptSkillImport();">📥 Importieren</button>
                     </div>
                 </div>
@@ -215,11 +226,138 @@
         restoreScrollChain(scrollChain);
     }
 
+    function renderSkillKindBadge(kind) {
+        const k = String(kind || '').toLowerCase();
+        if (k === 'group') {
+            return `<span style="font-size:0.66rem; padding:1px 6px; border-radius:999px; border:1px solid rgba(168,85,247,0.45); background:rgba(168,85,247,0.14); color:#c084fc; white-space:nowrap;">📦 Gruppe</span>`;
+        }
+        if (k === 'definition') {
+            return `<span style="font-size:0.66rem; padding:1px 6px; border-radius:999px; border:1px solid rgba(245,158,11,0.45); background:rgba(245,158,11,0.14); color:#fbbf24; white-space:nowrap;">📐 Definition</span>`;
+        }
+        if (k === 'design') {
+            return `<span style="font-size:0.66rem; padding:1px 6px; border-radius:999px; border:1px solid rgba(236,72,153,0.45); background:rgba(236,72,153,0.14); color:#f472b6; white-space:nowrap;">🎨 Design</span>`;
+        }
+        return '';
+    }
+
+    function renderSkillCardHtml(s) {
+        const isEnabled = s.enabled !== false;
+        const prov = s.provenance || 'user';
+        const provColors = {
+            builtin: 'background:rgba(56,189,248,0.14); color:var(--accent); border-color:rgba(56,189,248,0.3);',
+            bundled: 'background:rgba(56,189,248,0.14); color:var(--accent); border-color:rgba(56,189,248,0.3);',
+            workspace: 'background:rgba(16,185,129,0.14); color:#34d399; border-color:rgba(16,185,129,0.3);',
+            hub: 'background:rgba(168,85,247,0.14); color:#c084fc; border-color:rgba(168,85,247,0.3);',
+            external: 'background:rgba(148,163,184,0.16); color:var(--text-secondary); border-color:rgba(148,163,184,0.35);',
+            user: 'background:rgba(245,158,11,0.14); color:#fbbf24; border-color:rgba(245,158,11,0.3);',
+        };
+        const provStyle = provColors[prov] || provColors.user;
+        const includes = Array.isArray(s.includes) ? s.includes.filter(Boolean) : [];
+        const grp = s.group ? String(s.group) : '';
+        return `
+            <div class="cap-card" style="display:flex; flex-direction:column; gap:0.55rem; padding:0.85rem; background:var(--bg-card); border:1px solid var(--border); border-radius:8px; opacity:${isEnabled ? '1' : '0.68'};">
+                <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:0.5rem;">
+                    <div style="min-width:0;">
+                        <div style="display:flex; align-items:center; gap:0.35rem; flex-wrap:wrap;">
+                            <strong style="font-size:0.9rem; color:var(--text-primary);">${esc(s.name)}</strong>
+                            ${renderSkillKindBadge(s.kind)}
+                            <span style="font-size:0.66rem; padding:1px 6px; border-radius:999px; border:1px solid; ${provStyle}">${esc(prov)}</span>
+                            ${includes.length > 0 ? `<span title="Lädt Sub-Skills automatisch mit: ${esc(includes.join(', '))}" style="font-size:0.66rem; padding:1px 6px; border-radius:999px; border:1px solid rgba(56,189,248,0.4); background:rgba(56,189,248,0.12); color:#38bdf8; white-space:nowrap;">🔗 +${includes.length} Sub-Skills</span>` : ''}
+                        </div>
+                        <div style="font-family:monospace; font-size:0.7rem; color:#64748b; margin-top:2px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(s.path || '')}">${grp ? `📁 ${esc(grp)} · ` : ''}${esc(s.rel_path || s.path || 'Lokaler Skill')}</div>
+                    </div>
+                    <label style="display:flex; align-items:center; gap:4px; cursor:pointer; font-size:0.74rem; color:${isEnabled ? '#10b981' : '#94a3b8'}; white-space:nowrap;">
+                        <input type="checkbox" ${isEnabled ? 'checked' : ''} data-skill-name="${esc(s.name)}" data-on-change="window.HermesCapabilities.toggleSkill(this.dataset.skillName, this.checked)">
+                        ${isEnabled ? 'Aktiv' : 'Aus'}
+                    </label>
+                </div>
+                <div style="font-size:0.79rem; color:var(--text-secondary); line-height:1.4; flex:1;">${esc(s.description || 'Keine Beschreibung hinterlegt.')}</div>
+                ${includes.length > 0 ? `<div style="display:flex; flex-wrap:wrap; gap:4px;">${includes.map(inc => `<button type="button" class="topbar-btn" style="font-size:0.66rem; padding:1px 6px;" data-skill-name="${esc(inc)}" data-on-click="window.HermesCapabilities.openSkillDetails(this.dataset.skillName, false)">↳ ${esc(inc)}</button>`).join('')}</div>` : ''}
+                <div style="display:flex; gap:0.4rem; flex-wrap:wrap; padding-top:0.35rem; border-top:1px solid rgba(148,163,184,0.12);">
+                    <button class="topbar-btn" style="font-size:0.74rem;" data-skill-name="${esc(s.name)}" data-on-click="window.HermesCapabilities.openSkillDetails(this.dataset.skillName, false)">👁️ Ansehen</button>
+                    <button class="topbar-btn" style="font-size:0.74rem; border-color:rgba(56,189,248,0.45); color:var(--accent, #0284c7);" data-skill-name="${esc(s.name)}" data-on-click="window.HermesCapabilities.openSkillDetails(this.dataset.skillName, true)">✏️ Bearbeiten</button>
+                    <button class="topbar-btn" style="font-size:0.74rem; color:#d97706;" data-skill-name="${esc(s.name)}" data-on-click="window.HermesCapabilities.deleteSkill(this.dataset.skillName, true)" title="In Curator-Archiv verschieben">📦</button>
+                    <button class="topbar-btn" style="font-size:0.74rem; color:#ef4444;" data-skill-name="${esc(s.name)}" data-on-click="window.HermesCapabilities.deleteSkill(this.dataset.skillName, false)" title="Endgültig löschen">🗑️</button>
+                </div>
+            </div>
+        `;
+    }
+
+    function buildSkillGroupTree(skills) {
+        const root = { key: '', label: '', children: new Map(), skills: [] };
+        for (const s of skills) {
+            const rawGrp = String(s.group || '').trim().replace(/^\/+|\/+$/g, '');
+            if (!rawGrp) {
+                root.skills.push(s);
+                continue;
+            }
+            const segs = rawGrp.split('/').filter(Boolean);
+            let cur = root;
+            let acc = '';
+            for (const seg of segs) {
+                acc = acc ? `${acc}/${seg}` : seg;
+                if (!cur.children.has(seg)) {
+                    cur.children.set(seg, { key: acc, label: seg, children: new Map(), skills: [] });
+                }
+                cur = cur.children.get(seg);
+            }
+            cur.skills.push(s);
+        }
+        return root;
+    }
+
+    function countTreeSkills(node) {
+        let total = node.skills.length;
+        let active = node.skills.filter(s => s.enabled !== false).length;
+        for (const child of node.children.values()) {
+            const c = countTreeSkills(child);
+            total += c.total;
+            active += c.active;
+        }
+        return { total, active };
+    }
+
+    function renderSkillGroupNodeHtml(node, depth) {
+        const counts = countTreeSkills(node);
+        const collapsed = !!state.skillsCollapsedGroups[node.key];
+        const sortedChildren = Array.from(node.children.values()).sort((a, b) => a.label.localeCompare(b.label));
+        const indentPx = Math.min(depth, 3) * 14;
+        const allEnabled = counts.total > 0 && counts.active === counts.total;
+        return `
+            <div class="skill-group-node" data-group-key="${esc(node.key)}" style="margin-left:${indentPx}px; border:1px solid var(--border); border-radius:9px; background:var(--bg-card); overflow:hidden;">
+                <div style="display:flex; align-items:center; justify-content:space-between; gap:0.5rem; padding:0.52rem 0.75rem; background:rgba(148,163,184,0.06); border-bottom:${collapsed ? 'none' : '1px solid var(--border)'}; flex-wrap:wrap;">
+                    <button type="button" style="background:none; border:none; color:var(--text-primary); cursor:pointer; display:flex; align-items:center; gap:0.4rem; font-weight:700; font-size:0.84rem; padding:0;"
+                        data-group-key="${esc(node.key)}" data-on-click="window.HermesCapabilities.toggleSkillGroupCollapse(this.dataset.groupKey)">
+                        <span style="font-size:0.72rem; color:var(--text-secondary);">${collapsed ? '▶' : '▼'}</span>
+                        <span>📁 ${esc(node.label)}</span>
+                        <span style="font-size:0.7rem; font-weight:500; color:var(--text-secondary); font-family:monospace;">(${counts.active}/${counts.total} aktiv)</span>
+                    </button>
+                    <div style="display:flex; gap:0.35rem; align-items:center; flex-wrap:wrap;">
+                        <button type="button" class="topbar-btn" style="font-size:0.7rem; padding:2px 7px;" data-group-key="${esc(node.key)}" data-on-click="window.HermesCapabilities.openNewSkillModal({ group: this.dataset.groupKey })">＋ Sub-Skill</button>
+                        <button type="button" class="topbar-btn" style="font-size:0.7rem; padding:2px 7px;" data-group-key="${esc(node.key)}" data-next-enabled="${allEnabled ? 'false' : 'true'}" data-on-click="window.HermesCapabilities.toggleSkillGroup(this.dataset.groupKey, this.dataset.nextEnabled === 'true')">${allEnabled ? '✕ Gruppe aus' : '✓ Gruppe an'}</button>
+                    </div>
+                </div>
+                ${collapsed ? '' : `
+                    <div style="padding:0.65rem; display:flex; flex-direction:column; gap:0.65rem;">
+                        ${node.skills.length > 0 ? `
+                            <div style="display:grid; grid-template-columns:repeat(auto-fill, minmax(290px, 1fr)); gap:0.65rem;">
+                                ${node.skills.map(renderSkillCardHtml).join('')}
+                            </div>
+                        ` : ''}
+                        ${sortedChildren.map(ch => renderSkillGroupNodeHtml(ch, depth + 1)).join('')}
+                    </div>
+                `}
+            </div>
+        `;
+    }
+
     function renderLocalSkillsSubTab(subBody) {
         if (!subBody) return;
         const filterText = (state.skillsFilter || '').toLowerCase();
         const provFilter = state.skillsProvenance || 'all';
         const statusFilter = state.skillsStatusFilter || 'all';
+        const kindFilter = state.skillsKindFilter || 'all';
+        const viewMode = state.skillsViewMode === 'grid' ? 'grid' : 'tree';
         const sortMode = state.skillsSort || 'name';
 
         const totalCount = state.localSkills.length;
@@ -234,8 +372,10 @@
             if (statusFilter === 'inactive' && isEnabled) return false;
             const p = (s.provenance || 'user').toLowerCase();
             if (provFilter !== 'all' && p !== provFilter) return false;
+            const k = String(s.kind || 'workflow').toLowerCase();
+            if (kindFilter !== 'all' && k !== kindFilter) return false;
             if (filterText) {
-                const hay = `${s.name || ''} ${s.description || ''} ${s.path || ''} ${p}`.toLowerCase();
+                const hay = `${s.name || ''} ${s.description || ''} ${s.group || ''} ${s.kind || ''} ${(s.includes || []).join(' ')} ${s.path || ''} ${p}`.toLowerCase();
                 if (!hay.includes(filterText)) return false;
             }
             return true;
@@ -253,19 +393,61 @@
             return String(a.name || '').localeCompare(String(b.name || ''), undefined, { sensitivity: 'base' });
         });
 
-        const provenances = ['all', 'builtin', 'workspace', 'hub', 'user'];
-        const hasAnyFilter = Boolean(filterText || provFilter !== 'all' || statusFilter !== 'all');
+        const provenances = ['all', 'hub', 'bundled', 'external', 'builtin', 'workspace', 'user'];
+        const hasAnyFilter = Boolean(filterText || provFilter !== 'all' || statusFilter !== 'all' || kindFilter !== 'all');
         const statusPills = [
             { id: 'all', label: `Alle (${totalCount})` },
             { id: 'active', label: `✓ Aktiv (${enabledCount})` },
             { id: 'inactive', label: `○ Inaktiv (${disabledCount})` },
         ];
+        const kindPills = [
+            { id: 'all', label: 'Alle Typen' },
+            { id: 'group', label: '📦 Gruppen' },
+            { id: 'definition', label: '📐 Definition' },
+            { id: 'design', label: '🎨 Design' },
+            { id: 'workflow', label: '⚙️ Workflow' },
+        ];
+
+        let skillsContentHtml = '';
+        if (filtered.length === 0) {
+            skillsContentHtml = `
+                <div class="cap-card" style="text-align:center; padding:1.5rem; color:var(--text-secondary);">
+                    Keine Skills für diesen Filter gefunden. Lege mit „＋ Neuer Skill“ oder „📦 Neue Gruppe“ eine neue <code>SKILL.md</code> an oder setze den Filter zurück.
+                </div>
+            `;
+        } else if (viewMode === 'tree') {
+            const tree = buildSkillGroupTree(filtered);
+            const sortedGroups = Array.from(tree.children.values()).sort((a, b) => a.label.localeCompare(b.label));
+            const parts = [];
+            for (const grpNode of sortedGroups) {
+                parts.push(renderSkillGroupNodeHtml(grpNode, 0));
+            }
+            if (tree.skills.length > 0) {
+                parts.push(`
+                    <div class="skill-group-node" style="border:1px solid var(--border); border-radius:9px; background:var(--bg-card); overflow:hidden;">
+                        <div style="display:flex; align-items:center; justify-content:space-between; padding:0.5rem 0.75rem; background:rgba(148,163,184,0.05); border-bottom:1px solid var(--border);">
+                            <span style="font-weight:700; font-size:0.82rem; color:var(--text-secondary);">📄 Allgemeine Skills (ohne Gruppe · ${tree.skills.length})</span>
+                        </div>
+                        <div style="padding:0.65rem; display:grid; grid-template-columns:repeat(auto-fill, minmax(290px, 1fr)); gap:0.65rem;">
+                            ${tree.skills.map(renderSkillCardHtml).join('')}
+                        </div>
+                    </div>
+                `);
+            }
+            skillsContentHtml = `<div style="display:flex; flex-direction:column; gap:0.75rem;">${parts.join('')}</div>`;
+        } else {
+            skillsContentHtml = `
+                <div style="display:grid; grid-template-columns:repeat(auto-fill, minmax(300px, 1fr)); gap:0.75rem;">
+                    ${filtered.map(renderSkillCardHtml).join('')}
+                </div>
+            `;
+        }
 
         subBody.innerHTML = `
             <div style="display:flex; flex-direction:column; gap:0.75rem;">
                 <div style="display:flex; flex-wrap:wrap; gap:0.5rem; align-items:center; justify-content:space-between;">
                     <div style="display:flex; gap:0.45rem; flex:1; min-width:240px; align-items:center; flex-wrap:wrap;">
-                        <input id="cap-skills-search" type="text" placeholder="Skills filtern (Name, Beschreibung, Pfad)…" value="${esc(state.skillsFilter)}"
+                        <input id="cap-skills-search" type="text" placeholder="Skills filtern (Name, Gruppe, Typ, Sub-Skill, Pfad)…" value="${esc(state.skillsFilter)}"
                             style="flex:1; min-width:190px; background:var(--bg-input); border:1px solid var(--border); border-radius:6px; padding:0.45rem 0.7rem; color:var(--text-primary); font-size:0.82rem;">
                         <select id="cap-skills-prov" style="background:var(--bg-input); border:1px solid var(--border); border-radius:6px; padding:0.45rem 0.6rem; color:var(--text-primary); font-size:0.8rem;">
                             ${provenances.map(p => `<option value="${p}" ${provFilter === p ? 'selected' : ''}>Quelle: ${p === 'all' ? 'Alle' : p}</option>`).join('')}
@@ -278,6 +460,8 @@
                         </select>
                     </div>
                     <div style="display:flex; gap:0.4rem; flex-wrap:wrap; align-items:center;">
+                        <button type="button" class="topbar-btn" style="font-size:0.74rem; ${viewMode === 'tree' ? 'border-color:var(--accent); color:var(--accent); font-weight:700;' : 'opacity:0.8;'}" data-view-mode="tree" data-on-click="window.HermesCapabilities.setSkillsViewMode(this.dataset.viewMode)">🌳 Baum</button>
+                        <button type="button" class="topbar-btn" style="font-size:0.74rem; ${viewMode === 'grid' ? 'border-color:var(--accent); color:var(--accent); font-weight:700;' : 'opacity:0.8;'}" data-view-mode="grid" data-on-click="window.HermesCapabilities.setSkillsViewMode(this.dataset.viewMode)">▦ Kacheln</button>
                         <span style="font-size:0.75rem; color:var(--text-secondary);">${hasAnyFilter ? `Zeige ${filtered.length}/${totalCount} · ` : ''}${enabledCount}/${totalCount} aktiv</span>
                         <button class="topbar-btn" style="font-size:0.75rem;" data-on-click="window.HermesCapabilities.bulkToggleSkills(true)">✓ Alle an</button>
                         <button class="topbar-btn" style="font-size:0.75rem;" data-on-click="window.HermesCapabilities.bulkToggleSkills(false)">✕ Alle aus</button>
@@ -294,52 +478,15 @@
                                 : 'background:var(--accent-dim, rgba(56,189,248,0.16)); border-color:var(--accent, #0284c7); color:var(--accent, #0284c7); font-weight:700;');
                         return `<button type="button" class="topbar-btn" style="font-size:0.74rem; padding:0.28rem 0.7rem; ${active ? activeStyle : 'opacity:0.85;'}" data-status-filter="${esc(sp.id)}" data-on-click="window.HermesCapabilities.setSkillsStatusFilter(this.dataset.statusFilter)">${esc(sp.label)}</button>`;
                     }).join('')}
+                    <span style="width:1px; height:16px; background:var(--border); margin:0 2px;"></span>
+                    ${kindPills.map(kp => {
+                        const active = kindFilter === kp.id;
+                        return `<button type="button" class="topbar-btn" style="font-size:0.72rem; padding:0.24rem 0.62rem; ${active ? 'background:rgba(168,85,247,0.16); border-color:#a855f7; color:#c084fc; font-weight:700;' : 'opacity:0.82;'}" data-kind-filter="${esc(kp.id)}" data-on-click="window.HermesCapabilities.setSkillsKindFilter(this.dataset.kindFilter)">${esc(kp.label)}</button>`;
+                    }).join('')}
                     ${hasAnyFilter ? `<button type="button" class="topbar-btn" style="font-size:0.73rem; padding:0.28rem 0.65rem; margin-left:auto;" data-on-click="window.HermesCapabilities.resetSkillsFilters()">✕ Filter zurücksetzen</button>` : ''}
                 </div>
 
-                ${filtered.length === 0 ? `
-                    <div class="cap-card" style="text-align:center; padding:1.5rem; color:var(--text-secondary);">
-                        Keine Skills für diesen Filter gefunden. Lege mit „＋ Neuer Skill“ eine neue <code>SKILL.md</code> an oder setze den Filter zurück.
-                    </div>
-                ` : `
-                    <div style="display:grid; grid-template-columns:repeat(auto-fill, minmax(300px, 1fr)); gap:0.75rem;">
-                        ${filtered.map(s => {
-                            const isEnabled = s.enabled !== false;
-                            const prov = s.provenance || 'user';
-                            const provColors = {
-                                builtin: 'background:rgba(56,189,248,0.14); color:var(--accent); border-color:rgba(56,189,248,0.3);',
-                                workspace: 'background:rgba(16,185,129,0.14); color:#34d399; border-color:rgba(16,185,129,0.3);',
-                                hub: 'background:rgba(168,85,247,0.14); color:#c084fc; border-color:rgba(168,85,247,0.3);',
-                                user: 'background:rgba(245,158,11,0.14); color:#fbbf24; border-color:rgba(245,158,11,0.3);',
-                            };
-                            const provStyle = provColors[prov] || provColors.user;
-                            return `
-                                <div class="cap-card" style="display:flex; flex-direction:column; gap:0.55rem; padding:0.85rem; background:var(--bg-card); border:1px solid var(--border); border-radius:8px; opacity:${isEnabled ? '1' : '0.68'};">
-                                    <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:0.5rem;">
-                                        <div style="min-width:0;">
-                                            <div style="display:flex; align-items:center; gap:0.4rem; flex-wrap:wrap;">
-                                                <strong style="font-size:0.9rem; color:var(--text-primary);">${esc(s.name)}</strong>
-                                                <span style="font-size:0.68rem; padding:1px 6px; border-radius:999px; border:1px solid; ${provStyle}">${esc(prov)}</span>
-                                            </div>
-                                            <div style="font-family:monospace; font-size:0.7rem; color:#64748b; margin-top:2px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(s.path || '')}">${esc(s.path || 'Lokaler Skill')}</div>
-                                        </div>
-                                        <label style="display:flex; align-items:center; gap:4px; cursor:pointer; font-size:0.74rem; color:${isEnabled ? '#10b981' : '#94a3b8'}; white-space:nowrap;">
-                                            <input type="checkbox" ${isEnabled ? 'checked' : ''} data-skill-name="${esc(s.name)}" data-on-change="window.HermesCapabilities.toggleSkill(this.dataset.skillName, this.checked)">
-                                            ${isEnabled ? 'Aktiv' : 'Aus'}
-                                        </label>
-                                    </div>
-                                    <div style="font-size:0.79rem; color:var(--text-secondary); line-height:1.4; flex:1;">${esc(s.description || 'Keine Beschreibung hinterlegt.')}</div>
-                                    <div style="display:flex; gap:0.4rem; flex-wrap:wrap; padding-top:0.35rem; border-top:1px solid rgba(148,163,184,0.12);">
-                                        <button class="topbar-btn" style="font-size:0.74rem;" data-skill-name="${esc(s.name)}" data-on-click="window.HermesCapabilities.openSkillDetails(this.dataset.skillName, false)">👁️ Ansehen</button>
-                                        <button class="topbar-btn" style="font-size:0.74rem; border-color:rgba(56,189,248,0.45); color:var(--accent, #0284c7);" data-skill-name="${esc(s.name)}" data-on-click="window.HermesCapabilities.openSkillDetails(this.dataset.skillName, true)">✏️ Bearbeiten</button>
-                                        <button class="topbar-btn" style="font-size:0.74rem; color:#d97706;" data-skill-name="${esc(s.name)}" data-on-click="window.HermesCapabilities.deleteSkill(this.dataset.skillName, true)" title="In Curator-Archiv verschieben">📦</button>
-                                        <button class="topbar-btn" style="font-size:0.74rem; color:#ef4444;" data-skill-name="${esc(s.name)}" data-on-click="window.HermesCapabilities.deleteSkill(this.dataset.skillName, false)" title="Endgültig löschen">🗑️</button>
-                                    </div>
-                                </div>
-                            `;
-                        }).join('')}
-                    </div>
-                `}
+                ${skillsContentHtml}
             </div>
         `;
 
@@ -382,6 +529,9 @@
             populateSkillModal({
                 name: data.name || skillName,
                 path: data.path || '',
+                group: data.group || '',
+                kind: data.kind || '',
+                includes: Array.isArray(data.includes) ? data.includes : [],
                 content: data.content || '',
                 provenance: data.provenance || 'user',
                 editable: data.editable !== false,
@@ -392,28 +542,88 @@
         }
     }
 
-    function openNewSkillModal() {
-        const template = [
+    function openNewSkillModal(opts) {
+        const o = opts || {};
+        const group = String(o.group || '').trim();
+        const kind = String(o.kind || '').trim();
+        const includes = Array.isArray(o.includes) ? o.includes : [];
+        const fm = [
             '---',
             'name: mein-neuer-skill',
             'description: Kurze Beschreibung, wann der Agent diesen Skill anwenden soll.',
-            '---',
-            '',
-            '# Mein neuer Skill',
-            '',
-            '## Vorgehensweise',
-            '1. Kontext und Ziele erfassen.',
-            '2. Schritte strukturiert und nachprüfbar ausführen.',
-            '',
-        ].join('\n');
+        ];
+        if (kind) fm.push(`kind: ${kind}`);
+        if (group) fm.push(`group: ${group}`);
+        if (includes.length > 0) fm.push(`includes: [${includes.join(', ')}]`);
+        fm.push('---', '', '# Mein neuer Skill', '', '## Vorgehensweise', '1. Kontext und Ziele erfassen.', '2. Schritte strukturiert und nachprüfbar ausführen.', '');
         populateSkillModal({
-            name: '',
+            name: String(o.name || ''),
             path: '',
-            content: template,
+            group,
+            kind,
+            includes,
+            content: String(o.content || fm.join('\n')),
             provenance: 'user',
             editable: true,
             isNew: true,
         }, true);
+    }
+
+    function openNewGroupSkillModal(groupPath) {
+        const grp = String(groupPath || '').trim();
+        const template = [
+            '---',
+            'name: meine-skill-gruppe',
+            'kind: group',
+            ...(grp ? [`group: ${grp}`] : []),
+            'includes: []',
+            'description: Bündel-Skill — lädt alle verknüpften Definition- & Design-Sub-Skills automatisch mit.',
+            '---',
+            '',
+            '# Skill-Gruppe: Übersicht & Orchestrierung',
+            '',
+            '## Zusammenspiel der Sub-Skills',
+            '- Alle in `includes:` eingetragenen Sub-Skills werden beim Laden dieses Gruppen-Skills automatisch mitgeladen.',
+            '- Ergänze konkrete Sub-Skills direkt im Feld „Eingebundene Sub-Skills“ oben oder erstelle sie über „＋ Sub-Skill“ in der Gruppe.',
+            '',
+        ].join('\n');
+        openNewSkillModal({
+            group: grp,
+            kind: 'group',
+            includes: [],
+            content: template,
+        });
+    }
+
+    async function toggleSkillGroup(groupPath, enabled) {
+        const grp = String(groupPath || '').trim();
+        if (!grp) return;
+        const subBody = document.getElementById('cap-skills-subbody');
+        const scrollChain = captureScrollChain(subBody || state.skillsMount);
+        try {
+            const res = await fetch(`${base()}/api/skills/toggle-group`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ group: grp, enabled: !!enabled }),
+            });
+            const data = await res.json();
+            if (!res.ok || !data.ok) {
+                notice(`⚠️ Gruppen-Toggle fehlgeschlagen: ${(data && data.error) || `HTTP ${res.status}`}`);
+                return;
+            }
+            const prefix = `${grp.toLowerCase()}/`;
+            for (const s of state.localSkills) {
+                const sg = String(s.group || '').toLowerCase();
+                if (sg === grp.toLowerCase() || sg.startsWith(prefix)) {
+                    s.enabled = !!enabled;
+                }
+            }
+            notice(`${enabled ? '✓' : '○'} Gruppe „${grp}“ (${data.count || 0} Skills) ${enabled ? 'aktiviert' : 'deaktiviert'}.`);
+            renderLocalSkillsSubTab(document.getElementById('cap-skills-subbody'));
+            restoreScrollChain(scrollChain);
+        } catch (e) {
+            notice(`⚠️ Gruppen-Toggle fehlgeschlagen: ${e.message || e}`);
+        }
     }
 
     function populateSkillModal(skillInfo, editMode) {
@@ -429,6 +639,11 @@
         const editorEl = document.getElementById('modal-skill-details-editor');
         const nameWrap = document.getElementById('modal-skill-new-name-wrap');
         const nameInput = document.getElementById('modal-skill-new-name');
+        const metaWrap = document.getElementById('modal-skill-meta-wrap');
+        const groupInput = document.getElementById('modal-skill-group');
+        const groupList = document.getElementById('modal-skill-group-list');
+        const kindSelect = document.getElementById('modal-skill-kind');
+        const includesInput = document.getElementById('modal-skill-includes');
         const provBadge = document.getElementById('modal-skill-provenance');
         const btnEdit = document.getElementById('btn-skill-toggle-edit');
         const btnSave = document.getElementById('btn-skill-save');
@@ -436,10 +651,13 @@
         const btnDelete = document.getElementById('btn-skill-delete');
 
         if (titleEl) {
-            titleEl.innerText = skillInfo.isNew ? 'Neuen Skill erstellen (SKILL.md)' : `Skill: ${skillInfo.name}`;
+            titleEl.innerText = skillInfo.isNew
+                ? (skillInfo.kind === 'group' ? 'Neue Skill-Gruppe erstellen (SKILL.md)' : 'Neuen Skill erstellen (SKILL.md)')
+                : `Skill: ${skillInfo.name}`;
         }
         if (pathEl) {
-            pathEl.innerText = skillInfo.path || (skillInfo.isNew ? 'Ziel: %LOCALAPPDATA%\\rusty-hermes\\skills\\<name>\\SKILL.md' : '');
+            const grpHint = skillInfo.group ? `${skillInfo.group}\\` : '';
+            pathEl.innerText = skillInfo.path || (skillInfo.isNew ? `Ziel: %LOCALAPPDATA%\\rusty-hermes\\skills\\${grpHint}<name>\\SKILL.md` : '');
         }
         if (provBadge) {
             provBadge.textContent = skillInfo.provenance || 'user';
@@ -449,6 +667,13 @@
             nameWrap.style.display = skillInfo.isNew ? 'block' : 'none';
             nameInput.value = skillInfo.name || '';
         }
+        if (groupList) {
+            const existingGroups = Array.from(new Set(state.localSkills.map(s => String(s.group || '').trim()).filter(Boolean))).sort();
+            groupList.innerHTML = existingGroups.map(g => `<option value="${esc(g)}"></option>`).join('');
+        }
+        if (groupInput) groupInput.value = skillInfo.group || '';
+        if (kindSelect) kindSelect.value = skillInfo.kind || '';
+        if (includesInput) includesInput.value = Array.isArray(skillInfo.includes) ? skillInfo.includes.join(', ') : '';
         if (preEl) {
             preEl.textContent = skillInfo.content || '';
         }
@@ -460,6 +685,7 @@
         }
 
         const isEditing = !!editMode;
+        if (metaWrap) metaWrap.style.display = isEditing ? 'grid' : 'none';
         if (editorEl) editorEl.style.display = isEditing ? 'block' : 'none';
         if (mdEl) mdEl.style.display = isEditing ? 'none' : 'block';
         if (preEl) preEl.style.display = 'none';
@@ -480,6 +706,16 @@
         if (editorEl && state.skillEditMode) {
             state.editingSkill.content = editorEl.value;
         }
+        const groupInput = document.getElementById('modal-skill-group');
+        const kindSelect = document.getElementById('modal-skill-kind');
+        const includesInput = document.getElementById('modal-skill-includes');
+        if (state.skillEditMode) {
+            if (groupInput) state.editingSkill.group = groupInput.value.trim();
+            if (kindSelect) state.editingSkill.kind = kindSelect.value.trim();
+            if (includesInput) {
+                state.editingSkill.includes = includesInput.value.split(',').map(s => s.trim()).filter(Boolean);
+            }
+        }
         populateSkillModal(state.editingSkill, !state.skillEditMode);
     }
 
@@ -487,6 +723,9 @@
         if (!state.editingSkill) return;
         const editorEl = document.getElementById('modal-skill-details-editor');
         const nameInput = document.getElementById('modal-skill-new-name');
+        const groupInput = document.getElementById('modal-skill-group');
+        const kindSelect = document.getElementById('modal-skill-kind');
+        const includesInput = document.getElementById('modal-skill-includes');
         const content = editorEl ? editorEl.value : state.editingSkill.content;
         let name = state.editingSkill.isNew ? (nameInput ? nameInput.value.trim() : '') : state.editingSkill.name;
         if (!name && content) {
@@ -501,6 +740,11 @@
             notice('⚠️ Der SKILL.md-Inhalt darf nicht leer sein.');
             return;
         }
+        const groupVal = groupInput ? groupInput.value.trim() : (state.editingSkill.group || '');
+        const kindVal = kindSelect ? kindSelect.value.trim() : (state.editingSkill.kind || '');
+        const includesVal = includesInput
+            ? includesInput.value.split(',').map(s => s.trim()).filter(Boolean)
+            : (Array.isArray(state.editingSkill.includes) ? state.editingSkill.includes : []);
         try {
             const res = await fetch(`${base()}/api/skills/save`, {
                 method: 'POST',
@@ -509,6 +753,9 @@
                     name,
                     content,
                     path: state.editingSkill.isNew ? null : (state.editingSkill.path || null),
+                    group: groupInput ? groupVal : (groupVal || null),
+                    kind: kindSelect ? kindVal : (kindVal || null),
+                    includes: includesInput ? includesVal : (includesVal.length > 0 ? includesVal : null),
                 }),
             });
             const data = await res.json();
@@ -519,7 +766,10 @@
             notice(`✓ Skill '${data.name || name}' gespeichert.`);
             state.editingSkill.name = data.name || name;
             state.editingSkill.path = data.path || state.editingSkill.path;
-            state.editingSkill.content = content;
+            state.editingSkill.group = groupVal;
+            state.editingSkill.kind = kindVal;
+            state.editingSkill.includes = includesVal;
+            state.editingSkill.content = typeof data.content === 'string' ? data.content : content;
             state.editingSkill.isNew = false;
             populateSkillModal(state.editingSkill, false);
             if (typeof loadSkillsData === 'function') {
@@ -2543,6 +2793,21 @@
             state.skillsStatusFilter = (status === 'active' || status === 'inactive') ? status : 'all';
             renderLocalSkillsSubTab(document.getElementById('cap-skills-subbody'));
         },
+        setSkillsKindFilter: (kind) => {
+            const valid = ['all', 'group', 'definition', 'design', 'workflow'];
+            state.skillsKindFilter = valid.includes(kind) ? kind : 'all';
+            renderLocalSkillsSubTab(document.getElementById('cap-skills-subbody'));
+        },
+        setSkillsViewMode: (mode) => {
+            state.skillsViewMode = mode === 'grid' ? 'grid' : 'tree';
+            try { localStorage.setItem('hermes_skills_view_mode', state.skillsViewMode); } catch {}
+            renderLocalSkillsSubTab(document.getElementById('cap-skills-subbody'));
+        },
+        toggleSkillGroupCollapse: (groupKey) => {
+            if (!groupKey) return;
+            state.skillsCollapsedGroups[groupKey] = !state.skillsCollapsedGroups[groupKey];
+            renderLocalSkillsSubTab(document.getElementById('cap-skills-subbody'));
+        },
         setSkillsSort: (sort) => {
             state.skillsSort = sort || 'name';
             renderLocalSkillsSubTab(document.getElementById('cap-skills-subbody'));
@@ -2551,11 +2816,14 @@
             state.skillsFilter = '';
             state.skillsProvenance = 'all';
             state.skillsStatusFilter = 'all';
+            state.skillsKindFilter = 'all';
             state.skillsSort = 'name';
             renderLocalSkillsSubTab(document.getElementById('cap-skills-subbody'));
         },
         openSkillDetails,
         openNewSkillModal,
+        openNewGroupSkillModal,
+        toggleSkillGroup,
         toggleSkillEditMode,
         saveSkillModal,
         deleteSkill,

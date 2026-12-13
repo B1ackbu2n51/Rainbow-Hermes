@@ -3,6 +3,27 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.5.21] - 2026-12-13
+
+### Added & Hardened (Verschachtelbare Skill-Gruppen, schmale persistente Chatbar, Screenrecord → Skill-Lernen, bidirektionale Langflow-Bridge & harter Memory-Ausschluss — 4-Runden-Audit `PASS`)
+- **Verschachtelbare Skill-Struktur / Skill-Gruppen & Sub-Skills (`crates/hermes-agent/src/{skills_runtime.rs, lib.rs, tool_schemas.rs, tool_dispatch/mod.rs}`, `crates/hermes-gateway/src/{lib.rs, gateway_server/{types.rs, skills_api.rs, mod.rs}}`, `index.html`, `capabilities-panel.js`):**
+  - YAML-Frontmatter unterstützt `kind` (`skill` | `group` | `definition` | `design` | `workflow`), `group` (übergeordnete Gruppe) und `includes` (rekursive Sub-Skill-/Untergruppen-Referenzen mit zyklussicherer BFS-Auflösung und Tiefe-/Limit-Guardrails).
+  - Neues `skill_manage(action="create_group", ...)`-Tool zum strukturierten Anlegen von Gruppen- und Sub-Skill-Bäumen durch den Agenten; neuer Gateway-Endpunkt **`POST /api/skills/toggle-group`** schaltet eine Gruppe inkl. aller referenzierten Sub-Skills atomar an oder aus.
+  - Einklappbare **Skill-Gruppen-Baumansicht** im Skills-Katalog mit Kind-Badges, Gruppenzählern, Sammel-Toggle und Symlink-Schutz (`has_symlink_on_skill_path` fail-closed bei `strip_prefix`-Mismatch).
+- **Stufenlos schmalere, persistente Chatbar (`crates/hermes-desktop/ui/css/app.css`, `app-composer.js`, `app-panels.js`):**
+  - Ziehbarer Composer-Resizer jetzt stufenlos bis auf **`28 px` Mindesthöhe** herunterziehbar (automatischer kompakter `.is-slim`-Modus ab `<= 52 px` sowie im Compact-Mode), mit **`localStorage`-Persistenz** über Neustarts hinweg und Doppelklick-Reset auf Standardhöhe.
+- **Screenrecord + Skill-Lernen aus dem Gesehenen (`crates/hermes-desktop/ui/js/screen-learn.js`, `index.html`, `app.css`, `crates/hermes-agent/src/skills_runtime.rs`, `crates/hermes-gateway/src/gateway_server/{types.rs, skills_api.rs, mod.rs}`):**
+  - Neuer **`🎥`-Aufnahme-Button** im Chat-Composer: zeichnet Bildschirm/Fenster direkt im Browser/WebView auf (Zero-FFmpeg, nativer `<canvas>`-RGB-MAD-Keyframe-Sampler mit striktem `MAX_FRAMES = 16`-Cap und Rekursionsschutz), optional kombiniert mit Mikrofon-Kommentar (lokales STT über `/api/audio/transcribe`).
+  - Neuer Endpunkt **`POST /api/skills/learn-from-recording`** analysiert die extrahierten Keyframes (+ Transkript/Ziel) über das aktive Vision-Modell und generiert einen strukturierten `SKILL.md`-Entwurf inkl. optionaler Gruppenzuordnung.
+  - Vor dem Speichern läuft zwingend ein **Fail-Closed `skills_guard`-Review-Modal** (`pass` / `warn` / `danger` — gefährliche Entwürfe bleiben gesperrt).
+- **Bidirektionale Langflow-Integration (`crates/hermes-tools/src/{langflow.rs, lib.rs, toolsets.rs}`, `crates/hermes-agent/src/{tool_schemas.rs, approval.rs, untrusted_shield.rs, turn_loop.rs, tool_dispatch/mod.rs}`, `crates/hermes-gateway/src/gateway_server/{langflow_api.rs, toolsets_connectors_api.rs, state.rs, mod.rs}`, `app-panels.js`):**
+  - **Hermes → Langflow (Opt-in-Toolset `langflow`):** Zwei neue registrierte Tools (`langflow_list_flows`, `langflow_run`, gesamt **81 Tools**) mit Fail-Closed-Host-Allowlist (`langflow.allowed_hosts`), DNS-gepinntem SSRF-Schutz (blockiert Cloud-Metadata/Link-Local/Private-IPs außerhalb expliziter Allowlist inkl. IPv6-Loopback `::1`-Sonderfall), Redirect-Sperre und API-Key-Header (`x-api-key`).
+  - **Langflow → Hermes (`POST /api/integrations/langflow/trigger`):** Synchroner (`sync`) und asynchroner (`async`) Workflow-Trigger mit verpflichtender Loopback-Authentifizierung im `token_gate`, strikter `langflow:`-External-Session-Boundary (blockiert Leases/YOLO-Escalation, aktiviert Stage-2/Prompt-Guard) sowie herunterladbarer/kopierbarer Python-Custom-Component (**`rainbow_hermes_component.py`**) direkt im Tab **Fähigkeiten → Connectors & Accounts**.
+- **Harter Ausschluss persönlicher Memory-Dateien & aktualisierte Agent-Vorlagen (`.gitignore`, `crates/hermes-installer/{build.rs, src/lib.rs, src/main.rs}`, `scripts/build-linux-inner.sh`, `default-state/**/AGENTS.md`):**
+  - Mehrfach abgesicherter Ausschluss von `MEMORY.md`, `USER.md`, `MEMORY_ARCHIVE.md` und `FOLDER_MEMORY.md` in `.gitignore`, im Installer-Compile-Filter (`build.rs`), im Installer-Laufzeitfilter (`should_skip_bundled_artifact`), im Linux-`.deb`-Packaging (`build-linux-inner.sh`) sowie in Unit- und Linux-Smoke-Tests.
+  - Aktualisierte `default-state/AGENTS.md`- und Profil-Vorlagen (Offline-only Graphify-Richtlinie, Pfad-Hygiene ohne absolute Pfade, klare Regelbildungs-Grenzen).
+- **Unabhängiges 4-Runden-Adversarial-Security-Audit (`VERDICT: PASS` — 0 Critical / 0 High / 0 Medium / 0 Low):** Alle Findings aus Runde 1–3 vollständig behoben und durch neue Unit- & UI-Tests (u. a. 69 `ui_controllers_test.mjs`-Suites, `langflow`-, `langflow_api`- & `skills_runtime`-Tests) abgesichert.
+
 ## [0.5.20] - 2026-12-11
 
 ### Fixed & Hardened (Toolset-Persistenz, Toggle-Race-Schutz, Legacy-`toolsets`-Priorität & WebSocket-Live-Sync — 3-Runden-Audit `PASS`)

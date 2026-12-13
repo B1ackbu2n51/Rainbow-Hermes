@@ -563,7 +563,9 @@ async fn execute_tool_guarded_inner(
         .map(|v| v == "true" || v == "1")
         .unwrap_or(yolo);
     let effective_yolo_base = if is_external_boundary {
-        caller_mode == approval::ApprovalMode::Auto && raw_effective_yolo
+        // Audit R3-LOW-01: Explizites `yolo = false` vom Caller (z. B. Langflow-Inbound-Trigger)
+        // darf auf externen Protokoll-Grenzen niemals durch DB `security.yolo_mode=true` übersteuert werden.
+        caller_mode == approval::ApprovalMode::Auto && yolo && raw_effective_yolo
     } else {
         raw_effective_yolo
     };
@@ -2814,24 +2816,69 @@ async fn execute_tool_guarded_inner(
         "skills_list" => {
             let configs = db.get_all_configs_arc().unwrap_or_default();
             let query = args["query"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+            let group_filter = args["group"]
+                .as_str()
+                .and_then(crate::skills_runtime::normalize_skill_group_path)
+                .map(|g| g.to_ascii_lowercase());
+            let kind_filter = args["kind"]
+                .as_str()
+                .and_then(crate::skills_runtime::normalize_skill_kind);
             let active = resolve_active_skills_with_paths(&configs);
+            let roots = crate::skills_runtime::default_skill_roots();
             let items: Vec<Value> = active
                 .into_iter()
-                .filter(|(sname, desc, _)| {
-                    if query.is_empty() {
-                        return true;
-                    }
-                    sname.to_ascii_lowercase().contains(&query)
-                        || desc
+                .filter_map(|(sname, desc, path_opt)| {
+                    let meta = path_opt
+                        .as_ref()
+                        .and_then(|p| std::fs::read_to_string(p).ok())
+                        .map(|raw| crate::skills_runtime::parse_skill_metadata(&raw))
+                        .unwrap_or_default();
+                    let inferred_group = meta.group.clone().or_else(|| {
+                        let md_path = path_opt.as_ref()?;
+                        let sdir = md_path.parent()?;
+                        roots.iter().find_map(|r| {
+                            crate::skills_runtime::infer_skill_group_from_path(r, sdir)
+                        })
+                    });
+                    if let Some(ref gf) = group_filter {
+                        let gl = inferred_group
                             .as_deref()
-                            .is_some_and(|d| d.to_ascii_lowercase().contains(&query))
-                })
-                .map(|(sname, desc, path_opt)| {
-                    json!({
+                            .map(str::to_ascii_lowercase)
+                            .unwrap_or_default();
+                        if gl != *gf && !gl.starts_with(&format!("{gf}/")) {
+                            return None;
+                        }
+                    }
+                    if let Some(ref kf) = kind_filter {
+                        let kl = meta.kind.as_deref().unwrap_or("workflow");
+                        if kl != kf.as_str() {
+                            return None;
+                        }
+                    }
+                    if !query.is_empty() {
+                        let matched = sname.to_ascii_lowercase().contains(&query)
+                            || desc
+                                .as_deref()
+                                .is_some_and(|d| d.to_ascii_lowercase().contains(&query))
+                            || inferred_group
+                                .as_deref()
+                                .is_some_and(|g| g.to_ascii_lowercase().contains(&query))
+                            || meta
+                                .kind
+                                .as_deref()
+                                .is_some_and(|k| k.to_ascii_lowercase().contains(&query));
+                        if !matched {
+                            return None;
+                        }
+                    }
+                    Some(json!({
                         "name": sname,
                         "description": desc,
+                        "group": inferred_group,
+                        "kind": meta.kind,
+                        "includes": meta.includes,
                         "path": path_opt.map(|p| p.display().to_string()),
-                    })
+                    }))
                 })
                 .collect();
             let out = json!({
@@ -2858,61 +2905,58 @@ async fn execute_tool_guarded_inner(
                     r#"{"ok":false,"error":"Parameter 'name' fehlt."}"#.to_string(),
                 );
             }
+            let include_subskills = args["include_subskills"].as_bool().unwrap_or(true);
             let configs = db.get_all_configs_arc().unwrap_or_default();
             let active = resolve_active_skills_with_paths(&configs);
-            let norm = |s: &str| s.to_ascii_lowercase().replace(['-', '_'], "");
-            let target_norm = norm(raw_name);
-            let found = active
+            let max_depth = if include_subskills { 3 } else { 0 };
+            let max_subs = if include_subskills { 12 } else { 0 };
+            if let Some(bundle) = crate::skills_runtime::resolve_skill_bundle_with_includes(
+                raw_name,
+                &active,
+                max_depth,
+                max_subs,
+            ) {
+                let sub_names: Vec<String> = bundle
+                    .items
+                    .iter()
+                    .skip(1)
+                    .map(|(n, _, _, _)| n.clone())
+                    .collect();
+                emit_agent_event(json!({
+                    "type": "skill_loaded",
+                    "session_id": session_id,
+                    "name": bundle.root_name,
+                    "path": bundle.root_path.display().to_string(),
+                    "kind": bundle.kind,
+                    "group": bundle.group,
+                    "subskills": sub_names,
+                    "source": "skill_view",
+                    "timestamp": chrono::Utc::now().to_rfc3339()
+                }));
+                for (sub_name, sub_path, _, depth) in bundle.items.iter().skip(1) {
+                    emit_agent_event(json!({
+                        "type": "skill_loaded",
+                        "session_id": session_id,
+                        "name": sub_name,
+                        "path": sub_path.display().to_string(),
+                        "parent_skill": bundle.root_name,
+                        "depth": depth,
+                        "source": "skill_view_subskill",
+                        "timestamp": chrono::Utc::now().to_rfc3339()
+                    }));
+                }
+                let formatted = crate::skills_runtime::format_skill_bundle_markdown(&bundle);
+                let label = if sub_names.is_empty() {
+                    format!("skill_view: {}", bundle.root_name)
+                } else {
+                    format!("skill_view: {} (+{} Sub-Skills)", bundle.root_name, sub_names.len())
+                };
+                (label, ToolExecutor::clip_tool_output(&formatted, max_bytes))
+            } else if let Some((skill_name, desc, None)) = active
                 .iter()
                 .find(|(n, _, _)| n.eq_ignore_ascii_case(raw_name))
-                .or_else(|| {
-                    let mut matches = active.iter().filter(|(n, _, _)| norm(n) == target_norm);
-                    let first = matches.next()?;
-                    if matches.next().is_none() {
-                        Some(first)
-                    } else {
-                        None
-                    }
-                })
-                .or_else(|| {
-                    let q = raw_name.to_ascii_lowercase();
-                    let mut matches = active
-                        .iter()
-                        .filter(|(n, _, _)| n.to_ascii_lowercase().contains(&q));
-                    let first = matches.next()?;
-                    if matches.next().is_none() {
-                        Some(first)
-                    } else {
-                        None
-                    }
-                });
-            match found {
-                Some((skill_name, _, Some(md_path))) => match std::fs::read_to_string(md_path) {
-                    Ok(content) => {
-                        let path_str = md_path.display().to_string();
-                        emit_agent_event(json!({
-                            "type": "skill_loaded",
-                            "session_id": session_id,
-                            "name": skill_name,
-                            "path": path_str,
-                            "source": "skill_view",
-                            "timestamp": chrono::Utc::now().to_rfc3339()
-                        }));
-                        (
-                            format!("skill_view: {}", skill_name),
-                            ToolExecutor::clip_tool_output(&content, max_bytes),
-                        )
-                    }
-                    Err(e) => (
-                        format!("skill_view: {}", skill_name),
-                        json!({
-                            "ok": false,
-                            "error": format!("SKILL.md konnte nicht gelesen werden: {}", e)
-                        })
-                        .to_string(),
-                    ),
-                },
-                Some((skill_name, desc, None)) => (
+            {
+                (
                     format!("skill_view: {}", skill_name),
                     json!({
                         "ok": true,
@@ -2921,15 +2965,16 @@ async fn execute_tool_guarded_inner(
                         "note": "Skill ist über Config aktiviert, hat aber keine lokale SKILL.md."
                     })
                     .to_string(),
-                ),
-                None => (
+                )
+            } else {
+                (
                     "skill_view".to_string(),
                     json!({
                         "ok": false,
                         "error": format!("Skill '{}' nicht gefunden oder deaktiviert.", raw_name)
                     })
                     .to_string(),
-                ),
+                )
             }
         }
 
@@ -2946,10 +2991,14 @@ async fn execute_tool_guarded_inner(
                 .chars()
                 .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
                 .collect();
-            if safe_name.is_empty() || safe_name == "." || safe_name == ".." {
+            if safe_name.is_empty()
+                || safe_name == "."
+                || safe_name == ".."
+                || hermes_tools::GuardrailConfig::is_windows_reserved_device_segment(&safe_name)
+            {
                 return (
                     "skill_manage".to_string(),
-                    r#"{"ok":false,"error":"Ungültiger Skill-Name."}"#.to_string(),
+                    r#"{"ok":false,"error":"Ungültiger oder reservierter Skill-Name."}"#.to_string(),
                 );
             }
             let rel_file = args["file_path"].as_str().unwrap_or("SKILL.md").trim();
@@ -2963,25 +3012,43 @@ async fn execute_tool_guarded_inner(
                     .to_string(),
                 );
             }
-            let category = args["category"].as_str().map(str::trim).filter(|s| !s.is_empty());
-            if let Some(cat) = category
-                && !hermes_skills::guard::is_safe_bundle_rel_path(cat)
-            {
-                return (
-                    "skill_manage".to_string(),
-                    r#"{"ok":false,"error":"Ungültige Kategorie (Pfad-Traversal abgelehnt)."}"#.to_string(),
-                );
-            }
+            let raw_group = args["group"]
+                .as_str()
+                .or_else(|| args["category"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let group_norm = if let Some(g) = raw_group {
+                match crate::skills_runtime::normalize_skill_group_path(g) {
+                    Some(norm) if hermes_skills::guard::is_safe_bundle_rel_path(&norm) => Some(norm),
+                    _ => {
+                        return (
+                            "skill_manage".to_string(),
+                            r#"{"ok":false,"error":"Ungültige Gruppe/Kategorie (Pfad-Traversal oder Tiefe > 3 abgelehnt)."}"#.to_string(),
+                        );
+                    }
+                }
+            } else {
+                None
+            };
+            let kind_norm = args["kind"]
+                .as_str()
+                .and_then(crate::skills_runtime::normalize_skill_kind);
+            let includes_arg: Vec<String> = args["includes"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::trim))
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
 
             let primary_root = crate::skills_runtime::primary_skills_dir();
-            let existing_dir = crate::skills_runtime::default_skill_roots()
-                .into_iter()
-                .find_map(|root| {
-                    let cand = root.join(&safe_name);
-                    cand.join("SKILL.md").is_file().then_some(cand)
-                });
-            let skill_dir = existing_dir.unwrap_or_else(|| match category {
-                Some(cat) => primary_root.join(cat).join(&safe_name),
+            let all_roots = crate::skills_runtime::default_skill_roots();
+            let existing_dir = crate::skills_runtime::find_existing_skill_dir(&safe_name, &all_roots);
+            let skill_dir = existing_dir.unwrap_or_else(|| match group_norm.as_deref() {
+                Some(grp) => primary_root.join(grp).join(&safe_name),
                 None => primary_root.join(&safe_name),
             });
             let configs = db.get_all_configs_arc().unwrap_or_default();
@@ -2991,11 +3058,11 @@ async fn execute_tool_guarded_inner(
                 .unwrap_or(true);
             let force = args["force"].as_bool().unwrap_or(false);
 
-            let check_content = |text: &str| -> Result<(), Value> {
+            let check_named_content = |target_name: &str, target_file: &str, text: &str| -> Result<(), Value> {
                 let mut files = std::collections::HashMap::new();
-                files.insert(rel_file.to_string(), text.to_string());
+                files.insert(target_file.to_string(), text.to_string());
                 let bundle = hermes_skills::SkillBundle {
-                    name: safe_name.clone(),
+                    name: target_name.to_string(),
                     files,
                     source: Some("agent-created".to_string()),
                     ..Default::default()
@@ -3008,6 +3075,7 @@ async fn execute_tool_guarded_inner(
                         return Err(json!({
                             "ok": false,
                             "blocked": true,
+                            "skill": target_name,
                             "policy": policy.as_str(),
                             "verdict": res.verdict.as_str(),
                             "summary": res.summary,
@@ -3018,28 +3086,15 @@ async fn execute_tool_guarded_inner(
                 }
                 Ok(())
             };
+            let check_content = |text: &str| check_named_content(&safe_name, rel_file, text);
 
             let has_symlink_on_path = |root: &std::path::Path, target: &std::path::Path| -> bool {
-                if std::fs::symlink_metadata(root)
-                    .map(|m| m.file_type().is_symlink())
-                    .unwrap_or(false)
-                {
-                    return true;
-                }
-                let mut cur = root.to_path_buf();
-                if let Ok(rel) = target.strip_prefix(root) {
-                    for comp in rel.components() {
-                        cur.push(comp.as_os_str());
-                        if std::fs::symlink_metadata(&cur)
-                            .map(|m| m.file_type().is_symlink())
-                            .unwrap_or(false)
-                        {
-                            return true;
-                        }
-                    }
-                }
-                false
+                has_symlink_on_skill_path(root, target)
             };
+
+            // Audit R3-MEDIUM-01: Lexikalische Root-Zuordnung ZUERST (verhindert Cross-Root-Junction-Mismatch),
+            // danach erst kanonische Zuordnung als Fallback.
+            let skill_symlink_root = resolve_skill_symlink_root(&skill_dir, &primary_root, &all_roots);
 
             let result_val = match action.as_str() {
                 "scan" => {
@@ -3061,12 +3116,173 @@ async fn execute_tool_guarded_inner(
                         })
                     }
                 }
+                "create_group" => {
+                    let raw_content = args["content"].as_str().unwrap_or("");
+                    let children_arr = args["children"].as_array().cloned().unwrap_or_default();
+                    if raw_content.trim().is_empty() {
+                        json!({ "ok": false, "error": "Parameter 'content' fehlt für Gruppen-Skill." })
+                    } else if children_arr.len() > 16 {
+                        json!({ "ok": false, "error": "Maximal 16 Sub-Skills pro create_group-Aufruf erlaubt." })
+                    } else {
+                        let child_group_folder = match group_norm.as_deref() {
+                            Some(g) => g.to_string(),
+                            None => safe_name.clone(),
+                        };
+                        let parent_dir = match group_norm.as_deref() {
+                            Some(g) => primary_root.join(g).join(&safe_name),
+                            None => primary_root.join(&safe_name),
+                        };
+                        let mut planned: Vec<(String, std::path::PathBuf, String)> = Vec::new();
+                        let mut child_names: Vec<String> = includes_arg.clone();
+                        let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+                        seen_names.insert(safe_name.to_ascii_lowercase());
+                        let mut prep_err: Option<Value> = None;
+
+                        for ch in &children_arr {
+                            let cname_raw = ch["name"].as_str().unwrap_or("").trim();
+                            let ccontent_raw = ch["content"].as_str().unwrap_or("");
+                            let csafe: String = cname_raw
+                                .chars()
+                                .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                                .collect();
+                            if csafe.is_empty()
+                                || csafe == "."
+                                || csafe == ".."
+                                || hermes_tools::GuardrailConfig::is_windows_reserved_device_segment(&csafe)
+                                || ccontent_raw.trim().is_empty()
+                            {
+                                prep_err = Some(json!({ "ok": false, "error": format!("Ungültiger oder reservierter Sub-Skill-Eintrag '{}'.", cname_raw) }));
+                                break;
+                            }
+                            if !seen_names.insert(csafe.to_ascii_lowercase()) {
+                                prep_err = Some(json!({ "ok": false, "error": format!("Doppelter oder mit der Gruppe identischer Sub-Skill-Name '{}'.", csafe) }));
+                                break;
+                            }
+                            let ckind = ch["kind"]
+                                .as_str()
+                                .and_then(crate::skills_runtime::normalize_skill_kind);
+                            let cincludes: Vec<String> = ch["includes"]
+                                .as_array()
+                                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::trim)).filter(|s| !s.is_empty()).map(String::from).collect())
+                                .unwrap_or_default();
+                            let ccontent = crate::skills_runtime::upsert_skill_frontmatter(
+                                ccontent_raw,
+                                &csafe,
+                                ckind.as_deref(),
+                                Some(&child_group_folder),
+                                if cincludes.is_empty() { None } else { Some(&cincludes) },
+                            );
+                            if let Err(blocked) = check_named_content(&csafe, "SKILL.md", &ccontent) {
+                                prep_err = Some(blocked);
+                                break;
+                            }
+                            let cdir = primary_root.join(&child_group_folder).join(&csafe);
+                            let cdest = cdir.join("SKILL.md");
+                            if has_symlink_on_path(&primary_root, &cdest) {
+                                prep_err = Some(json!({ "ok": false, "error": format!("Symlink im Zielpfad für Sub-Skill '{}' abgelehnt.", csafe) }));
+                                break;
+                            }
+                            if cdest.exists() && !force {
+                                prep_err = Some(json!({ "ok": false, "error": format!("Sub-Skill '{}' existiert bereits (force=true zum Überschreiben).", csafe) }));
+                                break;
+                            }
+                            if !child_names.iter().any(|x| x.eq_ignore_ascii_case(&csafe)) {
+                                child_names.push(csafe.clone());
+                            }
+                            planned.push((csafe, cdest, ccontent));
+                        }
+
+                        if let Some(err) = prep_err {
+                            err
+                        } else {
+                            let parent_kind = kind_norm.as_deref().unwrap_or("group");
+                            let parent_content = crate::skills_runtime::upsert_skill_frontmatter(
+                                raw_content,
+                                &safe_name,
+                                Some(parent_kind),
+                                group_norm.as_deref(),
+                                Some(&child_names),
+                            );
+                            let parent_dest = parent_dir.join("SKILL.md");
+                            if has_symlink_on_path(&primary_root, &parent_dest) {
+                                json!({ "ok": false, "error": "Symlink im Zielpfad der Skill-Gruppe abgelehnt." })
+                            } else if parent_dest.exists() && !force {
+                                json!({ "ok": false, "error": format!("Skill-Gruppe '{}' existiert bereits (force=true zum Überschreiben).", safe_name) })
+                            } else if let Err(blocked) = check_named_content(&safe_name, "SKILL.md", &parent_content) {
+                                blocked
+                            } else {
+                                let mut created: Vec<Value> = Vec::new();
+                                let mut write_err: Option<String> = None;
+                                if let Some(p) = parent_dest.parent()
+                                    && let Err(e) = std::fs::create_dir_all(p)
+                                {
+                                    write_err = Some(e.to_string());
+                                }
+                                if write_err.is_none()
+                                    && let Err(e) = std::fs::write(&parent_dest, &parent_content)
+                                {
+                                    write_err = Some(e.to_string());
+                                }
+                                if write_err.is_none() {
+                                    for (cname, cdest, ccontent) in planned {
+                                        if let Some(p) = cdest.parent()
+                                            && let Err(e) = std::fs::create_dir_all(p)
+                                        {
+                                            write_err = Some(e.to_string());
+                                            break;
+                                        }
+                                        if let Err(e) = std::fs::write(&cdest, &ccontent) {
+                                            write_err = Some(e.to_string());
+                                            break;
+                                        }
+                                        created.push(json!({ "name": cname, "path": cdest.display().to_string() }));
+                                    }
+                                }
+                                if let Some(e) = write_err {
+                                    json!({ "ok": false, "error": e, "partial_children": created })
+                                } else {
+                                    emit_agent_event(json!({
+                                        "type": "skills_changed",
+                                        "name": safe_name,
+                                        "action": "create_group",
+                                        "children_count": created.len(),
+                                        "timestamp": chrono::Utc::now().to_rfc3339()
+                                    }));
+                                    json!({
+                                        "ok": true,
+                                        "name": safe_name,
+                                        "kind": parent_kind,
+                                        "group": group_norm,
+                                        "includes": child_names,
+                                        "path": parent_dest.display().to_string(),
+                                        "created_children": created,
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
                 "create" | "edit" | "write_file" => {
-                    let content = args["content"].as_str().unwrap_or("");
+                    let raw_content = args["content"].as_str().unwrap_or("");
+                    let content_owned = if rel_file.eq_ignore_ascii_case("SKILL.md")
+                        && (kind_norm.is_some() || group_norm.is_some() || args.get("includes").is_some())
+                        && !raw_content.trim().is_empty()
+                    {
+                        crate::skills_runtime::upsert_skill_frontmatter(
+                            raw_content,
+                            &safe_name,
+                            kind_norm.as_deref(),
+                            group_norm.as_deref(),
+                            if args.get("includes").is_some() { Some(&includes_arg) } else { None },
+                        )
+                    } else {
+                        raw_content.to_string()
+                    };
+                    let content = content_owned.as_str();
                     let dest = skill_dir.join(rel_file.replace('\\', "/"));
                     if content.trim().is_empty() {
                         json!({ "ok": false, "error": "Parameter 'content' fehlt." })
-                    } else if has_symlink_on_path(&skill_dir, &dest) {
+                    } else if has_symlink_on_path(skill_symlink_root, &dest) {
                         json!({ "ok": false, "error": "Symlink im Skill-Zielpfad abgelehnt." })
                     } else if action == "create" && skill_dir.join("SKILL.md").exists() && !force {
                         json!({ "ok": false, "error": format!("Skill '{}' existiert bereits (nutze 'edit' oder force=true).", safe_name) })
@@ -3101,7 +3317,7 @@ async fn execute_tool_guarded_inner(
                     let dest = skill_dir.join(rel_file.replace('\\', "/"));
                     if old_s.is_empty() {
                         json!({ "ok": false, "error": "Parameter 'old_string' fehlt." })
-                    } else if has_symlink_on_path(&skill_dir, &dest) {
+                    } else if has_symlink_on_path(skill_symlink_root, &dest) {
                         json!({ "ok": false, "error": "Symlink im Skill-Zielpfad abgelehnt." })
                     } else if !dest.is_file() {
                         json!({ "ok": false, "error": format!("Datei '{}' nicht gefunden.", dest.display()) })
@@ -3132,7 +3348,7 @@ async fn execute_tool_guarded_inner(
                     let dest = skill_dir.join(rel_file.replace('\\', "/"));
                     if rel_file.eq_ignore_ascii_case("SKILL.md") {
                         json!({ "ok": false, "error": "SKILL.md kann nicht über remove_file gelöscht werden (nutze action='delete')." })
-                    } else if has_symlink_on_path(&skill_dir, &dest) {
+                    } else if has_symlink_on_path(skill_symlink_root, &dest) {
                         json!({ "ok": false, "error": "Symlink im Skill-Zielpfad abgelehnt." })
                     } else if !dest.exists() {
                         json!({ "ok": false, "error": "Zieldatei existiert nicht." })
@@ -3146,7 +3362,7 @@ async fn execute_tool_guarded_inner(
                 "delete" => {
                     if !skill_dir.exists() {
                         json!({ "ok": false, "error": format!("Skill '{}' nicht gefunden.", safe_name) })
-                    } else if has_symlink_on_path(&skill_dir, &skill_dir) {
+                    } else if has_symlink_on_path(skill_symlink_root, &skill_dir) {
                         json!({ "ok": false, "error": "Symlink-Skill-Verzeichnis abgelehnt." })
                     } else {
                         match std::fs::remove_dir_all(&skill_dir) {
@@ -5008,6 +5224,29 @@ async fn execute_tool_guarded_inner(
                 ToolExecutor::clip_tool_output(&out.to_string(), max_bytes),
             )
         }
+        // v0.5.21: Bidirektionale Langflow Workflow-Bridge (Opt-in Toolset `langflow`)
+        "langflow_list_flows" => {
+            let configs = db.get_all_configs().unwrap_or_default();
+            let out = match hermes_tools::list_langflow_flows(&configs, false).await {
+                Ok(v) => v,
+                Err(e) => json!({ "ok": false, "error": e }),
+            };
+            (
+                name.to_string(),
+                ToolExecutor::clip_tool_output(&out.to_string(), max_bytes),
+            )
+        }
+        "langflow_run" => {
+            let configs = db.get_all_configs().unwrap_or_default();
+            let out = match hermes_tools::run_langflow_flow(&configs, &args).await {
+                Ok(v) => v,
+                Err(e) => json!({ "ok": false, "error": e }),
+            };
+            (
+                name.to_string(),
+                ToolExecutor::clip_tool_output(&out.to_string(), max_bytes),
+            )
+        }
 
         // ── WP-1.4: Kanban tool suite → hermes-tools kanban module (upstream canonical names) ──
         "kanban_show"
@@ -5816,6 +6055,127 @@ fn run_folder_memory(
             .to_string()
         }
         Err(e) => json!({ "ok": false, "error": e }).to_string(),
+    }
+}
+
+/// Audit R3-MEDIUM-01: Wählt die passende Skill-Wurzel deterministisch — lexikalischer Treffer
+/// hat strikten Vorrang vor kanonischer Auflösung (verhindert Cross-Root-Junction-Bypass).
+pub(crate) fn resolve_skill_symlink_root<'a>(
+    skill_dir: &std::path::Path,
+    primary_root: &'a std::path::Path,
+    all_roots: &'a [std::path::PathBuf],
+) -> &'a std::path::Path {
+    if skill_dir.starts_with(primary_root) {
+        return primary_root;
+    }
+    if let Some(lex) = all_roots.iter().find(|r| skill_dir.starts_with(r)) {
+        return lex.as_path();
+    }
+    if let Ok(canon_skill) = std::fs::canonicalize(skill_dir)
+        && let Some(canon_hit) = all_roots.iter().find(|r| {
+            std::fs::canonicalize(r)
+                .ok()
+                .is_some_and(|cr| canon_skill.starts_with(&cr))
+        })
+    {
+        return canon_hit.as_path();
+    }
+    primary_root
+}
+
+/// Audit R3-MEDIUM-01: Fail-Closed Symlink-/NTFS-Junction-Prüfung zwischen `root` und `target`.
+/// Prüft bei `strip_prefix`-Erfolg vorwärts jede Komponente; bei `strip_prefix`-Mismatch
+/// (z. B. Windows-Casing, Relativpfad oder Pfad außerhalb `root`) werden alle existierenden
+/// Elternpfade bis zum kanonischen `root` geprüft — wird `root` nicht erreicht, gibt die Funktion
+/// fail-closed `true` zurück.
+pub(crate) fn has_symlink_on_skill_path(root: &std::path::Path, target: &std::path::Path) -> bool {
+    if std::fs::symlink_metadata(root)
+        .map(|m| hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&m))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if let Ok(rel) = target.strip_prefix(root) {
+        let mut cur = root.to_path_buf();
+        for comp in rel.components() {
+            cur.push(comp.as_os_str());
+            if std::fs::symlink_metadata(&cur)
+                .map(|m| hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&m))
+                .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    // Fail-closed Fallback bei strip_prefix-Mismatch (z. B. Windows-Case-Abweichung oder Fremdpfad).
+    let Ok(canon_root) = std::fs::canonicalize(root) else {
+        return true;
+    };
+    for anc in target.ancestors() {
+        if let Ok(meta) = std::fs::symlink_metadata(anc) {
+            if hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&meta) {
+                return true;
+            }
+            if let Ok(canon_anc) = std::fs::canonicalize(anc)
+                && canon_anc == canon_root
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod skill_symlink_tests {
+    use super::*;
+
+    #[test]
+    fn v0521_has_symlink_on_skill_path_fails_closed_on_prefix_mismatch_and_external_target() {
+        let base = std::env::temp_dir().join(format!(
+            "hermes_skill_sym_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let root_a = base.join("SkillsRootA");
+        let root_b = base.join("SkillsRootB");
+        let skill_dir = root_a.join("my-group").join("child");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        let target = skill_dir.join("SKILL.md");
+
+        // 1. Clean path inside root_a -> false (allowed)
+        assert!(!has_symlink_on_skill_path(&root_a, &target));
+
+        // 2. External target outside root_b (`strip_prefix` Err + ancestors never hit root_b) -> true (FAIL-CLOSED!)
+        assert!(
+            has_symlink_on_skill_path(&root_b, &target),
+            "target outside root must fail-closed (return true)"
+        );
+
+        // 3. Lexical priority keeps primary_root before alternate roots
+        let roots = vec![root_b.clone(), root_a.clone()];
+        assert_eq!(
+            resolve_skill_symlink_root(&skill_dir, &root_a, &roots),
+            root_a.as_path()
+        );
+
+        // 4. Case-variant path on Windows still walks ancestors cleanly to canonical root
+        #[cfg(windows)]
+        {
+            let lower_target =
+                std::path::PathBuf::from(target.to_string_lossy().to_ascii_lowercase());
+            assert!(
+                !has_symlink_on_skill_path(&root_a, &lower_target),
+                "case-variant clean path inside same root should resolve via ancestor walk"
+            );
+            assert!(
+                has_symlink_on_skill_path(&root_b, &lower_target),
+                "case-variant path outside root must still fail-closed"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

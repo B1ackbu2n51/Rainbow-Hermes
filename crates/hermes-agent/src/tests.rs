@@ -2217,7 +2217,14 @@ fn gating_default_no_toolset_keeps_full_list() {
 fn gating_full_profile_and_opt_in_toggles_restore_niche_tools() {
     let mut full_cfg = HashMap::new();
     full_cfg.insert("toolset.profile".to_string(), "full".to_string());
-    assert_eq!(select_names(&full_cfg).len(), 79);
+    assert_eq!(select_names(&full_cfg).len(), 81);
+
+    let mut langflow_cfg = HashMap::new();
+    langflow_cfg.insert("toolset.langflow".to_string(), "true".to_string());
+    let with_langflow = select_names(&langflow_cfg);
+    assert_eq!(with_langflow.len(), 32 + 2);
+    assert!(with_langflow.iter().any(|n| n == "langflow_list_flows"));
+    assert!(with_langflow.iter().any(|n| n == "langflow_run"));
 
     let mut kanban_cfg = HashMap::new();
     kanban_cfg.insert("toolset.kanban".to_string(), "true".to_string());
@@ -3122,6 +3129,7 @@ fn push_history_message_with_mode_builds_multimodal_or_text_parts() {
 
 #[test]
 fn prepare_attachments_decodes_text_and_writes_binary_to_disk() {
+    let _env_guard = AGENT_ENV_LOCK.blocking_lock();
     use base64::Engine as _;
     let db = SwappedDb::new(Arc::new(StateDb::open_in_memory().unwrap()));
     let text_b64 = base64::engine::general_purpose::STANDARD.encode("Hallo Welt\nZeile 2");
@@ -5231,6 +5239,7 @@ async fn desktop_model_override_freezes_system_prompt_and_overflow_recovers_via_
 
 #[tokio::test]
 async fn v0511_tool_dispatch_exposes_staged_attachments_readonly_and_isolates_sessions() -> Result<()> {
+    let _env_guard = AGENT_ENV_LOCK.lock().await;
     use base64::Engine as _;
 
     let proj_dir = std::env::temp_dir().join(format!(

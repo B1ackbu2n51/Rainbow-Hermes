@@ -486,6 +486,9 @@
                                     <button type="button" class="composer-act-btn composer-act-muted" id="btn-rewind-turn" data-on-click="performRewindFromButton()" title="Zurück zum vorherigen User-Turn (Rewind)" data-i18n-title="chat_rewind_tip">
                                         <span class="act-ico">↺</span><span>Zurück</span>
                                     </button>
+                                    <button type="button" class="composer-act-btn composer-act-muted" id="btn-screen-learn" data-on-click="window.HermesScreenLearn && window.HermesScreenLearn.openModal()" title="Bildschirm aufnehmen &amp; Skill aus dem Gesehenen lernen" aria-label="Screenrecord Skill lernen">
+                                        <span class="act-ico">🎥</span>
+                                    </button>
                                     <button type="button" class="composer-act-btn composer-act-mic" id="btn-mic" data-on-click="toggleAudioRecording()" title="Sprachaufnahme starten/stoppen (Mikrofon)" data-i18n-title="chat_mic_tip" aria-label="Sprachaufnahme">
                                         <span class="act-ico">🎙</span>
                                     </button>
@@ -1126,9 +1129,30 @@
                 </div>
                 <span style="cursor: pointer; color:var(--text-secondary); font-size: 1.2rem;" data-on-click="closeSkillDetailsModal()">✕</span>
             </div>
-            <div id="modal-skill-new-name-wrap" style="display:none; margin-bottom:0.75rem;">
+            <div id="modal-skill-new-name-wrap" style="display:none; margin-bottom:0.65rem;">
                 <label style="font-size:0.75rem; color:var(--text-secondary); display:block; margin-bottom:0.25rem; font-weight:600;">Skill-Name (Ordnername unter %LOCALAPPDATA%\rusty-hermes\skills\)</label>
                 <input type="text" id="modal-skill-new-name" class="input-text" placeholder="z. B. mein-workflow-skill" style="width:100%;">
+            </div>
+            <div id="modal-skill-meta-wrap" style="display:none; margin-bottom:0.65rem; grid-template-columns:repeat(auto-fit, minmax(190px, 1fr)); gap:0.5rem;">
+                <div>
+                    <label style="font-size:0.72rem; color:var(--text-secondary); display:block; margin-bottom:0.2rem; font-weight:600;">Gruppe / Ordnerpfad (verschachtelbar)</label>
+                    <input type="text" id="modal-skill-group" list="modal-skill-group-list" class="input-text" placeholder="z. B. design/ui oder definitions" style="width:100%; font-size:0.78rem;">
+                    <datalist id="modal-skill-group-list"></datalist>
+                </div>
+                <div>
+                    <label style="font-size:0.72rem; color:var(--text-secondary); display:block; margin-bottom:0.2rem; font-weight:600;">Skill-Typ (kind)</label>
+                    <select id="modal-skill-kind" class="input-select" style="width:100%; font-size:0.78rem;">
+                        <option value="">⚙️ Standard</option>
+                        <option value="workflow">⚙️ Workflow (Ablauf / Screenrecord)</option>
+                        <option value="group">📦 Gruppe / Meta-Skill (lädt Sub-Skills)</option>
+                        <option value="definition">📐 Definition / Regeln / Standard</option>
+                        <option value="design">🎨 Design / UI / Architektur</option>
+                    </select>
+                </div>
+                <div style="grid-column: 1 / -1;">
+                    <label style="font-size:0.72rem; color:var(--text-secondary); display:block; margin-bottom:0.2rem; font-weight:600;">Eingebundene Sub-Skills (includes — werden beim Laden automatisch mitgeladen)</label>
+                    <input type="text" id="modal-skill-includes" class="input-text" placeholder="kommagetrennt, z. B. color-tokens, layout-rules, a11y-definition" style="width:100%; font-size:0.78rem;">
+                </div>
             </div>
             <div style="flex:1; overflow-y:auto; background:var(--bg-input); border:1px solid var(--border); border-radius:6px; padding:0.85rem; margin-bottom:0.9rem; display:flex; flex-direction:column;">
                 <pre id="modal-skill-details-content" style="white-space:pre-wrap; font-family:'JetBrains Mono', Consolas, monospace; font-size:0.8rem; color:var(--text-secondary); margin:0;"></pre>
@@ -1615,6 +1639,7 @@
 
     <script src="/js/app-extras.js"></script>
     <script src="/js/backend-hub.js"></script>
+    <script src="/js/screen-learn.js"></script>
 
 </body>
 </html>

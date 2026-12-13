@@ -111,6 +111,14 @@ fn main() {
                     {
                         continue;
                     }
+                    if let Some(fname) = p.file_name().and_then(|s| s.to_str())
+                        && matches!(
+                            fname.to_ascii_lowercase().as_str(),
+                            "memory.md" | "user.md" | "memory_archive.md" | "folder_memory.md"
+                        )
+                    {
+                        continue;
+                    }
                     if skip_timeline && rel_norm.starts_with("skills/timeline-") {
                         continue;
                     }

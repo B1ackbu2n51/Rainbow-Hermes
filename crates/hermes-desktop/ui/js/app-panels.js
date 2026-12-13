@@ -802,6 +802,7 @@
                     if (isCompact) ch.classList.add("compact-chat");
                     else ch.classList.remove("compact-chat");
                 }
+                if (typeof window.syncComposerLayout === 'function') window.syncComposerLayout();
             }
             // 9. Vibrancy & Transparenz
             else if (key === 'appearance.vibrancy') {
@@ -1425,8 +1426,12 @@
                     <div id="connectors-list-container" style="display:grid; grid-template-columns:repeat(auto-fill, minmax(320px, 1fr)); gap:0.75rem;">
                         <div style="color:var(--text-secondary); font-size:0.8rem;">Lade Connectors...</div>
                     </div>
+                    <div id="langflow-bridge-panel" class="card" style="margin-top:1rem; padding:1rem; border:1px solid var(--border); background:var(--bg-card); border-radius:10px;">
+                        <div style="color:var(--text-secondary); font-size:0.8rem;">Lade Langflow Workflow-Bridge...</div>
+                    </div>
                 `;
                 loadConnectorsList();
+                loadLangflowBridgePanel();
             } else if (tab === 'plugins') {
                 renderPluginsComponent(body, 'installed');
             } else {
@@ -2204,6 +2209,306 @@
                 loadConnectorsList();
             } catch {
                 showButterbarNotice(`Fehler beim Speichern`);
+            }
+        }
+
+        /* ----------------------------------------------------------------------
+           BIDIREKTIONALE LANGFLOW WORKFLOW-BRIDGE (Connectors-Tab)
+           ---------------------------------------------------------------------- */
+        let __langflowState = {
+            base_url: '',
+            api_key_configured: false,
+            allowed_flows: [],
+            timeout_secs: 120,
+            toolset_enabled: false,
+            profile: 'default',
+            trigger_url: '',
+            discovered_flows: [],
+        };
+
+        async function loadLangflowBridgePanel() {
+            const box = document.getElementById("langflow-bridge-panel");
+            if (!box) return;
+            try {
+                const res = await fetch(`${API_BASE}/api/integrations/langflow/config`, { cache: 'no-store' });
+                const data = await res.json();
+                if (!res.ok || !data.ok) {
+                    throw new Error(data.error || `HTTP ${res.status}`);
+                }
+                __langflowState = {
+                    ...__langflowState,
+                    base_url: data.base_url || '',
+                    api_key_configured: !!data.api_key_configured,
+                    allowed_flows: Array.isArray(data.allowed_flows) ? data.allowed_flows : [],
+                    timeout_secs: Number(data.timeout_secs) || 120,
+                    toolset_enabled: !!data.toolset_enabled,
+                    profile: data.profile || 'default',
+                    trigger_url: data.trigger_url || `${API_BASE || window.location.origin}/api/integrations/langflow/trigger`,
+                };
+                renderLangflowBridgePanel();
+            } catch (err) {
+                box.innerHTML = `<div style="color:var(--danger); font-size:0.8rem;">Langflow-Konfiguration konnte nicht geladen werden: ${escapeHtml(err.message || String(err))}</div>`;
+            }
+        }
+
+        function renderLangflowBridgePanel() {
+            const box = document.getElementById("langflow-bridge-panel");
+            if (!box) return;
+            const st = __langflowState;
+            const configured = !!st.base_url;
+            const badgeStyle = configured && st.toolset_enabled
+                ? 'background:rgba(16,185,129,0.14); color:#34d399; border:1px solid rgba(16,185,129,0.35);'
+                : configured
+                    ? 'background:rgba(56,189,248,0.14); color:var(--accent); border:1px solid rgba(56,189,248,0.35);'
+                    : 'background:rgba(148,163,184,0.14); color:var(--text-secondary); border:1px solid var(--border);';
+            const badgeText = configured && st.toolset_enabled
+                ? '🟢 Aktiv (Bidirektional)'
+                : configured
+                    ? '🔑 Konfiguriert (Toolset aus)'
+                    : '⚪ Nicht eingerichtet';
+            const triggerUrl = st.trigger_url || `${API_BASE || window.location.origin}/api/integrations/langflow/trigger`;
+            const allowedCsv = (st.allowed_flows || []).join(', ');
+            const discovered = Array.isArray(st.discovered_flows) ? st.discovered_flows : [];
+
+            const discoveredHtml = discovered.length === 0
+                ? `<div style="font-size:0.75rem; color:var(--text-secondary);">Klicke auf <strong>🔍 Flows laden</strong>, um verfügbare Langflow-Workflows per API zu erkennen und per Checkbox freizugeben.</div>`
+                : `<div style="display:flex; flex-direction:column; gap:0.35rem; max-height:210px; overflow-y:auto;">
+                    ${discovered.map(f => {
+                        const fid = String(f.id || '');
+                        const ep = f.endpoint_name ? String(f.endpoint_name) : '';
+                        const targetId = ep || fid;
+                        const checked = (st.allowed_flows || []).some(a => a === '*' || a.toLowerCase() === fid.toLowerCase() || (ep && a.toLowerCase() === ep.toLowerCase()));
+                        return `
+                            <label style="display:flex; align-items:center; gap:0.55rem; padding:0.4rem 0.55rem; border-radius:6px; background:var(--bg-input); border:1px solid var(--border); cursor:pointer;">
+                                <input type="checkbox" ${checked ? 'checked' : ''} data-lf-flow-id="${escPanelsAttr(targetId)}" data-on-change="toggleLangflowAllowedFlow(this.dataset.lfFlowId, this.checked)">
+                                <div style="flex:1; min-width:0;">
+                                    <div style="font-size:0.79rem; font-weight:600; color:var(--text-primary);">${escapeHtml(f.name || fid)}</div>
+                                    <div style="font-size:0.71rem; color:var(--text-secondary); font-family:monospace; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(targetId)}${ep && ep !== fid ? ` (${escapeHtml(fid)})` : ''}</div>
+                                </div>
+                            </label>
+                        `;
+                    }).join('')}
+                </div>`;
+
+            box.innerHTML = `
+                <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:0.75rem; flex-wrap:wrap; margin-bottom:0.85rem;">
+                    <div>
+                        <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
+                            <strong style="font-size:1rem; color:var(--text-primary);">⛓️ Langflow Workflow-Bridge (Bidirektional)</strong>
+                            <span style="font-size:0.72rem; padding:2px 8px; border-radius:999px; ${badgeStyle}">${badgeText}</span>
+                        </div>
+                        <div style="font-size:0.78rem; color:var(--text-secondary); margin-top:0.2rem;">
+                            Starte freigegebene Langflow-Workflows direkt aus Rainbow Hermes (<code>langflow_run</code>) <strong>und</strong> rufe Rainbow Hermes als Custom Component direkt aus Langflow auf.
+                        </div>
+                    </div>
+                    <label style="display:flex; align-items:center; gap:0.45rem; font-size:0.78rem; color:var(--text-primary); cursor:pointer;">
+                        <input type="checkbox" id="lf-toolset-enabled" ${st.toolset_enabled ? 'checked' : ''}>
+                        <span>Agent-Toolset <code>langflow</code> aktivieren</span>
+                    </label>
+                </div>
+
+                <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(280px, 1fr)); gap:0.85rem;">
+                    <div style="display:flex; flex-direction:column; gap:0.55rem; padding:0.75rem; border-radius:8px; background:var(--bg-sidebar); border:1px solid var(--border);">
+                        <div style="font-weight:700; font-size:0.82rem; color:var(--text-primary);">1. Rainbow Hermes → Langflow (Outbound)</div>
+                        <label style="font-size:0.74rem; color:var(--text-secondary);">Langflow Basis-URL (Lokal, LAN oder Cloud)
+                            <input type="text" id="lf-base-url-input" class="input-text" style="width:100%; margin-top:3px; box-sizing:border-box;" value="${escPanelsAttr(st.base_url)}" placeholder="http://127.0.0.1:7860">
+                        </label>
+                        <div style="display:grid; grid-template-columns:1fr 110px; gap:0.5rem;">
+                            <label style="font-size:0.74rem; color:var(--text-secondary);">Langflow API-Key ${st.api_key_configured ? '<span style="color:#34d399;">(gespeichert &amp; verschlüsselt)</span>' : '(optional)'}
+                                <input type="password" id="lf-api-key-input" class="input-text" style="width:100%; margin-top:3px; box-sizing:border-box;" placeholder="${st.api_key_configured ? '•••••••• (leer = behalten)' : 'sk-... (optional)'}">
+                            </label>
+                            <label style="font-size:0.74rem; color:var(--text-secondary);">Timeout (s)
+                                <input type="number" id="lf-timeout-input" class="input-text" style="width:100%; margin-top:3px; box-sizing:border-box;" min="5" max="600" value="${Number(st.timeout_secs) || 120}">
+                            </label>
+                        </div>
+                        <label style="font-size:0.74rem; color:var(--text-secondary);">Freigegebene Flows (Allowlist, kommagetrennt; leer = alle gesperrt)
+                            <input type="text" id="lf-allowed-flows-input" class="input-text" style="width:100%; margin-top:3px; box-sizing:border-box; font-family:monospace;" value="${escPanelsAttr(allowedCsv)}" placeholder="z. B. my-rag-flow, invoice-extractor">
+                        </label>
+                        <div style="display:flex; gap:0.45rem; flex-wrap:wrap; margin-top:0.2rem;">
+                            <button type="button" class="btn-send" style="font-size:0.76rem; padding:5px 12px;" data-on-click="saveLangflowConfig()">💾 Speichern</button>
+                            <button type="button" class="btn-outline" style="font-size:0.76rem; padding:5px 10px;" data-on-click="testLangflowConnection()">🔌 Verbindung testen</button>
+                            <button type="button" class="btn-outline" style="font-size:0.76rem; padding:5px 10px;" data-on-click="discoverLangflowFlows()">🔍 Flows laden</button>
+                            ${st.api_key_configured ? `<button type="button" class="btn-outline" style="font-size:0.74rem; padding:5px 9px; color:var(--danger);" data-on-click="clearLangflowApiKey()">Key löschen</button>` : ''}
+                        </div>
+                        <div id="lf-status-line" style="font-size:0.74rem; color:var(--text-secondary);"></div>
+                        <div style="margin-top:0.25rem;">${discoveredHtml}</div>
+                    </div>
+
+                    <div style="display:flex; flex-direction:column; gap:0.55rem; padding:0.75rem; border-radius:8px; background:var(--bg-sidebar); border:1px solid var(--border);">
+                        <div style="font-weight:700; font-size:0.82rem; color:var(--text-primary);">2. Langflow → Rainbow Hermes (Inbound)</div>
+                        <div style="font-size:0.75rem; color:var(--text-secondary); line-height:1.45;">
+                            Nutze den geschützten Trigger-Endpunkt (Bearer-Token Pflicht) oder importiere die fertige Python Custom Component direkt in Langflow. Unterstützt <code>sync</code>, <code>async</code>, Profil-Wahl und Skills/Skill-Gruppen.
+                        </div>
+                        <div style="font-family:monospace; font-size:0.74rem; color:var(--accent); background:var(--bg-input); border:1px solid var(--border); padding:0.45rem 0.6rem; border-radius:6px; display:flex; justify-content:space-between; align-items:center; gap:0.5rem;">
+                            <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">POST ${escapeHtml(triggerUrl)}</span>
+                            <button type="button" class="btn-outline" style="font-size:0.7rem; padding:2px 8px; flex-shrink:0;" data-lf-url="${escPanelsAttr(triggerUrl)}" data-on-click="copyToClipboard(this.dataset.lfUrl)">Kopieren</button>
+                        </div>
+                        <div style="font-size:0.73rem; color:var(--text-secondary); font-family:monospace; background:var(--bg-input); border:1px solid var(--border); border-radius:6px; padding:0.5rem 0.6rem; white-space:pre-wrap; overflow-x:auto;">{"prompt": "Analysiere den Input...", "mode": "sync", "skill": "design-system"}</div>
+                        <div style="display:flex; gap:0.45rem; flex-wrap:wrap; margin-top:auto;">
+                            <button type="button" class="btn-send" style="font-size:0.76rem; padding:5px 12px;" data-on-click="downloadLangflowComponent()">⬇️ Custom Component (.py) laden</button>
+                            <button type="button" class="btn-outline" style="font-size:0.76rem; padding:5px 10px;" data-on-click="copyLangflowComponent()">📋 Python-Code kopieren</button>
+                        </div>
+                    </div>
+                </div>
+            `;
+        }
+
+        function setLangflowStatusLine(text, isError) {
+            const el = document.getElementById("lf-status-line");
+            if (!el) return;
+            el.textContent = text || '';
+            el.style.color = isError ? 'var(--danger)' : '#34d399';
+        }
+
+        async function saveLangflowConfig(extraOpts) {
+            const opts = extraOpts || {};
+            const baseUrlEl = document.getElementById("lf-base-url-input");
+            const apiKeyEl = document.getElementById("lf-api-key-input");
+            const allowedEl = document.getElementById("lf-allowed-flows-input");
+            const timeoutEl = document.getElementById("lf-timeout-input");
+            const enabledEl = document.getElementById("lf-toolset-enabled");
+
+            const allowedRaw = allowedEl ? allowedEl.value : (__langflowState.allowed_flows || []).join(',');
+            const allowedFlows = allowedRaw.split(/[,\n;]/).map(s => s.trim()).filter(Boolean);
+            const payload = {
+                base_url: baseUrlEl ? baseUrlEl.value.trim() : __langflowState.base_url,
+                allowed_flows: allowedFlows,
+                timeout_secs: timeoutEl ? (parseInt(timeoutEl.value, 10) || 120) : __langflowState.timeout_secs,
+                toolset_enabled: enabledEl ? !!enabledEl.checked : __langflowState.toolset_enabled,
+            };
+            if (opts.clear_api_key) {
+                payload.clear_api_key = true;
+            } else if (apiKeyEl && apiKeyEl.value.trim()) {
+                payload.api_key = apiKeyEl.value.trim();
+            }
+
+            try {
+                const res = await fetch(`${API_BASE}/api/integrations/langflow/config`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload),
+                });
+                const data = await res.json();
+                if (!res.ok || !data.ok) {
+                    const msg = data.error || `HTTP ${res.status}`;
+                    setLangflowStatusLine(`⚠️ ${msg}`, true);
+                    showButterbarNotice(`⚠️ Langflow: ${msg}`);
+                    return false;
+                }
+                __langflowState = {
+                    ...__langflowState,
+                    base_url: data.base_url || '',
+                    api_key_configured: !!data.api_key_configured,
+                    allowed_flows: Array.isArray(data.allowed_flows) ? data.allowed_flows : [],
+                    timeout_secs: Number(data.timeout_secs) || 120,
+                    toolset_enabled: !!data.toolset_enabled,
+                    trigger_url: data.trigger_url || __langflowState.trigger_url,
+                };
+                renderLangflowBridgePanel();
+                setLangflowStatusLine('✔ Langflow-Konfiguration gespeichert.', false);
+                showButterbarNotice('✔ Langflow-Bridge gespeichert.');
+                return true;
+            } catch (err) {
+                setLangflowStatusLine(`⚠️ Fehler: ${err.message || err}`, true);
+                return false;
+            }
+        }
+
+        async function clearLangflowApiKey() {
+            await saveLangflowConfig({ clear_api_key: true });
+        }
+
+        async function testLangflowConnection() {
+            setLangflowStatusLine('Prüfe Verbindung zu Langflow…', false);
+            try {
+                const res = await fetch(`${API_BASE}/api/integrations/langflow/test`, { method: 'POST' });
+                const data = await res.json();
+                if (!res.ok || !data.ok) {
+                    const msg = data.error || `HTTP ${res.status}`;
+                    setLangflowStatusLine(`⚠️ ${msg}`, true);
+                    showButterbarNotice(`⚠️ Langflow-Test fehlgeschlagen: ${msg}`);
+                    return;
+                }
+                setLangflowStatusLine(`✔ ${data.message || 'Langflow erreichbar.'}`, false);
+                showButterbarNotice(`✔ ${data.message || 'Langflow verbunden!'}`);
+            } catch (err) {
+                setLangflowStatusLine(`⚠️ Netzwerkfehler: ${err.message || err}`, true);
+            }
+        }
+
+        async function discoverLangflowFlows() {
+            setLangflowStatusLine('Lade Flows von Langflow…', false);
+            try {
+                const res = await fetch(`${API_BASE}/api/integrations/langflow/flows`, { cache: 'no-store' });
+                const data = await res.json();
+                if (!res.ok || !data.ok) {
+                    const msg = data.error || `HTTP ${res.status}`;
+                    setLangflowStatusLine(`⚠️ ${msg}`, true);
+                    return;
+                }
+                __langflowState.discovered_flows = Array.isArray(data.flows) ? data.flows : [];
+                renderLangflowBridgePanel();
+                setLangflowStatusLine(`✔ ${__langflowState.discovered_flows.length} Flow(s) gefunden.`, false);
+            } catch (err) {
+                setLangflowStatusLine(`⚠️ Fehler beim Flow-Abruf: ${err.message || err}`, true);
+            }
+        }
+
+        function toggleLangflowAllowedFlow(flowId, checked) {
+            const id = String(flowId || '').trim();
+            if (!id) return;
+            const input = document.getElementById("lf-allowed-flows-input");
+            const current = (input ? input.value.split(/[,\n;]/) : (__langflowState.allowed_flows || []))
+                .map(s => s.trim())
+                .filter(Boolean);
+            const filtered = current.filter(x => x.toLowerCase() !== id.toLowerCase());
+            if (checked) filtered.push(id);
+            __langflowState.allowed_flows = filtered;
+            if (input) input.value = filtered.join(', ');
+            setLangflowStatusLine('Allowlist im Formular aktualisiert — klicke auf „💾 Speichern“.', false);
+        }
+
+        async function fetchLangflowComponentPayload() {
+            const gw = API_BASE || (typeof window !== 'undefined' && window.location ? window.location.origin : '');
+            const q = new URLSearchParams({ format: 'json' });
+            if (gw && /^https?:\/\//i.test(gw)) q.set('gateway_url', gw);
+            const res = await fetch(`${API_BASE}/api/integrations/langflow/component?${q.toString()}`, { cache: 'no-store' });
+            const data = await res.json();
+            if (!res.ok || !data.ok || !data.code) {
+                throw new Error(data.error || `HTTP ${res.status}`);
+            }
+            return data;
+        }
+
+        async function copyLangflowComponent() {
+            try {
+                const data = await fetchLangflowComponentPayload();
+                if (typeof copyToClipboard === 'function') {
+                    await copyToClipboard(data.code);
+                } else if (navigator.clipboard && navigator.clipboard.writeText) {
+                    await navigator.clipboard.writeText(data.code);
+                }
+                showButterbarNotice('📋 rainbow_hermes_component.py in die Zwischenablage kopiert!');
+            } catch (err) {
+                showButterbarNotice(`⚠️ Kopieren fehlgeschlagen: ${err.message || err}`);
+            }
+        }
+
+        async function downloadLangflowComponent() {
+            try {
+                const data = await fetchLangflowComponentPayload();
+                const blob = new Blob([data.code], { type: 'text/x-python;charset=utf-8' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = data.filename || 'rainbow_hermes_component.py';
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+                setTimeout(() => URL.revokeObjectURL(url), 1000);
+                showButterbarNotice('⬇️ rainbow_hermes_component.py heruntergeladen.');
+            } catch (err) {
+                showButterbarNotice(`⚠️ Download fehlgeschlagen: ${err.message || err}`);
             }
         }
 

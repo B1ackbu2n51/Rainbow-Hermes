@@ -165,6 +165,7 @@ pub fn is_external_protocol_or_platform_session(session_id: &str) -> bool {
         || low.starts_with("ntfy:")
         || low.starts_with("bluebubbles:")
         || low.starts_with("simplex:")
+        || low.starts_with("langflow:")
 }
 
 /// Crash-recovery sanitizer for OpenAI/Anthropic-compatible message alternation:

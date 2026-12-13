@@ -98,6 +98,10 @@ EOF
         --exclude='*.db-shm' \
         --exclude='*.db-wal' \
         --exclude='*.db-journal' \
+        --exclude='MEMORY.md' \
+        --exclude='USER.md' \
+        --exclude='MEMORY_ARCHIVE.md' \
+        --exclude='FOLDER_MEMORY.md' \
         -cf - . | tar -C "$stage_dir/usr/share/rusty-hermes/default-state" -xf -
 
     if [ "$is_tl" = "1" ]; then
@@ -122,6 +126,9 @@ EOF
     else
         rm -rf "$stage_dir/usr/share/rusty-hermes/default-state/skills"/timeline-*
     fi
+    find "$stage_dir/usr/share/rusty-hermes/default-state" -type f \
+        \( -iname 'memory.md' -o -iname 'user.md' -o -iname 'memory_archive.md' -o -iname 'folder_memory.md' \) \
+        -delete
 
     cat > "$stage_dir/DEBIAN/control" <<EOF
 Package: rusty-hermes
@@ -172,6 +179,10 @@ if [ "$LINUX_VARIANT" = "standard" ] || [ "$LINUX_VARIANT" = "both" ]; then
     test -f "$SMOKE_HOME/.hermes/hermes.db"
     test -f "$SMOKE_HOME/.hermes/SOUL.md"
     test -f "$SMOKE_HOME/.hermes/AGENTS.md"
+    ! test -e "$SMOKE_HOME/.hermes/MEMORY.md"
+    ! test -e "$SMOKE_HOME/.hermes/USER.md"
+    ! test -e "$SMOKE_HOME/.hermes/MEMORY_ARCHIVE.md"
+    ! test -e "$SMOKE_HOME/.hermes/FOLDER_MEMORY.md"
     test -f "$SMOKE_HOME/.hermes/profiles/Blacky/AGENTS.md"
     test -f "$SMOKE_HOME/.hermes/skills/struktur-analyse/SKILL.md"
     ! test -e "$SMOKE_HOME/.hermes/skills/timeline-13-coding"

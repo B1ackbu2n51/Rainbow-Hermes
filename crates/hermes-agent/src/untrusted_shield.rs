@@ -122,6 +122,8 @@ pub fn is_untrusted_data_tool(tool_name: &str) -> bool {
             | "browser_exec"
             | "cloud_browser"
             | "x_search"
+            | "langflow_list_flows"
+            | "langflow_run"
     ) || tool_name.starts_with("mcp__")
 }
 

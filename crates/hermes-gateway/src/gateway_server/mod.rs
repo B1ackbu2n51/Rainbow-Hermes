@@ -12,6 +12,7 @@ pub use hermes_state::SwappedDb;
 mod artifacts_cron_api;
 mod chat_sessions_api;
 mod files_terminal_api;
+mod langflow_api;
 mod lifecycle;
 mod mcp_api;
 mod memory_api;
@@ -190,7 +191,15 @@ impl GatewayServer {
             .route("/api/skills/save", post(Self::skills_save_handler))
             .route("/api/skills/delete", post(Self::skills_delete_handler))
             .route("/api/skills/toggle", post(Self::skills_toggle_handler))
+            .route(
+                "/api/skills/toggle-group",
+                post(Self::skills_toggle_group_handler),
+            )
             .route("/api/skills/details", get(Self::skills_details_handler))
+            .route(
+                "/api/skills/learn-from-recording",
+                post(Self::skills_learn_from_recording_handler),
+            )
             .route("/api/plugins/list", get(Self::plugins_list_handler))
             .route("/api/plugins/install", post(Self::plugins_install_handler))
             .route(
@@ -405,6 +414,27 @@ impl GatewayServer {
             // Connectors & Accounts Routes
             .route("/api/connectors", get(Self::connectors_get_handler))
             .route("/api/connectors/save", post(Self::connectors_save_handler))
+            // v0.5.21: Bidirektionale Langflow Workflow-Bridge
+            .route(
+                "/api/integrations/langflow/config",
+                get(Self::langflow_config_get_handler).post(Self::langflow_config_save_handler),
+            )
+            .route(
+                "/api/integrations/langflow/flows",
+                get(Self::langflow_flows_list_handler),
+            )
+            .route(
+                "/api/integrations/langflow/test",
+                post(Self::langflow_test_handler),
+            )
+            .route(
+                "/api/integrations/langflow/component",
+                get(Self::langflow_component_download_handler),
+            )
+            .route(
+                "/api/integrations/langflow/trigger",
+                post(Self::langflow_trigger_handler),
+            )
             .route("/api/lm-monitor", get(Self::lm_monitor_handler))
             .route("/api/lm-monitor/history", get(Self::lm_monitor_history_handler))
             .route("/api/lm-monitor/backends", get(Self::lm_monitor_backends_handler))

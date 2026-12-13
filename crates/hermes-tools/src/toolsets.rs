@@ -1065,6 +1065,7 @@ pub const OPT_IN_TOOLSETS: &[&str] = &[
     "computer_use",
     "email",
     "sms",
+    "langflow",
 ];
 
 /// Alle über 1-Klick-Presets gesteuerten Toolset-IDs (jedes Preset schaltet genau seine
@@ -1102,6 +1103,7 @@ pub const MANAGED_PRESET_TOOLSET_IDS: &[&str] = &[
     "yuanbao",
     "email",
     "sms",
+    "langflow",
 ];
 
 /// Ein kuratiertes 1-Klick-Toolset-Preset für schlankes Token-Budget pro Aufgabe/Profil.

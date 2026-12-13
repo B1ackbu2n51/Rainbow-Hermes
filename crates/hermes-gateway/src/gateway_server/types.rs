@@ -278,6 +278,12 @@ pub struct SkillToggleRequest {
 }
 
 #[derive(Deserialize)]
+pub struct SkillGroupToggleRequest {
+    pub group: String,
+    pub enabled: bool,
+}
+
+#[derive(Deserialize)]
 pub struct SkillDetailsQuery {
     pub name: String,
 }
@@ -289,6 +295,12 @@ pub struct SkillSaveRequest {
     #[serde(default)]
     pub path: Option<String>,
     #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub includes: Option<Vec<String>>,
+    #[serde(default)]
     pub force: Option<bool>,
 }
 
@@ -297,6 +309,32 @@ pub struct SkillDeleteRequest {
     pub name: String,
     #[serde(default)]
     pub archive: Option<bool>,
+}
+
+#[derive(Deserialize)]
+pub struct RecordedFramePayload {
+    pub data_url: String,
+    #[serde(default)]
+    pub timestamp_ms: u64,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct SkillLearnFromRecordingRequest {
+    pub frames: Vec<RecordedFramePayload>,
+    #[serde(default)]
+    pub transcript: Option<String>,
+    #[serde(default)]
+    pub goal: Option<String>,
+    #[serde(default)]
+    pub suggested_name: Option<String>,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Deserialize)]

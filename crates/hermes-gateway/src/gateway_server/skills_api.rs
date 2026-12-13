@@ -4,17 +4,23 @@ use axum::{
     response::Json,
 };
 use serde_json::{Value, json};
-use super::types::{SkillDeleteRequest, SkillDetailsQuery, SkillImportRequest, SkillSaveRequest, SkillToggleRequest};
+use super::types::{
+    SkillDeleteRequest, SkillDetailsQuery, SkillGroupToggleRequest, SkillImportRequest,
+    SkillLearnFromRecordingRequest, SkillSaveRequest, SkillToggleRequest,
+};
 
 /// Durchsucht ein Verzeichnis rekursiv nach Skills mit SKILL.md
 pub fn walkdir_skills(base: &std::path::Path) -> Vec<(String, String, String)> {
     let mut results = Vec::new();
-    let mut stack = vec![base.to_path_buf()];
+    let mut stack = vec![(base.to_path_buf(), 0usize)];
     // L-06: Visited-Set (canonicalisierte Pfade) verhindert Endlosschleifen bei Symlink-Zyklen
     let mut visited: std::collections::HashSet<std::path::PathBuf> =
         std::collections::HashSet::new();
 
-    while let Some(dir) = stack.pop() {
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 4 {
+            continue;
+        }
         if let Ok(canon) = std::fs::canonicalize(&dir)
             && !visited.insert(canon)
         {
@@ -26,17 +32,39 @@ pub fn walkdir_skills(base: &std::path::Path) -> Vec<(String, String, String)> {
                 let path = entry.path();
                 let name = entry.file_name().to_string_lossy().to_string();
 
+                let low = name.to_ascii_lowercase();
                 if name == "AGENTS.md"
                     || name.starts_with('.')
-                    || name == "target"
-                    || name == "node_modules"
+                    || matches!(
+                        low.as_str(),
+                        "target"
+                            | "node_modules"
+                            | "scripts"
+                            | "references"
+                            | "assets"
+                            | "templates"
+                            | "examples"
+                            | "__pycache__"
+                    )
                 {
                     continue;
                 }
 
-                if path.is_dir() {
+                // Audit MEDIUM-03: Symlinks & Windows-NTFS-Junctions überspringen.
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&meta) {
+                    continue;
+                }
+
+                if meta.is_dir() {
                     let skill_md = path.join("SKILL.md");
-                    if skill_md.exists() {
+                    if skill_md.is_file()
+                        && std::fs::symlink_metadata(&skill_md)
+                            .map(|m| !hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&m))
+                            .unwrap_or(false)
+                    {
                         let mut desc = format!("Skill: {}", name);
                         if let Ok(content) = std::fs::read_to_string(&skill_md)
                             && let Some(extracted) = hermes_agent::extract_skill_description(&content)
@@ -44,9 +72,10 @@ pub fn walkdir_skills(base: &std::path::Path) -> Vec<(String, String, String)> {
                             desc = extracted;
                         }
                         results.push((name, path.to_string_lossy().to_string(), desc));
-                    } else {
-                        stack.push(path);
                     }
+                    // Audit HIGH-03: Immer in Unterverzeichnisse absteigen (bis Tiefe 4), damit
+                    // Sub-Skills unterhalb einer Gruppen-SKILL.md nicht unsichtbar bleiben.
+                    stack.push((path, depth + 1));
                 }
             }
         }
@@ -56,7 +85,7 @@ pub fn walkdir_skills(base: &std::path::Path) -> Vec<(String, String, String)> {
 
 impl GatewayServer {
     pub async fn skills_list_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
-        let configs = state.db.get_all_configs().unwrap_or_default();
+        let configs = state.db.current().get_all_configs().unwrap_or_default();
         let mut skills = Vec::new();
         let mut seen = std::collections::HashSet::new();
 
@@ -72,12 +101,27 @@ impl GatewayServer {
                     seen.insert(name.clone());
                     let cfg_key = format!("skill.{}.enabled", name);
                     let enabled = configs.get(&cfg_key).map(|v| v != "false").unwrap_or(true);
+                    let dir_path = std::path::Path::new(&path);
+                    let md_raw = std::fs::read_to_string(dir_path.join("SKILL.md")).unwrap_or_default();
+                    let meta = hermes_agent::parse_skill_metadata(&md_raw);
+                    let group = meta
+                        .group
+                        .or_else(|| hermes_agent::infer_skill_group_from_path(&base, dir_path));
+                    let rel_path = dir_path
+                        .strip_prefix(&base)
+                        .ok()
+                        .map(|r| r.to_string_lossy().replace('\\', "/"));
                     skills.push(json!({
                         "name": name,
                         "path": path,
+                        "rel_path": rel_path,
                         "description": desc,
                         "enabled": enabled,
                         "provenance": provenance,
+                        "group": group,
+                        "kind": meta.kind,
+                        "includes": meta.includes,
+                        "tags": meta.tags,
                         "editable": true
                     }));
                 }
@@ -93,13 +137,79 @@ impl GatewayServer {
     ) -> Json<serde_json::Value> {
         let cfg_key = format!("skill.{}.enabled", req.name);
         let val = if req.enabled { "true" } else { "false" };
-        let _ = state.db.set_config(&cfg_key, val);
+        if let Err(e) = state.db.current().set_config(&cfg_key, val) {
+            return Json(json!({ "ok": false, "error": e.to_string() }));
+        }
 
         Json(json!({
             "ok": true,
             "name": req.name,
             "enabled": req.enabled,
             "message": format!("Skill '{}' wurde {}", req.name, if req.enabled { "aktiviert" } else { "deaktiviert" })
+        }))
+    }
+
+    pub(super) async fn skills_toggle_group_handler(
+        State(state): State<AppState>,
+        Json(req): Json<SkillGroupToggleRequest>,
+    ) -> Json<serde_json::Value> {
+        let Some(norm_group) = hermes_agent::normalize_skill_group_path(&req.group) else {
+            return Json(json!({
+                "ok": false,
+                "error": "Ungültiger Gruppenpfad."
+            }));
+        };
+        let norm_lower = norm_group.to_ascii_lowercase();
+        let prefix = format!("{norm_lower}/");
+        let mut seen = std::collections::HashSet::new();
+        let mut matched_names: Vec<String> = Vec::new();
+        for (base, _) in crate::skill_root_candidates() {
+            if !base.exists() {
+                continue;
+            }
+            for (name, path, _) in walkdir_skills(&base) {
+                if !seen.insert(name.clone()) {
+                    continue;
+                }
+                let dir_path = std::path::Path::new(&path);
+                let md_raw = std::fs::read_to_string(dir_path.join("SKILL.md")).unwrap_or_default();
+                let meta = hermes_agent::parse_skill_metadata(&md_raw);
+                let grp = meta
+                    .group
+                    .or_else(|| hermes_agent::infer_skill_group_from_path(&base, dir_path));
+                if let Some(g) = grp {
+                    let gl = g.to_ascii_lowercase();
+                    if gl == norm_lower || gl.starts_with(&prefix) {
+                        matched_names.push(name);
+                    }
+                }
+            }
+        }
+        let val = if req.enabled { "true" } else { "false" };
+        let pairs: Vec<(String, String)> = matched_names
+            .iter()
+            .map(|n| (format!("skill.{n}.enabled"), val.to_string()))
+            .collect();
+        let pair_refs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        if let Err(e) = state.db.current().set_configs_atomic(&pair_refs) {
+            return Json(json!({ "ok": false, "error": e.to_string() }));
+        }
+        let _ = state.event_bus.send(
+            json!({
+                "type": "skills_changed",
+                "group": norm_group,
+                "enabled": req.enabled,
+                "count": matched_names.len(),
+                "timestamp": chrono::Utc::now().to_rfc3339()
+            })
+            .to_string(),
+        );
+        Json(json!({
+            "ok": true,
+            "group": norm_group,
+            "enabled": req.enabled,
+            "count": matched_names.len(),
+            "skills": matched_names,
         }))
     }
 
@@ -119,18 +229,23 @@ impl GatewayServer {
         drop(hub_guard);
 
         if let Some((content, md_path)) = store_hit {
-            let dir_path = md_path
-                .parent()
-                .unwrap_or(md_path.as_path())
-                .to_string_lossy()
-                .to_string();
-            let desc = hermes_agent::extract_skill_description(&content)
-                .unwrap_or_default();
+            let dir_p = md_path.parent().unwrap_or(md_path.as_path());
+            let dir_path = dir_p.to_string_lossy().to_string();
+            let meta = hermes_agent::parse_skill_metadata(&content);
+            let group = meta.group.or_else(|| {
+                crate::skill_root_candidates()
+                    .iter()
+                    .find_map(|(base, _)| hermes_agent::infer_skill_group_from_path(base, dir_p))
+            });
+            let desc = meta.description.unwrap_or_default();
             return Json(json!({
                 "ok": true,
                 "name": name,
                 "path": dir_path,
                 "description": desc,
+                "group": group,
+                "kind": meta.kind,
+                "includes": meta.includes,
                 "content": content,
                 "provenance": "hub",
                 "editable": true
@@ -153,11 +268,18 @@ impl GatewayServer {
                             name
                         )
                     };
+                    let meta = hermes_agent::parse_skill_metadata(&content);
+                    let group = meta
+                        .group
+                        .or_else(|| hermes_agent::infer_skill_group_from_path(&base, skill_path));
                     return Json(json!({
                         "ok": true,
                         "name": name,
                         "path": entry.1,
                         "description": entry.2,
+                        "group": group,
+                        "kind": meta.kind,
+                        "includes": meta.includes,
                         "content": content,
                         "provenance": provenance,
                         "editable": true
@@ -185,10 +307,51 @@ impl GatewayServer {
             .chars()
             .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
             .collect();
+        if sanitized.is_empty()
+            || sanitized == "."
+            || sanitized == ".."
+            || hermes_tools::GuardrailConfig::is_windows_reserved_device_segment(&sanitized)
+        {
+            return Json(json!({
+                "ok": false,
+                "error": "Ungültiger oder reservierter Skill-Name."
+            }));
+        }
         let root_dirs: Vec<std::path::PathBuf> = crate::skill_root_candidates()
             .into_iter()
             .map(|(p, _)| p)
             .collect();
+
+        let norm_group = if let Some(ref g) = req.group
+            && !g.trim().is_empty()
+        {
+            match hermes_agent::normalize_skill_group_path(g) {
+                Some(ng) if hermes_skills::guard::is_safe_bundle_rel_path(&ng) => Some(ng),
+                _ => {
+                    return Json(json!({
+                        "ok": false,
+                        "error": "Ungültiger Gruppenpfad (nur max. 3 Ebenen, kein '..' oder versteckte Ordner)."
+                    }));
+                }
+            }
+        } else {
+            None
+        };
+        let norm_kind = req
+            .kind
+            .as_deref()
+            .and_then(hermes_agent::normalize_skill_kind);
+        let includes_opt: Option<Vec<String>> = req.includes.clone().map(|list| {
+            list.into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        });
+
+        let primary_root = root_dirs
+            .first()
+            .cloned()
+            .unwrap_or_else(|| std::path::PathBuf::from("skills"));
 
         let target_dir = if let Some(ref custom_path) = req.path {
             let p = std::path::PathBuf::from(custom_path);
@@ -201,16 +364,45 @@ impl GatewayServer {
                 }));
             }
         } else if let Some((existing, _)) = crate::find_skill_dir_in_roots(name) {
+            if !crate::canonical_path_within(&existing, &root_dirs) {
+                return Json(json!({
+                    "ok": false,
+                    "error": "Bestehender Skill-Pfad liegt außerhalb erlaubter Skill-Verzeichnisse."
+                }));
+            }
             existing
+        } else if let Some(ref grp) = norm_group {
+            primary_root.join(grp).join(&sanitized)
         } else {
-            let primary = root_dirs
-                .into_iter()
-                .next()
-                .unwrap_or_else(|| std::path::PathBuf::from("skills"));
-            primary.join(&sanitized)
+            primary_root.join(&sanitized)
         };
 
-        let guard_findings = hermes_skills::guard::scan_text("SKILL.md", &req.content);
+        let kind_patch: Option<&str> = match req.kind.as_deref() {
+            Some(raw) if raw.trim().is_empty() => Some(""),
+            Some(_) => norm_kind.as_deref(),
+            None => None,
+        };
+        let group_patch: Option<&str> = match req.group.as_deref() {
+            Some(raw) if raw.trim().is_empty() => Some(""),
+            Some(_) => norm_group.as_deref(),
+            None => None,
+        };
+        let final_content = if kind_patch.is_some()
+            || group_patch.is_some()
+            || includes_opt.is_some()
+        {
+            hermes_agent::upsert_skill_frontmatter(
+                &req.content,
+                &sanitized,
+                kind_patch,
+                group_patch,
+                includes_opt.as_deref(),
+            )
+        } else {
+            req.content.clone()
+        };
+
+        let guard_findings = hermes_skills::guard::scan_text("SKILL.md", &final_content);
         let guard_verdict = hermes_skills::guard::determine_verdict(&guard_findings);
         if guard_verdict == hermes_skills::guard::GuardVerdict::Dangerous
             && !req.force.unwrap_or(false)
@@ -224,29 +416,55 @@ impl GatewayServer {
             }));
         }
 
-        if std::fs::symlink_metadata(&target_dir)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false)
+        // Audit R2-MEDIUM-01: Case-insensitive & kanonische Symlink-/NTFS-Junction-Prüfung über
+        // ALLE existierenden Elternkomponenten von `target_dir` aufwärts bis zur gematchten Skill-Wurzel
+        // (unabhängig von Laufwerks-/Pfad-Casing oder `\`/`/`-Mix unter Windows).
+        let canon_roots: Vec<std::path::PathBuf> = root_dirs
+            .iter()
+            .filter_map(|r| std::fs::canonicalize(r).ok())
+            .collect();
+        let mut reached_root = false;
+        for anc in target_dir.ancestors() {
+            if let Ok(meta) = std::fs::symlink_metadata(anc) {
+                if hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&meta) {
+                    return Json(json!({
+                        "ok": false,
+                        "error": "Skill-Zielverzeichnis, Gruppenordner oder Wurzel darf kein Symlink/Junction sein."
+                    }));
+                }
+                if let Ok(canon_anc) = std::fs::canonicalize(anc)
+                    && canon_roots.iter().any(|cr| cr == &canon_anc)
+                {
+                    reached_root = true;
+                    break;
+                }
+            }
+        }
+        // Fallback-Prüfung, falls die Ziel-Wurzel selbst erst neu angelegt wird.
+        if !reached_root
+            && std::fs::symlink_metadata(&primary_root)
+                .map(|m| hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&m))
+                .unwrap_or(false)
         {
             return Json(json!({
                 "ok": false,
-                "error": "Skill-Zielverzeichnis darf kein Symlink sein."
+                "error": "Skill-Wurzelverzeichnis darf kein Symlink oder NTFS-Junction sein."
             }));
         }
         if let Err(e) = std::fs::create_dir_all(&target_dir) {
             return Json(json!({ "ok": false, "error": e.to_string() }));
         }
         let skill_md = target_dir.join("SKILL.md");
-        if !std::fs::symlink_metadata(&skill_md)
-            .map(|m| !m.file_type().is_symlink())
-            .unwrap_or(true)
+        if std::fs::symlink_metadata(&skill_md)
+            .map(|m| hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&m))
+            .unwrap_or(false)
         {
             return Json(json!({
                 "ok": false,
-                "error": "SKILL.md darf kein Symlink sein."
+                "error": "SKILL.md darf kein Symlink/Junction sein."
             }));
         }
-        if let Err(e) = std::fs::write(&skill_md, &req.content) {
+        if let Err(e) = std::fs::write(&skill_md, &final_content) {
             return Json(json!({ "ok": false, "error": e.to_string() }));
         }
 
@@ -263,8 +481,68 @@ impl GatewayServer {
             "ok": true,
             "name": name,
             "path": target_dir.to_string_lossy().to_string(),
+            "content": final_content,
             "message": format!("Skill '{}' gespeichert ({})", name, skill_md.display())
         }))
+    }
+
+    /// Feature 3 (v0.5.21): Analysiert Bildschirm-Keyframes + optionales Sprachkommentar-Transkript
+    /// mit dem Vision-/Multimodal-Modell und liefert einen prüfbaren `SKILL.md`-Entwurf (inkl. `skills_guard`-Check).
+    pub(super) async fn skills_learn_from_recording_handler(
+        State(state): State<AppState>,
+        Json(req): Json<SkillLearnFromRecordingRequest>,
+    ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+        use axum::http::StatusCode;
+
+        let frames: Vec<hermes_agent::RecordedSkillFrame> = req
+            .frames
+            .into_iter()
+            .map(|f| hermes_agent::RecordedSkillFrame {
+                data_url: f.data_url,
+                timestamp_ms: f.timestamp_ms,
+                note: f.note,
+            })
+            .collect();
+        if let Err(msg) = hermes_agent::validate_recorded_frames(&frames) {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": msg })));
+        }
+
+        let configs = state.db.current().get_all_configs().unwrap_or_default();
+        match hermes_agent::extract_skill_from_recording(
+            &configs,
+            &frames,
+            req.transcript.as_deref(),
+            req.goal.as_deref(),
+            req.suggested_name.as_deref(),
+            req.group.as_deref(),
+            req.kind.as_deref(),
+            req.model.as_deref(),
+        )
+        .await
+        {
+            Ok(draft) => {
+                let findings = hermes_skills::guard::scan_text("SKILL.md", &draft.content);
+                let verdict = hermes_skills::guard::determine_verdict(&findings);
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ok": true,
+                        "name": draft.name,
+                        "group": draft.group,
+                        "kind": draft.kind,
+                        "model": draft.model,
+                        "frames_used": draft.frames_used,
+                        "content": draft.content,
+                        "guard_verdict": verdict.gateway_label(),
+                        "guard_findings": findings.iter().map(|f| f.to_scan_finding()).collect::<Vec<_>>(),
+                    })),
+                )
+            }
+            Err(err) => (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "ok": false, "error": err })),
+            ),
+        }
     }
 
     pub(super) async fn skills_delete_handler(

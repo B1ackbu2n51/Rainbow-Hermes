@@ -294,13 +294,21 @@ impl AgentLoop {
                 "type": "function",
                 "function": {
                     "name": "skills_list",
-                    "description": "Listet aktive, installierte Skills mit Beschreibung und Pfad auf (optional gefiltert nach query).",
+                    "description": "Listet aktive, installierte Skills inkl. Gruppe, Typ (`group`/`definition`/`design`/`workflow`), eingebundener Sub-Skills (`includes`) und Pfad auf (optional gefiltert nach query, group oder kind).",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "query": {
                                 "type": "string",
-                                "description": "Optionaler Suchbegriff (Name oder Beschreibung)"
+                                "description": "Optionaler Suchbegriff (Name, Beschreibung oder Gruppe)"
+                            },
+                            "group": {
+                                "type": "string",
+                                "description": "Optionaler Gruppen-Präfix (z. B. 'design' oder 'definitions')"
+                            },
+                            "kind": {
+                                "type": "string",
+                                "description": "Optionaler Skill-Typ ('group', 'definition', 'design', 'workflow')"
                             }
                         }
                     }
@@ -310,13 +318,17 @@ impl AgentLoop {
                 "type": "function",
                 "function": {
                     "name": "skill_view",
-                    "description": "Lädt die vollständige SKILL.md-Anleitung eines aktiven Skills gezielt in den Kontext und markiert den Skill als geladen.",
+                    "description": "Lädt die vollständige SKILL.md-Anleitung eines aktiven Skills gezielt in den Kontext. Bei Gruppen-/Meta-Skills mit `includes` werden alle eingebundenen Sub-Skills rekursiv und zyklussicher mitgeladen.",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "name": {
                                 "type": "string",
-                                "description": "Exakter oder eindeutiger Name des Skills (z. B. 'skill-creator')"
+                                "description": "Exakter oder eindeutiger Name des Skills (z. B. 'skill-creator' oder ein Gruppen-Skill)"
+                            },
+                            "include_subskills": {
+                                "type": "boolean",
+                                "description": "Standard true: lädt referenzierte `includes`-Sub-Skills automatisch rekursiv mit."
                             }
                         },
                         "required": ["name"]
@@ -327,22 +339,22 @@ impl AgentLoop {
                 "type": "function",
                 "function": {
                     "name": "skill_manage",
-                    "description": "Erstellt, bearbeitet, patcht, prüft (skills_guard) oder löscht lokale Skills unter dem Skill-Stammverzeichnis.",
+                    "description": "Erstellt, bearbeitet, patcht, prüft (skills_guard) oder löscht lokale Skills sowie verschachtelbare Skill-Gruppen inkl. mehrerer Sub-Skills (`action='create_group'`) unter dem Skill-Stammverzeichnis.",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "action": {
                                 "type": "string",
-                                "enum": ["create", "edit", "patch", "write_file", "remove_file", "delete", "scan"],
-                                "description": "Auszuführende Skill-Aktion"
+                                "enum": ["create", "create_group", "edit", "patch", "write_file", "remove_file", "delete", "scan"],
+                                "description": "Auszuführende Skill-Aktion (`create_group` legt Gruppen-Skill samt Sub-Skills in einem Schritt an)"
                             },
                             "name": {
                                 "type": "string",
-                                "description": "Name des Skills (z. B. 'my-workflow')"
+                                "description": "Name des Skills bzw. der Skill-Gruppe (z. B. 'design-system')"
                             },
                             "content": {
                                 "type": "string",
-                                "description": "Vollständiger Inhalt (für create / edit / write_file)"
+                                "description": "Vollständiger Inhalt (für create / create_group / edit / write_file)"
                             },
                             "old_string": {
                                 "type": "string",
@@ -358,7 +370,34 @@ impl AgentLoop {
                             },
                             "category": {
                                 "type": "string",
-                                "description": "Optionale Kategorie (Unterordner)"
+                                "description": "Optionaler Gruppen-/Ordnerpfad (Alias für `group`, z. B. 'design/ui')"
+                            },
+                            "group": {
+                                "type": "string",
+                                "description": "Optionaler verschachtelter Gruppenpfad (bis Tiefe 3, z. B. 'design/ui' oder 'definitions')"
+                            },
+                            "kind": {
+                                "type": "string",
+                                "description": "Optionaler Skill-Typ ('group', 'definition', 'design', 'workflow')"
+                            },
+                            "includes": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Optionale Liste von Sub-Skill-Namen, die beim Laden automatisch mitgeladen werden"
+                            },
+                            "children": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "name": { "type": "string" },
+                                        "kind": { "type": "string" },
+                                        "content": { "type": "string" },
+                                        "includes": { "type": "array", "items": { "type": "string" } }
+                                    },
+                                    "required": ["name", "content"]
+                                },
+                                "description": "Sub-Skills für action='create_group' (max. 16; werden alle per skills_guard geprüft und automatisch in `includes` eingetragen)"
                             },
                             "force": {
                                 "type": "boolean",
@@ -780,6 +819,9 @@ impl AgentLoop {
         for s in hermes_tools::all_kanban_tool_schemas() {
             tools.push(json!({ "type": "function", "function": s }));
         }
+        // ── v0.5.21: Bidirektionale Langflow Workflow-Bridge (Opt-in Toolset `langflow`) ──
+        tools.push(json!({ "type": "function", "function": hermes_tools::langflow_list_flows_schema() }));
+        tools.push(json!({ "type": "function", "function": hermes_tools::langflow_run_schema() }));
         tools
     }
 
@@ -878,6 +920,8 @@ impl AgentLoop {
                 // Phase 5: E-Mail- & SMS-Tools (Opt-in)
                 Some("email_send") | Some("email_read") => ts_enabled("toolset.email"),
                 Some("sms_send") => ts_enabled("toolset.sms"),
+                // v0.5.21: Langflow Workflow-Bridge (Opt-in)
+                Some("langflow_list_flows") | Some("langflow_run") => ts_enabled("toolset.langflow"),
                 // WP-1.4: Kanban tool suite (config-gated, Default an)
                 Some("kanban_show")
                 | Some("kanban_list")
@@ -1038,6 +1082,7 @@ pub fn tool_toggle_family(tool_name: &str) -> &'static str {
         "send_message" | "react_to_message" => "platform",
         "email_send" | "email_read" => "email",
         "sms_send" => "sms",
+        "langflow_list_flows" | "langflow_run" => "langflow",
         "kanban_show"
         | "kanban_list"
         | "kanban_complete"
