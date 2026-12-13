@@ -3,6 +3,19 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.5.23] - 2026-12-13
+
+### Improved & Fixed (Skill-Bundle-Limit, 6-Versionen-Preload-Schutz & Installer-TL-Discovery)
+- **Großzügigeres `skill_view`-Clip-Limit für Gruppen-Bundles (`crates/hermes-agent/src/{tool_dispatch/mod.rs, tests.rs}`):**
+  - `skill_view` verwendet jetzt ein effektives Mindest-Limit von **32 KiB** für einzelne Skills und **64 KiB** für Gruppen-Bundles mit `includes`-Sub-Skills (`max_bytes.max(32_768)` bzw. `max_bytes.max(65_536)`), damit umfangreiche Steuerungsgruppen + Haupt-Skill (~20 KB) nicht mehr am generischen 16-KB-Tool-Limit abgeschnitten werden.
+  - Regressionstest in `test_skills_list_and_skill_view_tools` ergänzt, der ungekürzte ~20-KB-Gruppen-Bundles trotz `max_bytes = 16_000` absichert.
+- **Erweiterter 6-Versionen-Anti-Mixing-Guard im Skill-Preloader (`crates/hermes-agent/src/skills_runtime.rs`):**
+  - `select_and_preload_skills_for_turn` verallgemeinert den TimeLine-Versionsschutz von V13/V15 auf alle sechs Zielversionen (`v12-7`, `v13`, `v14`, `v15`, `v16-net4`, `e4`) anhand von Skill-Name **und** YAML-`group`-Pfad, strikt eingegrenzt auf TimeLine-Skills (keine Fehl-Strafpunkte für fremde Skills).
+  - Neuer Regressionstest `v0523_timeline_six_version_anti_mixing_guard` (`5,870` literale Rust-Tests).
+- **Robuste TL-Build-Discovery & Standard-Build-Ausschluss (`crates/hermes-installer/build.rs`, `scripts/build-linux-inner.sh`):**
+  - `workspace_root` in `hermes-installer/build.rs` wird über `.parent().parent()` aufgelöst, sodass `HERMES_BUILD_VARIANT=tl` auch ohne explizites `HERMES_TL_DIR` zuverlässig `..\Hermes_releases\local-tl` erkennt.
+  - Standard-Builds (Windows & Linux `.deb`) schließen zusätzlich `skills/tl-path-init/` explizit aus.
+
 ## [0.5.22] - 2026-12-13
 
 ### Fixed & Hardened (Windows `.cmd`/`.bat`-Härtung `F-2`, atomare Workspace-Persistenz `F-3`, HTTP-Timeouts `F-10`, Prompt-Guard-/RPC-Konsistenz `F-1`/`F-13` & Doku-/Konfig-Bereinigung `G-2`–`G-4` — 2-Runden-Audit `PASS`)

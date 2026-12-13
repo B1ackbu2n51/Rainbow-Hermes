@@ -2333,11 +2333,45 @@ async fn test_skills_list_and_skill_view_tools() -> Result<()> {
 
     assert_eq!(t2, "skill_view: demo-rust-skill");
     assert!(out2.contains("Demo Skill Body"), "{out2}");
-    let events = captured.lock().unwrap();
+    {
+        let events = captured.lock().unwrap();
+        assert!(
+            events.iter().any(|e| e["type"] == "skill_loaded" && e["name"] == "demo-rust-skill"),
+            "skill_loaded event missing: {:?}",
+            events
+        );
+    }
+
+    // Multi-skill group > 16 KB must not be clipped at generic 16 KB terminal max_bytes
+    let grp_dir = base.join("skills").join("demo-group-skill");
+    let big_sub_dir = base.join("skills").join("demo-big-sub");
+    std::fs::create_dir_all(&grp_dir)?;
+    std::fs::create_dir_all(&big_sub_dir)?;
+    std::fs::write(
+        grp_dir.join("SKILL.md"),
+        "---\nname: demo-group-skill\nkind: group\ngroup: demo/v1\nincludes: [demo-big-sub]\ndescription: Group test\n---\n# Group Root\n",
+    )?;
+    let big_body = format!(
+        "---\nname: demo-big-sub\nkind: workflow\ngroup: demo/v1\ndescription: Large sub-skill\n---\n{}\nEND_BIG_SUBSKILL_MARKER\n",
+        "X".repeat(20_000)
+    );
+    std::fs::write(big_sub_dir.join("SKILL.md"), big_body)?;
+    let (t3, out3) = execute_tool(
+        "skill_view",
+        r#"{"name":"demo-group-skill"}"#,
+        &allowed,
+        16_000,
+        "smart",
+        &db,
+        "skill_sess",
+        false,
+        30,
+    )
+    .await;
+    assert_eq!(t3, "skill_view: demo-group-skill (+1 Sub-Skills)");
     assert!(
-        events.iter().any(|e| e["type"] == "skill_loaded" && e["name"] == "demo-rust-skill"),
-        "skill_loaded event missing: {:?}",
-        events
+        out3.contains("END_BIG_SUBSKILL_MARKER"),
+        "group skill bundle (~20 KB) must not be truncated at 16 KB terminal limit"
     );
     Ok(())
 }

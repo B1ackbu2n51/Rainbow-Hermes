@@ -1,12 +1,12 @@
 # Rainbow Hermes — Automated Security Regression Report
 
-- **Workspace Version:** `0.5.22` | **Git SHA:** `274ab00bbf8` | **Overall Status:** ✅ ALL GATES PASSED
-- **Git Commit (40-char):** `274ab00bbf82c0dbaaf6d0e3fa336bb9c932ceb6` | **Git Tree SHA:** `ea7be7dd090c4ce430608abddd4bcda155022789` | **Working Tree Dirty:** `true`
+- **Workspace Version:** `0.5.23` | **Git SHA:** `f7bdea2091f` | **Overall Status:** ✅ ALL GATES PASSED
+- **Git Commit (40-char):** `f7bdea2091f1aa67a610ac9381846a959c95663b` | **Git Tree SHA:** `13457225b3e9950eaa4b9d0ba4cf8dc4c37944a5` | **Working Tree Dirty:** `true`
 - **Toolchain:** `rustc 1.99.1 (58cf8f9c3 2026-10-13)` | `cargo 1.99.1 (5f94df478 2026-08-27)`
 
 ## 1. Unified Single-Source-of-Truth Test Counts
 
-- **Total Literal Rust Tests (`#[test]` + `#[tokio::test]`):** `5869`
+- **Total Literal Rust Tests (`#[test]` + `#[tokio::test]`):** `5870`
 - **Test-Generating Macros:** `0` (Policy: `0`)
 
 | Security Suite / Module | Literal Tests |
@@ -67,7 +67,7 @@
 
 | Crate | Literal Tests |
 |---|---:|
-| `hermes-agent` | 1060 |
+| `hermes-agent` | 1061 |
 | `hermes-auth` | 147 |
 | `hermes-cli` | 268 |
 | `hermes-desktop` | 82 |

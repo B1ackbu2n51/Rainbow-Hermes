@@ -12,9 +12,15 @@ use std::path::{Path, PathBuf};
 fn main() {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
     // crates/hermes-installer → Workspace-Root (Hermes_rust)
-    let workspace_root: PathBuf = [Path::new(&manifest_dir), Path::new(".."), Path::new("..")]
-        .iter()
-        .collect();
+    let workspace_root: PathBuf = Path::new(&manifest_dir)
+        .parent()
+        .and_then(|p| p.parent())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| {
+            [Path::new(&manifest_dir), Path::new(".."), Path::new("..")]
+                .iter()
+                .collect()
+        });
         // ── WP-9.1: Payload aus Snapshot-Verzeichnis (crates/hermes-installer/payload/) ──
     // build.ps1 syncht VOR dem Build target/<triple>/<profile>/ → payload/ (nur bei Hash-
     // Änderung). Installer UND bin/-Kopien speisen aus derselben Quelle — die eingebettete
@@ -119,7 +125,10 @@ fn main() {
                     {
                         continue;
                     }
-                    if skip_timeline && rel_norm.starts_with("skills/timeline-") {
+                    if skip_timeline
+                        && (rel_norm.starts_with("skills/timeline-")
+                            || rel_norm.starts_with("skills/tl-path-init/"))
+                    {
                         continue;
                     }
                     out.insert(rel_norm, p);

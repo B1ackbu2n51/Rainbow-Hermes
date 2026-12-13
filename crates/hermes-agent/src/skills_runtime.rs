@@ -1195,12 +1195,30 @@ pub fn select_and_preload_skills_for_turn(
         return SkillPreloadPlan::default();
     }
 
+    let mentions_v12_7 = query_tokens.contains("v12")
+        || prompt_lower.contains("12.7")
+        || prompt_lower.contains("v12-7")
+        || prompt_lower.contains("12-7")
+        || (query_tokens.contains("timeline") && query_tokens.contains("12"));
     let mentions_v13 = query_tokens.contains("v13")
         || prompt_lower.contains("13.0")
         || (query_tokens.contains("timeline") && query_tokens.contains("13"));
+    let mentions_v14 = query_tokens.contains("v14")
+        || prompt_lower.contains("14.0")
+        || (query_tokens.contains("timeline") && query_tokens.contains("14"));
     let mentions_v15 = query_tokens.contains("v15")
         || prompt_lower.contains("15.0")
         || (query_tokens.contains("timeline") && query_tokens.contains("15"));
+    let mentions_v16 = query_tokens.contains("v16")
+        || prompt_lower.contains("16.0")
+        || prompt_lower.contains("v16-net4")
+        || prompt_lower.contains("16-net4")
+        || (query_tokens.contains("timeline") && query_tokens.contains("16"));
+    let mentions_e4 = query_tokens.contains("e4")
+        || prompt_lower.contains("timeline e4")
+        || prompt_lower.contains("timeline-e4");
+    let any_tl_version_mentioned =
+        mentions_v12_7 || mentions_v13 || mentions_v14 || mentions_v15 || mentions_v16 || mentions_e4;
 
     let mut scored: Vec<SkillPreloadMatch> = Vec::new();
     for (name, desc_opt, path_opt) in active_skills {
@@ -1234,13 +1252,53 @@ pub fn select_and_preload_skills_for_turn(
             push_term(&name_lower);
         }
 
-        // 2. Versions-Schutz (V13 vs. V15 nicht kreuzweise mischen)
-        let is_v13_skill = name_lower.contains("-13") || name_lower.ends_with("13");
-        let is_v15_skill = name_lower.contains("-15") || name_lower.ends_with("15");
-        if (mentions_v13 && !mentions_v15 && is_v15_skill)
-            || (mentions_v15 && !mentions_v13 && is_v13_skill)
-        {
-            score -= 60;
+        // 2. Versions-Schutz (TimeLine V12.7 / V13 / V14 / V15 / V16-net4 / E4 nicht kreuzweise mischen)
+        if any_tl_version_mentioned {
+            let grp_lower = meta
+                .group
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            let is_tl_skill = name_lower.starts_with("timeline")
+                || name_lower.starts_with("tl-")
+                || grp_lower == "timeline"
+                || grp_lower.starts_with("timeline/");
+            let skill_ver = if !is_tl_skill {
+                None
+            } else if name_lower.contains("12-7") || grp_lower == "timeline/v12-7" {
+                Some("v12-7")
+            } else if name_lower.contains("-13") || name_lower.ends_with("13") || grp_lower == "timeline/v13" {
+                Some("v13")
+            } else if name_lower.contains("-14") || name_lower.ends_with("14") || grp_lower == "timeline/v14" {
+                Some("v14")
+            } else if name_lower.contains("-15") || name_lower.ends_with("15") || grp_lower == "timeline/v15" {
+                Some("v15")
+            } else if name_lower.contains("16-net4")
+                || name_lower.contains("-16")
+                || name_lower.ends_with("v16")
+                || grp_lower == "timeline/v16-net4"
+            {
+                Some("v16")
+            } else if name_lower == "timeline-e4"
+                || name_lower.starts_with("timeline-e4-")
+                || grp_lower == "timeline/e4"
+            {
+                Some("e4")
+            } else {
+                None
+            };
+            let matches_mentioned = match skill_ver {
+                Some("v12-7") => mentions_v12_7,
+                Some("v13") => mentions_v13,
+                Some("v14") => mentions_v14,
+                Some("v15") => mentions_v15,
+                Some("v16") => mentions_v16,
+                Some("e4") => mentions_e4,
+                _ => true,
+            };
+            if !matches_mentioned {
+                score -= 60;
+            }
         }
 
         // 3. Token-Treffer im Skill-Namen
@@ -1921,6 +1979,83 @@ mod tests {
             joined_names.iter().all(|n| n.contains("13")),
             "TimeLine13 must only select V13 skills, got: {joined_names:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn v0523_timeline_six_version_anti_mixing_guard() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hermes_skill_tl6_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mk_skill = |name: &str, body: &str| {
+            let dir = tmp.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let p = dir.join("SKILL.md");
+            std::fs::write(&p, body).unwrap();
+            (name.to_string(), extract_skill_description(body), Some(p))
+        };
+
+        let skills = vec![
+            mk_skill(
+                "timeline-12-7-coding",
+                "---\nname: timeline-12-7-coding\ndescription: \"TimeLine 12.7 Coding und Customizing.\"\nkind: workflow\ngroup: timeline/v12-7\n---\n# V12.7\n",
+            ),
+            mk_skill(
+                "timeline-14-coding",
+                "---\nname: timeline-14-coding\ndescription: \"TimeLine V14 Coding und Customizing.\"\nkind: workflow\ngroup: timeline/v14\n---\n# V14\n",
+            ),
+            mk_skill(
+                "timeline-16-net4-coding",
+                "---\nname: timeline-16-net4-coding\ndescription: \"TimeLine V16 .NET 4 Coding und Customizing.\"\nkind: workflow\ngroup: timeline/v16-net4\n---\n# V16\n",
+            ),
+            mk_skill(
+                "timeline-e4-custom",
+                "---\nname: timeline-e4-custom\ndescription: \"TimeLine E4 Customizing und Workflows.\"\nkind: workflow\ngroup: timeline/e4\n---\n# E4\n",
+            ),
+        ];
+        let empty = std::collections::HashSet::new();
+
+        let p14 = select_and_preload_skills_for_turn(
+            "Bitte TimeLine V14 Coding Customizing anpassen",
+            None,
+            &skills,
+            &empty,
+            2,
+        );
+        let n14: Vec<&str> = p14.preloaded.iter().map(|(m, _)| m.name.as_str()).collect();
+        assert_eq!(n14, vec!["timeline-14-coding"]);
+
+        let p16 = select_and_preload_skills_for_turn(
+            "TimeLine V16-net4 Coding anpassen",
+            None,
+            &skills,
+            &empty,
+            2,
+        );
+        let n16: Vec<&str> = p16.preloaded.iter().map(|(m, _)| m.name.as_str()).collect();
+        assert_eq!(n16, vec!["timeline-16-net4-coding"]);
+
+        let pe4 = select_and_preload_skills_for_turn(
+            "TimeLine E4 Customizing Workflow pruefen",
+            None,
+            &skills,
+            &empty,
+            2,
+        );
+        let ne4: Vec<&str> = pe4.preloaded.iter().map(|(m, _)| m.name.as_str()).collect();
+        assert_eq!(ne4, vec!["timeline-e4-custom"]);
+
+        let p12 = select_and_preload_skills_for_turn(
+            "TimeLine 12.7 Coding Customizing pruefen",
+            None,
+            &skills,
+            &empty,
+            2,
+        );
+        let n12: Vec<&str> = p12.preloaded.iter().map(|(m, _)| m.name.as_str()).collect();
+        assert_eq!(n12, vec!["timeline-12-7-coding"]);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

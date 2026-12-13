@@ -124,7 +124,8 @@ EOF
             fi
         fi
     else
-        rm -rf "$stage_dir/usr/share/rusty-hermes/default-state/skills"/timeline-*
+        rm -rf "$stage_dir/usr/share/rusty-hermes/default-state/skills"/timeline-* \
+               "$stage_dir/usr/share/rusty-hermes/default-state/skills"/tl-path-init
     fi
     find "$stage_dir/usr/share/rusty-hermes/default-state" -type f \
         \( -iname 'memory.md' -o -iname 'user.md' -o -iname 'memory_archive.md' -o -iname 'folder_memory.md' \) \

@@ -2951,7 +2951,15 @@ async fn execute_tool_guarded_inner(
                 } else {
                     format!("skill_view: {} (+{} Sub-Skills)", bundle.root_name, sub_names.len())
                 };
-                (label, ToolExecutor::clip_tool_output(&formatted, max_bytes))
+                // Skills & Multi-Skill-Gruppen (z. B. `timeline-v13` + `timeline-13-coding` ≈ 20 KB)
+                // nicht am generischen 16-KB-Terminal-Limit abschneiden (`resolve_skill_bundle_with_includes`
+                // deckelt bereits hart bei 256 KiB).
+                let skill_clip_cap = if sub_names.is_empty() {
+                    max_bytes.max(32_768)
+                } else {
+                    max_bytes.max(65_536)
+                };
+                (label, ToolExecutor::clip_tool_output(&formatted, skill_clip_cap))
             } else if let Some((skill_name, desc, None)) = active
                 .iter()
                 .find(|(n, _, _)| n.eq_ignore_ascii_case(raw_name))
