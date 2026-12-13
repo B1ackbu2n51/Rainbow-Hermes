@@ -811,9 +811,12 @@ pub async fn session_chat_stream_handler(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    if let Some(ref m) = req_model {
-        let _ = state.db.set_config("model", m);
-        let _ = state.db.set_config("model.default", m);
+    if let Some(ref m) = req_model
+        && let Err(e) = state
+            .db
+            .set_configs_atomic(&[("model", m.as_str()), ("model.default", m.as_str())])
+    {
+        tracing::warn!("chat_stream: Konnte Modell-Wechsel '{m}' nicht persistieren: {e}");
     }
     crate::GatewayServer::ensure_chat_session_visible(&state, &id, &title_seed, req_model.as_deref());
     state.turn_gate.acquire_session(&id).await;

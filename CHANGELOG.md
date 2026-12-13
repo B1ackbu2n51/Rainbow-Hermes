@@ -3,6 +3,24 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.5.22] - 2026-12-13
+
+### Fixed & Hardened (Windows `.cmd`/`.bat`-Härtung `F-2`, atomare Workspace-Persistenz `F-3`, HTTP-Timeouts `F-10`, Prompt-Guard-/RPC-Konsistenz `F-1`/`F-13` & Doku-/Konfig-Bereinigung `G-2`–`G-4` — 2-Runden-Audit `PASS`)
+- **Windows-`.cmd`/`.bat`-Spawn-Härtung gegen `cmd.exe`-Metazeichen-Injection / CVE-2024-24576 (`crates/hermes-tools/src/sandbox.rs`):**
+  - Gemeinsamer Fail-Closed-Helper `prepare_windows_launch` über alle drei öffentlichen `win_restricted_token`-Spawner (`spawn_in_job_suspended`, `run_with_restricted_token`, `spawn_piped_restricted_process`): blockiert leere Programmnamen und eingebettete NUL-Bytes (`demo.cmd\0.exe`, `ok\0hidden`) vor der Zielauflösung, normalisiert Trailing-Dots/Spaces (`.cmd.`) und strippt `\\?\`-Verbatim-Präfixe.
+  - `build_windows_batch_command_line` lehnt gefährliche `cmd.exe`-Metazeichen (`\0`, `\r`, `\n`, `"`, `&`, `|`, `<`, `>`, `^`, `%`, `!`) fail-closed ab, quotiert alle Batch-Argumente sicher in `cmd.exe /d /s /c "..."` (inkl. Leerzeichen, `(x86)`, `@scope/pkg`, Trailing-`\`) und pinnt `lpApplicationName` fail-closed über Win32 `GetSystemDirectoryW` auf `<System32>\cmd.exe`.
+  - Neuer Live-Regressionstest `f2_windows_batch_spawn_blocks_cmd_metacharacter_injection_and_preserves_safe_args`.
+- **Atomare Persistenz & Ende stiller `set_config`-Fehler (`crates/hermes-gateway/src/{gateway_server/{files_terminal_api.rs, system_api.rs}, api_parity.rs, artifacts.rs, rpc/dispatch.rs}`):**
+  - `cwd_set_handler` und `workspaces_update_handler` (`remove`, `set`, `set_primary`, `set_always_mount`) nutzen konsistente `db_cur`-Snapshots, speichern `terminal.cwd` / `terminal.workspace_dirs` und bereinigte `terminal.sandbox_writable_dirs` atomar via `set_configs_atomic`, loggen Fehler per `tracing::warn!` und liefern sauber `ok: false`. Neuer Unit-Test `f3_workspaces_update_and_cwd_set_persist_and_prune_writable_dirs_atomically`.
+  - Stille `let _ = db.set_config(...)`-Stellen in `api_parity.rs` (Modell-Wechsel atomar), `artifacts.rs` (`save_registered_paths` & `save_dismissed_set`), `system_api.rs` und `rpc/dispatch.rs` auf explizites Fehler-Logging umgestellt.
+- **HTTP-Timeouts, Fail-Closed-Konsistenz & Broadcast-Diagnostik (`crates/hermes-tools/src/lib.rs`, `crates/hermes-gateway/src/{oauth_api.rs, rpc/hub.rs}`, `crates/hermes-agent/src/turn_loop.rs`):**
+  - `shared_http_client()` erhält `.timeout(120s)` als Standard-Fallback; alle 5 ausgehenden HTTP-Aufrufe in `oauth_api.rs` erhalten explizite `15s`/`30s`-Timeouts.
+  - `turn_loop.rs` nutzt auf beiden Prompt-Guard-Fehlerpfaden einheitlich `prompt_guard_cfg.effective_fail_closed()`; `rpc/hub.rs` protokolliert `RecvError::Lagged(skipped)` via `tracing::warn!`.
+- **Konfig-Vorlage & Doku-Konsistenz (`config.example.yaml`, `AGENTS.md`, `README.md`, `reports/verification/security-regression-latest.{json,md}`):**
+  - Tote Upstream-Keys aus `config.example.yaml` bereinigt und SQLite-State-Pfad korrigiert (`agent.max_turns: 3000` bewusst beibehalten).
+  - `AGENTS.md` (`11,702 / 12,000` Zeichen) und `README.md` einheitlich auf `28` JS-Module und `5,869` literale Rust-Tests synchronisiert.
+- **Unabhängiges 2-Runden-Adversarial-Audit (`VERDICT: PASS` — 0 Critical / 0 High / 0 Medium / 0 Low):** Alle Funde aus Runde 1 (`HIGH-1` Sibling-Spawner, `MEDIUM-2` NUL-Trunkierung, `MEDIUM-3` `GetSystemDirectoryW` Fail-Closed, `MEDIUM-4` `save_dismissed_set`, `LOW-5`/`LOW-7`) vollständig behoben und verifiziert.
+
 ## [0.5.21] - 2026-12-13
 
 ### Added & Hardened (Verschachtelbare Skill-Gruppen, schmale persistente Chatbar, Screenrecord → Skill-Lernen, bidirektionale Langflow-Bridge & harter Memory-Ausschluss — 4-Runden-Audit `PASS`)

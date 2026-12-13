@@ -748,6 +748,7 @@ async fn post_form_json(
 ) -> Result<Value, ApiError> {
     let resp = client
         .post(url)
+        .timeout(Duration::from_secs(30))
         .form(&form)
         .header("Accept", "application/json")
         .send()
@@ -777,6 +778,7 @@ async fn post_json_body(
 ) -> Result<(u16, Value), ApiError> {
     let resp = client
         .post(url)
+        .timeout(Duration::from_secs(30))
         .json(payload)
         .header("Accept", "application/json")
         .send()
@@ -980,6 +982,7 @@ async fn start_device_request(
             let mut token_url = format!("{issuer}/oauth2/token");
             if let Ok(resp) = client
                 .get(format!("{issuer}/.well-known/openid-configuration"))
+                .timeout(Duration::from_secs(15))
                 .send()
                 .await
                 && let Ok(body) = resp.json::<Value>().await
@@ -1077,6 +1080,7 @@ async fn poll_device_token_generic(
         tokio::time::sleep(Duration::from_secs_f64(interval as f64)).await;
         match client
             .post(&token_url)
+            .timeout(Duration::from_secs(30))
             .form(&form)
             .header("Accept", "application/json")
             .send()
@@ -1635,6 +1639,7 @@ pub async fn submit_oauth_code(
     });
     let resp = match client
         .post(&token_url)
+        .timeout(Duration::from_secs(30))
         .json(&payload)
         .header("Accept", "application/json")
         .send()

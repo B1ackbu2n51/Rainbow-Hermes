@@ -698,9 +698,13 @@ impl GatewayServer {
         let trimmed_val = req.value.trim();
         if !trimmed_val.is_empty() {
             if req.key == "model" {
-                let _ = state.db.set_config("model.default", trimmed_val);
-            } else if req.key == "model.default" {
-                let _ = state.db.set_config("model", trimmed_val);
+                if let Err(e) = state.db.set_config("model.default", trimmed_val) {
+                    tracing::warn!("config_set: Konnte model.default-Spiegelung nicht speichern: {e}");
+                }
+            } else if req.key == "model.default"
+                && let Err(e) = state.db.set_config("model", trimmed_val)
+            {
+                tracing::warn!("config_set: Konnte model-Spiegelung nicht speichern: {e}");
             }
         }
         // Phase 2: Live-Sync-Event für Statusbar, Einstellungen, Toolsets & Command Center

@@ -3854,6 +3854,7 @@ pub mod win_restricted_token {
         ) -> i32;
         fn SetHandleInformation(h_object: isize, dw_mask: u32, dw_flags: u32) -> i32;
         fn GetStdHandle(n_std_handle: u32) -> isize;
+        fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
         fn CreateFileW(
             lp_file_name: *const u16,
             dw_desired_access: u32,
@@ -4082,7 +4083,8 @@ pub mod win_restricted_token {
         // Stdin-Schreibende vor dem Start schließen → Kindprozess liest sofort EOF statt zu blockieren.
         drop(stdin_write);
 
-        let mut cmd_wide = build_windows_command_line(program, args);
+        let (app_wide, mut cmd_wide) = prepare_windows_launch(program, args)?;
+        let app_ptr = app_wide.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
         let env_block = build_sanitized_env_block_with_overrides(env_overrides);
         let cwd_wide: Option<Vec<u16>> = working_dir.map(|p| {
             let clean = super::strip_verbatim_prefix(p);
@@ -4104,7 +4106,7 @@ pub mod win_restricted_token {
         let ok = unsafe {
             CreateProcessAsUserW(
                 token_guard.raw(),
-                std::ptr::null(),
+                app_ptr,
                 cmd_wide.as_mut_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),
@@ -4302,7 +4304,8 @@ pub mod win_restricted_token {
             unsafe { GetStdHandle(STD_ERROR_HANDLE_ID) }
         };
 
-        let mut cmd_wide = build_windows_command_line(program, args);
+        let (app_wide, mut cmd_wide) = prepare_windows_launch(program, args)?;
+        let app_ptr = app_wide.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
         let env_block = build_sanitized_env_block_with_overrides(env_overrides);
         let cwd_wide: Option<Vec<u16>> = working_dir.map(|p| {
             let clean = super::strip_verbatim_prefix(p);
@@ -4324,7 +4327,7 @@ pub mod win_restricted_token {
         let ok = unsafe {
             CreateProcessAsUserW(
                 token_guard.raw(),
-                std::ptr::null(),
+                app_ptr,
                 cmd_wide.as_mut_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),
@@ -4443,44 +4446,186 @@ pub mod win_restricted_token {
         }
     }
 
-    /// Löst `.cmd`/`.bat`-Programme (z. B. `npx.cmd`) für `CreateProcessW` sauber über `cmd.exe /d /c` auf,
+    /// Resolves `<System32>\cmd.exe` via Win32 `GetSystemDirectoryW` (fallback `SystemRoot`/`WINDIR`)
+    /// and fails closed if `cmd.exe` cannot be pinned to an absolute system path (no CWD hijack).
+    fn resolve_system_cmd_exe() -> std::io::Result<String> {
+        let mut buf = vec![0u16; 512];
+        let mut len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if len >= buf.len() {
+            buf.resize(len + 1, 0);
+            len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        }
+        if len > 0 && len < buf.len() {
+            let sys_dir = String::from_utf16_lossy(&buf[..len]);
+            let cand = std::path::PathBuf::from(sys_dir).join("cmd.exe");
+            if cand.is_file() {
+                return Ok(cand.to_string_lossy().to_string());
+            }
+        }
+        for var in ["SystemRoot", "WINDIR"] {
+            if let Some(root) = std::env::var_os(var) {
+                let cand = std::path::PathBuf::from(root)
+                    .join("System32")
+                    .join("cmd.exe");
+                if cand.is_file() {
+                    return Ok(cand.to_string_lossy().to_string());
+                }
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "Fail-Closed (F-2): System32\\cmd.exe konnte nicht sicher aufgelöst werden.",
+        ))
+    }
+
+    /// Audit F-2 (CVE-2024-24576 / BatBadBut defense): Rejects characters that cannot be safely
+    /// isolated from `cmd.exe /d /s /c` and inner `.cmd`/`.bat` `%1`/`%*` expansion.
+    fn validate_windows_batch_token(label: &str, value: &str) -> std::io::Result<()> {
+        if let Some(bad) = value.chars().find(|c| {
+            matches!(
+                c,
+                '\0' | '\r' | '\n' | '"' | '&' | '|' | '<' | '>' | '^' | '%' | '!'
+            )
+        }) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Fail-Closed (F-2): Unsicheres cmd.exe-Metazeichen ({bad:?}) im Windows-Batch-{label} blockiert."
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Always double-quotes an already-validated `.cmd`/`.bat` token so spaces, parentheses
+    /// (e.g. `C:\Program Files (x86)\...`), `;`, `,`, and `=` remain literal in `cmd.exe`,
+    /// while doubling trailing backslashes for downstream `CommandLineToArgvW` consumers.
+    fn quote_windows_batch_arg(arg: &str) -> String {
+        let mut out = String::with_capacity(arg.len() + 4);
+        out.push('"');
+        let trailing_bs = arg.chars().rev().take_while(|&c| c == '\\').count();
+        out.push_str(arg);
+        for _ in 0..trailing_bs {
+            out.push('\\');
+        }
+        out.push('"');
+        out
+    }
+
+    /// Builds a hardened UTF-16 `cmd.exe /d /s /c "<quoted_batch> <quoted_args...>"` command line
+    /// together with the fail-closed pinned `<System32>\cmd.exe` application path.
+    pub fn build_windows_batch_command_line(
+        batch_path: &str,
+        args: &[String],
+    ) -> std::io::Result<(Vec<u16>, Vec<u16>)> {
+        // Audit F-2 / LOW-5: Strip `\\?\` verbatim prefix (which cmd.exe rejects) and reject empty paths.
+        let clean_batch = super::strip_verbatim_prefix(std::path::Path::new(batch_path));
+        if clean_batch.trim().is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Fail-Closed (F-2): Leerer Windows-Batch-Programmpfad blockiert.",
+            ));
+        }
+        validate_windows_batch_token("Programmpfad", &clean_batch)?;
+        for arg in args {
+            validate_windows_batch_token("Argument", arg)?;
+        }
+        let cmd_exe = resolve_system_cmd_exe()?;
+        let mut inner = Vec::with_capacity(args.len() + 1);
+        inner.push(quote_windows_batch_arg(&clean_batch));
+        for arg in args {
+            inner.push(quote_windows_batch_arg(arg));
+        }
+        let full = format!(
+            "{} /d /s /c \"{}\"",
+            quote_windows_arg(&cmd_exe),
+            inner.join(" ")
+        );
+        let app_wide = cmd_exe
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let cmd_wide = full
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        Ok((app_wide, cmd_wide))
+    }
+
+    /// Unified fail-closed launch preparer shared across ALL `win_restricted_token` spawners:
+    /// blocks embedded NUL bytes (preventing `demo.cmd\0.exe` truncation bypasses) and empty
+    /// program strings, then routes `.cmd`/`.bat` launches through `build_windows_batch_command_line`.
+    fn prepare_windows_launch(
+        program: &str,
+        args: &[String],
+    ) -> std::io::Result<(Option<Vec<u16>>, Vec<u16>)> {
+        if program.trim().is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Fail-Closed (F-2): Leerer Programmname blockiert.",
+            ));
+        }
+        if program.contains('\0') {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Fail-Closed (F-2): NUL-Byte im Programmnamen blockiert.",
+            ));
+        }
+        if args.iter().any(|a| a.contains('\0')) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Fail-Closed (F-2): NUL-Byte im Prozessargument blockiert.",
+            ));
+        }
+        match resolve_windows_program_and_args(program, args) {
+            ResolvedWindowsLaunch::Direct(prog, direct_args) => {
+                Ok((None, build_windows_command_line(&prog, &direct_args)))
+            }
+            ResolvedWindowsLaunch::Batch(batch_path, batch_args) => {
+                let (app, cmd) = build_windows_batch_command_line(&batch_path, &batch_args)?;
+                Ok((Some(app), cmd))
+            }
+        }
+    }
+
+    enum ResolvedWindowsLaunch {
+        Direct(String, Vec<String>),
+        Batch(String, Vec<String>),
+    }
+
+    /// Löst `.cmd`/`.bat`-Programme (z. B. `npx.cmd`) für `CreateProcessW` gehärtet auf,
     /// während echte `.exe`/`.com`-Binaries direkt ohne Shell-Zwischenschicht gestartet werden.
-    fn resolve_windows_program_and_args(program: &str, args: &[String]) -> (String, Vec<String>) {
-        let lower = program.to_ascii_lowercase();
-        let is_batch_explicit = lower.ends_with(".cmd") || lower.ends_with(".bat");
+    fn resolve_windows_program_and_args(program: &str, args: &[String]) -> ResolvedWindowsLaunch {
+        let normalized_tail = program.trim_end_matches([' ', '.']).to_ascii_lowercase();
+        let is_batch_explicit =
+            normalized_tail.ends_with(".cmd") || normalized_tail.ends_with(".bat");
         if is_batch_explicit {
-            let mut wrapped = Vec::with_capacity(args.len() + 3);
-            wrapped.push("/d".to_string());
-            wrapped.push("/c".to_string());
-            wrapped.push(program.to_string());
-            wrapped.extend(args.iter().cloned());
-            return ("cmd.exe".to_string(), wrapped);
+            return ResolvedWindowsLaunch::Batch(program.to_string(), args.to_vec());
         }
         // Bare command without extension: check PATH in .exe/.com before .cmd/.bat order.
-        if !program.contains(['\\', '/']) && std::path::Path::new(program).extension().is_none()
+        if !program.contains(['\\', '/'])
+            && std::path::Path::new(program).extension().is_none()
             && let Some(path_var) = std::env::var_os("PATH")
         {
             for dir in std::env::split_paths(&path_var) {
                 for ext in [".exe", ".com"] {
                     let cand = dir.join(format!("{program}{ext}"));
                     if cand.is_file() {
-                        return (program.to_string(), args.to_vec());
+                        return ResolvedWindowsLaunch::Direct(program.to_string(), args.to_vec());
                     }
                 }
                 for ext in [".cmd", ".bat"] {
                     let cand = dir.join(format!("{program}{ext}"));
                     if cand.is_file() {
-                        let mut wrapped = Vec::with_capacity(args.len() + 3);
-                        wrapped.push("/d".to_string());
-                        wrapped.push("/c".to_string());
-                        wrapped.push(cand.to_string_lossy().to_string());
-                        wrapped.extend(args.iter().cloned());
-                        return ("cmd.exe".to_string(), wrapped);
+                        return ResolvedWindowsLaunch::Batch(
+                            cand.to_string_lossy().to_string(),
+                            args.to_vec(),
+                        );
                     }
                 }
             }
         }
-        (program.to_string(), args.to_vec())
+        ResolvedWindowsLaunch::Direct(program.to_string(), args.to_vec())
     }
 
     fn open_inheritable_nul_write() -> std::io::Result<OwnedTokenHandle> {
@@ -4565,8 +4710,8 @@ pub mod win_restricted_token {
             StderrMode::Inherit => (None, None, unsafe { GetStdHandle(STD_ERROR_HANDLE_ID) }),
         };
 
-        let (resolved_prog, resolved_args) = resolve_windows_program_and_args(program, args);
-        let mut cmd_wide = build_windows_command_line(&resolved_prog, &resolved_args);
+        let (app_wide, mut cmd_wide) = prepare_windows_launch(program, args)?;
+        let app_ptr = app_wide.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
         let env_block = build_sanitized_env_block_with_overrides(env_overrides);
         let cwd_wide: Option<Vec<u16>> = working_dir.map(|p| {
             let clean = super::strip_verbatim_prefix(p);
@@ -4587,7 +4732,7 @@ pub mod win_restricted_token {
             unsafe {
                 CreateProcessAsUserW(
                     tok.raw(),
-                    std::ptr::null(),
+                    app_ptr,
                     cmd_wide.as_mut_ptr(),
                     std::ptr::null(),
                     std::ptr::null(),
@@ -4602,7 +4747,7 @@ pub mod win_restricted_token {
         } else {
             unsafe {
                 CreateProcessW(
-                    std::ptr::null(),
+                    app_ptr,
                     cmd_wide.as_mut_ptr(),
                     std::ptr::null(),
                     std::ptr::null(),
@@ -6664,6 +6809,139 @@ mod tests {
         assert!(out.job_assigned);
         assert_eq!(out.exit_code, 0);
         assert!(String::from_utf8_lossy(&out.stdout).contains("RH43_03_OK"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn f2_windows_batch_spawn_blocks_cmd_metacharacter_injection_and_preserves_safe_args() {
+        // 1. Builder rejects all dangerous cmd.exe metacharacters & breakouts fail-closed
+        for bad in [
+            "foo&calc.exe",
+            "foo|whoami",
+            "foo^&echo pwn",
+            "foo>out.txt",
+            "foo<in.txt",
+            "foo\"&calc.exe",
+            "%USERNAME%",
+            "!PATH!",
+            "line1\nline2",
+            "line1\rline2",
+            "nul\0byte",
+        ] {
+            let err = win_restricted_token::build_windows_batch_command_line(
+                r"C:\tools\demo.cmd",
+                &[bad.to_string()],
+            )
+            .expect_err(&format!("expected batch arg {bad:?} to be rejected"));
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+        assert!(
+            win_restricted_token::build_windows_batch_command_line(
+                r"C:\tools\bad&name.cmd",
+                &["ok".to_string()],
+            )
+            .is_err(),
+            "batch path with metacharacter must fail closed"
+        );
+
+        // 2. Builder safely quotes spaces, (x86), scoped npm names, trailing backslashes & strips `\\?\`
+        assert_eq!(
+            win_restricted_token::build_windows_batch_command_line("   ", &[])
+                .expect_err("empty batch path must fail closed")
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        let (app_w, cmd_w) = win_restricted_token::build_windows_batch_command_line(
+            r"\\?\C:\Program Files (x86)\nodejs\npx.cmd",
+            &[
+                "-y".to_string(),
+                "@modelcontextprotocol/server-filesystem".to_string(),
+                r"C:\Program Files (x86)\My Workspace\".to_string(),
+            ],
+        )
+        .expect("safe batch invocation must build");
+        let app = String::from_utf16_lossy(&app_w[..app_w.len() - 1]);
+        let cmd = String::from_utf16_lossy(&cmd_w[..cmd_w.len() - 1]);
+        assert!(app.to_ascii_lowercase().ends_with("cmd.exe"));
+        assert!(!cmd.contains(r"\\?\"), "verbatim prefix must be stripped before cmd.exe: {cmd}");
+        assert!(cmd.contains(" /d /s /c \""));
+        assert!(cmd.contains(r#""C:\Program Files (x86)\My Workspace\\""#));
+
+        // 3. End-to-end execution of a real .cmd script with spaces in its path
+        let dir = std::env::temp_dir().join(format!(
+            "hermes f2 batch {}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("echo args.cmd");
+        std::fs::write(&script, "@echo off\r\necho ARG1=%~1 ARG2=%~2\r\n").unwrap();
+        let sentinel = dir.join("pwned.txt");
+        let limits = SandboxLimits {
+            max_processes: Some(16),
+            max_memory_mb: Some(512),
+            sandbox_mode: Some("project".to_string()),
+            ..Default::default()
+        };
+
+        let ok_out = win_restricted_token::run_in_job_suspended(
+            &script.to_string_lossy(),
+            &[
+                "hello world".to_string(),
+                r"C:\Program Files (x86)\Demo".to_string(),
+            ],
+            Some(&dir),
+            &[],
+            &limits,
+            std::time::Duration::from_secs(10),
+            65536,
+        )
+        .expect("safe .cmd execution must succeed");
+        assert_eq!(ok_out.exit_code, 0);
+        let stdout = String::from_utf8_lossy(&ok_out.stdout);
+        assert!(
+            stdout.contains("ARG1=hello world") && stdout.contains(r"ARG2=C:\Program Files (x86)\Demo"),
+            "unexpected .cmd stdout: {stdout:?}"
+        );
+
+        // 4. Live injection attempts (trailing-dot `.cmd.`, NUL truncation `demo.cmd\0.exe`, and sibling
+        //    spawner `run_with_restricted_token`) ALL fail closed before spawn
+        let mut script_with_dot = script.to_string_lossy().to_string();
+        script_with_dot.push('.');
+        let script_with_nul = format!("{}\0.exe", script.to_string_lossy());
+        for (prog, payload) in [
+            (script.to_string_lossy().to_string(), format!("ok&echo PWN>{}", sentinel.display())),
+            (script.to_string_lossy().to_string(), "ok\"&echo F2_PWNED".to_string()),
+            (script_with_dot, "ok&echo F2_PWNED".to_string()),
+            (script_with_nul, "ok".to_string()),
+            ("cmd.exe".to_string(), "ok\0hidden".to_string()),
+        ] {
+            let res = win_restricted_token::run_in_job_suspended(
+                &prog,
+                std::slice::from_ref(&payload),
+                Some(&dir),
+                &[],
+                &limits,
+                std::time::Duration::from_secs(10),
+                65536,
+            );
+            assert!(res.is_err(), "run_in_job_suspended must reject {prog:?}/{payload:?}");
+            assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+
+            let res_rt = win_restricted_token::run_with_restricted_token(
+                &prog,
+                &[payload],
+                Some(&dir),
+                &[],
+                &limits,
+                false,
+                std::time::Duration::from_secs(10),
+                65536,
+            );
+            assert!(res_rt.is_err(), "run_with_restricted_token must reject {prog:?}");
+            assert_eq!(res_rt.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        }
+        assert!(!sentinel.exists(), "redirection injection must never create sentinel file");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(target_os = "linux")]

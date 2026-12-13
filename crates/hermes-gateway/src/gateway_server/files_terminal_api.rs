@@ -533,7 +533,8 @@ impl GatewayServer {
         State(state): State<AppState>,
         Json(req): Json<SetCwdRequest>,
     ) -> Json<serde_json::Value> {
-        let configs = state.db.get_all_configs().unwrap_or_default();
+        let db_cur = state.db.current();
+        let configs = db_cur.get_all_configs().unwrap_or_default();
         let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
         let canon = match Self::validate_workspace_dir_candidate(&guardrails, &req.cwd) {
             Ok(c) => c,
@@ -548,15 +549,18 @@ impl GatewayServer {
         // v0.5.8 (V-01): Niemals prozessglobales `std::env::set_current_dir` auf der Multi-Thread-
         // Tokio-Runtime aufrufen — das globale Standard-Arbeitsverzeichnis wird race-frei in StateDb
         // persistiert und explizit an Tool-/Dateihandler weitergereicht.
-        if let Err(e) = state.db.set_config("terminal.cwd", &canon) {
-            return Json(json!({
-                "ok": false,
-                "error": format!("Konnte Arbeitsverzeichnis nicht speichern: {}", e)
-            }));
+        // Audit Round-2 NEW-L2 + F-3: Verwaiste `terminal.sandbox_writable_dirs`-Einträge atomar
+        // zusammen mit `terminal.cwd` bereinigen und Persistenzfehler niemals still verschlucken.
+        let extra_dirs: Vec<String> = configs
+            .get("terminal.workspace_dirs")
+            .map(|raw| hermes_tools::guardrails::parse_workspace_dirs(raw))
+            .unwrap_or_default();
+        let mut all_dirs = vec![canon.clone()];
+        for d in &extra_dirs {
+            if !all_dirs.iter().any(|e| e.eq_ignore_ascii_case(d)) {
+                all_dirs.push(d.clone());
+            }
         }
-        // Audit Round-2 NEW-L2: Verwaiste `terminal.sandbox_writable_dirs`-Einträge bereinigen,
-        // sobald das primäre Arbeitsverzeichnis gewechselt wurde.
-        let (_, extra_dirs, all_dirs) = Self::effective_global_cwd_and_extras(&state);
         let allowed_norms: Vec<String> = all_dirs
             .iter()
             .map(|d| {
@@ -569,9 +573,21 @@ impl GatewayServer {
                 hermes_tools::GuardrailConfig::canonical_or_normalized(w).to_ascii_lowercase();
             allowed_norms.iter().any(|a| a == &wn)
         });
-        if pruned_writable.len() != guardrails.sandbox_writable_dirs.len() {
+        let persist_res = if pruned_writable.len() != guardrails.sandbox_writable_dirs.len() {
             let ser_w = serde_json::to_string(&pruned_writable).unwrap_or_else(|_| "[]".to_string());
-            let _ = state.db.set_config("terminal.sandbox_writable_dirs", &ser_w);
+            db_cur.set_configs_atomic(&[
+                ("terminal.cwd", canon.as_str()),
+                ("terminal.sandbox_writable_dirs", ser_w.as_str()),
+            ])
+        } else {
+            db_cur.set_config("terminal.cwd", &canon)
+        };
+        if let Err(e) = persist_res {
+            tracing::warn!("cwd_set: Konnte Arbeitsverzeichnis/Sandbox-Schreibrechte nicht speichern: {e}");
+            return Json(json!({
+                "ok": false,
+                "error": format!("Konnte Arbeitsverzeichnis nicht speichern: {}", e)
+            }));
         }
         Self::record_workspace_audit(
             &state,
@@ -630,6 +646,7 @@ impl GatewayServer {
         let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
         let (_, mut extra_dirs, _) = Self::effective_global_cwd_and_extras(&state);
         let mut writable_dirs = guardrails.sandbox_writable_dirs.clone();
+        let mut writable_dirs_dirty = false;
         let action = req.action.trim().to_ascii_lowercase();
 
         match action.as_str() {
@@ -669,8 +686,7 @@ impl GatewayServer {
                     hermes_tools::GuardrailConfig::normalize_path(d).to_ascii_lowercase()
                         != target_norm
                 });
-                let ser_w = serde_json::to_string(&writable_dirs).unwrap_or_else(|_| "[]".to_string());
-                let _ = db_cur.set_config("terminal.sandbox_writable_dirs", &ser_w);
+                writable_dirs_dirty = true;
             }
             "set" => {
                 let list = req.paths.unwrap_or_default();
@@ -699,8 +715,7 @@ impl GatewayServer {
                         .to_ascii_lowercase();
                     allowed_norms.iter().any(|a| a == &wn)
                 });
-                let ser_w = serde_json::to_string(&writable_dirs).unwrap_or_else(|_| "[]".to_string());
-                let _ = db_cur.set_config("terminal.sandbox_writable_dirs", &ser_w);
+                writable_dirs_dirty = true;
             }
             "set_primary" => {
                 let raw = req.path.as_deref().unwrap_or("");
@@ -708,15 +723,9 @@ impl GatewayServer {
                     Ok(c) => c,
                     Err(e) => return Json(json!({ "ok": false, "error": e })),
                 };
-                // v0.5.8 (V-01): Kein prozessglobales `set_current_dir`; atomar in StateDb persistieren.
-                if let Err(e) = db_cur.set_config("terminal.cwd", &canon) {
-                    return Json(json!({
-                        "ok": false,
-                        "error": format!("Konnte Arbeitsverzeichnis nicht speichern: {e}")
-                    }));
-                }
-                // Audit Round-2 NEW-L2: Verwaiste `sandbox_writable_dirs` nach Primärwechsel bereinigen.
-                let allowed_norms: Vec<String> = std::iter::once(canon)
+                // Audit Round-2 NEW-L2 + F-3: Primärverzeichnis und bereinigte `sandbox_writable_dirs`
+                // atomar persistieren (kein prozessglobales `set_current_dir`, kein stilles Verschlucken).
+                let allowed_norms: Vec<String> = std::iter::once(canon.clone())
                     .chain(extra_dirs.iter().cloned())
                     .map(|d| {
                         hermes_tools::GuardrailConfig::canonical_or_normalized(&d)
@@ -729,7 +738,16 @@ impl GatewayServer {
                     allowed_norms.iter().any(|a| a == &wn)
                 });
                 let ser_w = serde_json::to_string(&writable_dirs).unwrap_or_else(|_| "[]".to_string());
-                let _ = db_cur.set_config("terminal.sandbox_writable_dirs", &ser_w);
+                if let Err(e) = db_cur.set_configs_atomic(&[
+                    ("terminal.cwd", canon.as_str()),
+                    ("terminal.sandbox_writable_dirs", ser_w.as_str()),
+                ]) {
+                    tracing::warn!("workspaces set_primary: Persistenz fehlgeschlagen: {e}");
+                    return Json(json!({
+                        "ok": false,
+                        "error": format!("Konnte Arbeitsverzeichnis nicht speichern: {e}")
+                    }));
+                }
             }
             "set_writable" => {
                 let raw = req.path.as_deref().unwrap_or("");
@@ -767,6 +785,7 @@ impl GatewayServer {
                 }
                 let ser_w = serde_json::to_string(&writable_dirs).unwrap_or_else(|_| "[]".to_string());
                 if let Err(e) = db_cur.set_config("terminal.sandbox_writable_dirs", &ser_w) {
+                    tracing::warn!("workspaces set_writable: Persistenz fehlgeschlagen: {e}");
                     return Json(json!({
                         "ok": false,
                         "error": format!("Konnte Sandbox-Schreibrechte nicht speichern: {e}")
@@ -778,11 +797,25 @@ impl GatewayServer {
                     req.mode.as_deref().unwrap_or("off"),
                 );
                 if mode == "off" {
-                    let _ = db_cur.set_config("terminal.sandbox_always_mount_mode", "off");
-                    if let Some(p) = req.path.as_deref().map(str::trim)
-                        && p.is_empty()
-                    {
-                        let _ = db_cur.set_config("terminal.sandbox_always_mount_dir", "");
+                    let clear_dir = req
+                        .path
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(str::is_empty);
+                    let off_res = if clear_dir {
+                        db_cur.set_configs_atomic(&[
+                            ("terminal.sandbox_always_mount_mode", "off"),
+                            ("terminal.sandbox_always_mount_dir", ""),
+                        ])
+                    } else {
+                        db_cur.set_config("terminal.sandbox_always_mount_mode", "off")
+                    };
+                    if let Err(e) = off_res {
+                        tracing::warn!("workspaces set_always_mount(off): Persistenz fehlgeschlagen: {e}");
+                        return Json(json!({
+                            "ok": false,
+                            "error": format!("Konnte Immer-Mount nicht deaktivieren: {e}")
+                        }));
                     }
                 } else {
                     let raw = req
@@ -815,6 +848,7 @@ impl GatewayServer {
                         ("terminal.sandbox_always_mount_dir", canon.as_str()),
                         ("terminal.sandbox_always_mount_mode", mode),
                     ]) {
+                        tracing::warn!("workspaces set_always_mount({mode}): Persistenz fehlgeschlagen: {e}");
                         return Json(json!({
                             "ok": false,
                             "error": format!("Konnte Immer-Mount nicht speichern: {e}")
@@ -832,7 +866,17 @@ impl GatewayServer {
 
         if matches!(action.as_str(), "add" | "remove" | "set") {
             let serialized = serde_json::to_string(&extra_dirs).unwrap_or_else(|_| "[]".to_string());
-            if let Err(e) = db_cur.set_config("terminal.workspace_dirs", &serialized) {
+            let save_res = if writable_dirs_dirty {
+                let ser_w = serde_json::to_string(&writable_dirs).unwrap_or_else(|_| "[]".to_string());
+                db_cur.set_configs_atomic(&[
+                    ("terminal.workspace_dirs", serialized.as_str()),
+                    ("terminal.sandbox_writable_dirs", ser_w.as_str()),
+                ])
+            } else {
+                db_cur.set_config("terminal.workspace_dirs", &serialized)
+            };
+            if let Err(e) = save_res {
+                tracing::warn!("workspaces_{action}: Persistenz fehlgeschlagen: {e}");
                 return Json(json!({
                     "ok": false,
                     "error": format!("Konnte Arbeitsverzeichnisse nicht speichern: {e}")
@@ -1826,4 +1870,210 @@ impl GatewayServer {
         }
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn test_state() -> AppState {
+        let db = Arc::new(hermes_state::StateDb::open_in_memory().expect("in-memory StateDb"));
+        let agent = Arc::new(hermes_agent::AgentLoop::new(db.clone()));
+        let remote_manager = Arc::new(crate::remote_support::RemoteSessionManager::new());
+        AppState::new(agent, db, remote_manager, 0)
+    }
+
+    #[tokio::test]
+    async fn f3_workspaces_update_and_cwd_set_persist_and_prune_writable_dirs_atomically() {
+        let _env_guard = crate::test_env::ENV_LOCK.lock().await;
+        let state = test_state();
+        let root = std::env::temp_dir().join(format!(
+            "hermes-f3-ws-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let dir_a = root.join("proj_a");
+        let dir_b = root.join("proj_b");
+        let dir_c = root.join("proj_c");
+        let dir_shared = root.join("shared_mount");
+        for d in [&dir_a, &dir_b, &dir_c, &dir_shared] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let a_str = dir_a.to_string_lossy().to_string();
+        let b_str = dir_b.to_string_lossy().to_string();
+        let c_str = dir_c.to_string_lossy().to_string();
+        let shared_str = dir_shared.to_string_lossy().to_string();
+
+        // 1. Set primary CWD to dir_a and add dir_b as workspace
+        let Json(r1) = GatewayServer::cwd_set_handler(
+            State(state.clone()),
+            Json(SetCwdRequest { cwd: a_str.clone() }),
+        )
+        .await;
+        assert_eq!(r1["ok"], true, "cwd_set failed: {r1}");
+
+        let Json(r2) = GatewayServer::workspaces_update_handler(
+            State(state.clone()),
+            Json(WorkspacesUpdateRequest {
+                action: "add".into(),
+                path: Some(b_str.clone()),
+                paths: None,
+                writable: None,
+                mode: None,
+            }),
+        )
+        .await;
+        assert_eq!(r2["ok"], true, "workspace add failed: {r2}");
+
+        // 2. set_writable allows configured dir_b, rejects unconfigured dir_c
+        let Json(r_ok_rw) = GatewayServer::workspaces_update_handler(
+            State(state.clone()),
+            Json(WorkspacesUpdateRequest {
+                action: "set_writable".into(),
+                path: Some(b_str.clone()),
+                paths: None,
+                writable: Some(true),
+                mode: None,
+            }),
+        )
+        .await;
+        assert_eq!(r_ok_rw["ok"], true);
+        assert_eq!(r_ok_rw["writable_dirs"].as_array().unwrap().len(), 1);
+
+        let Json(r_bad_rw) = GatewayServer::workspaces_update_handler(
+            State(state.clone()),
+            Json(WorkspacesUpdateRequest {
+                action: "set_writable".into(),
+                path: Some(c_str.clone()),
+                paths: None,
+                writable: Some(true),
+                mode: None,
+            }),
+        )
+        .await;
+        assert_eq!(r_bad_rw["ok"], false, "unconfigured dir must be rejected for set_writable");
+
+        // 3. Removing dir_b atomically prunes it from terminal.sandbox_writable_dirs
+        let Json(r_rem) = GatewayServer::workspaces_update_handler(
+            State(state.clone()),
+            Json(WorkspacesUpdateRequest {
+                action: "remove".into(),
+                path: Some(b_str.clone()),
+                paths: None,
+                writable: None,
+                mode: None,
+            }),
+        )
+        .await;
+        assert_eq!(r_rem["ok"], true);
+        assert!(r_rem["writable_dirs"].as_array().unwrap().is_empty());
+
+        // 4. Mark dir_a writable, then switch primary via set_primary to dir_c -> dir_a must be pruned
+        let Json(r_a_rw) = GatewayServer::workspaces_update_handler(
+            State(state.clone()),
+            Json(WorkspacesUpdateRequest {
+                action: "set_writable".into(),
+                path: Some(a_str.clone()),
+                paths: None,
+                writable: Some(true),
+                mode: None,
+            }),
+        )
+        .await;
+        assert_eq!(r_a_rw["ok"], true);
+        assert_eq!(r_a_rw["writable_dirs"].as_array().unwrap().len(), 1);
+
+        let Json(r_prim) = GatewayServer::workspaces_update_handler(
+            State(state.clone()),
+            Json(WorkspacesUpdateRequest {
+                action: "set_primary".into(),
+                path: Some(c_str.clone()),
+                paths: None,
+                writable: None,
+                mode: None,
+            }),
+        )
+        .await;
+        assert_eq!(r_prim["ok"], true);
+        assert!(
+            r_prim["writable_dirs"].as_array().unwrap().is_empty(),
+            "set_primary must atomically prune old primary from writable_dirs: {r_prim}"
+        );
+
+        // 4b. Mark dir_c writable, then switch via cwd_set_handler back to dir_a -> dir_c must be pruned atomically
+        let Json(r_c_rw) = GatewayServer::workspaces_update_handler(
+            State(state.clone()),
+            Json(WorkspacesUpdateRequest {
+                action: "set_writable".into(),
+                path: Some(c_str.clone()),
+                paths: None,
+                writable: Some(true),
+                mode: None,
+            }),
+        )
+        .await;
+        assert_eq!(r_c_rw["ok"], true);
+        assert_eq!(r_c_rw["writable_dirs"].as_array().unwrap().len(), 1);
+
+        let Json(r_cwd_prune) = GatewayServer::cwd_set_handler(
+            State(state.clone()),
+            Json(SetCwdRequest { cwd: a_str.clone() }),
+        )
+        .await;
+        assert_eq!(r_cwd_prune["ok"], true);
+        let Json(r_ws_after) = GatewayServer::workspaces_get_handler(State(state.clone())).await;
+        assert!(
+            r_ws_after["writable_dirs"].as_array().unwrap().is_empty(),
+            "cwd_set_handler must atomically prune old primary from writable_dirs: {r_ws_after}"
+        );
+
+        // 5. set_always_mount ro -> off clears cleanly
+        let Json(r_am_ro) = GatewayServer::workspaces_update_handler(
+            State(state.clone()),
+            Json(WorkspacesUpdateRequest {
+                action: "set_always_mount".into(),
+                path: Some(shared_str.clone()),
+                paths: None,
+                writable: None,
+                mode: Some("ro".into()),
+            }),
+        )
+        .await;
+        assert_eq!(r_am_ro["ok"], true);
+        assert_eq!(r_am_ro["always_mount_mode"], "ro");
+
+        let Json(r_am_off) = GatewayServer::workspaces_update_handler(
+            State(state.clone()),
+            Json(WorkspacesUpdateRequest {
+                action: "set_always_mount".into(),
+                path: Some(String::new()),
+                paths: None,
+                writable: None,
+                mode: Some("off".into()),
+            }),
+        )
+        .await;
+        assert_eq!(r_am_off["ok"], true);
+        assert_eq!(r_am_off["always_mount_mode"], "off");
+        assert!(
+            r_am_off["always_mount_dir"].is_null()
+                || r_am_off["always_mount_dir"].as_str().unwrap_or("").is_empty()
+        );
+
+        // 6. Unknown action fails closed
+        let Json(r_unk) = GatewayServer::workspaces_update_handler(
+            State(state),
+            Json(WorkspacesUpdateRequest {
+                action: "drop_all".into(),
+                path: None,
+                paths: None,
+                writable: None,
+                mode: None,
+            }),
+        )
+        .await;
+        assert_eq!(r_unk["ok"], false);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

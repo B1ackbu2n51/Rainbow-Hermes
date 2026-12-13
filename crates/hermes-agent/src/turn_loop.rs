@@ -778,7 +778,7 @@ async fn apply_prompt_guard_to_last_tool_msg(
         }
         Ok(Ok(_)) => None,
         Ok(Err(err)) => {
-            if prompt_guard_cfg.fail_closed {
+            if prompt_guard_cfg.effective_fail_closed() {
                 let pg_report = crate::prompt_guard::PromptGuardScanReport::fail_closed_error(
                     &src_label_err,
                     variant_fallback,
@@ -824,7 +824,7 @@ async fn apply_prompt_guard_to_last_tool_msg(
             }
         }
         Err(join_err) => {
-            if prompt_guard_cfg.fail_closed {
+            if prompt_guard_cfg.effective_fail_closed() {
                 let pg_report = crate::prompt_guard::PromptGuardScanReport::fail_closed_error(
                     &src_label_err,
                     variant_fallback,

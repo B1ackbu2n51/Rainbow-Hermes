@@ -497,7 +497,10 @@ pub fn spawn_event_pump(state: &AppState) {
                         }
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!("rpc_hub: event_bus broadcast lagged, {skipped} event(s) dropped");
+                    continue;
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }

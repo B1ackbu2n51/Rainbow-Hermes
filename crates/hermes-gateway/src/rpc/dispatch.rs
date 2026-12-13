@@ -477,9 +477,13 @@ pub async fn dispatch_rpc(state: &AppState, conn_id: u64, req: &Value) -> String
                     let trimmed_val = v.trim();
                     if !trimmed_val.is_empty() {
                         if k == "model" {
-                            let _ = state.db.set_config("model.default", trimmed_val);
-                        } else if k == "model.default" {
-                            let _ = state.db.set_config("model", trimmed_val);
+                            if let Err(e) = state.db.set_config("model.default", trimmed_val) {
+                                tracing::warn!("rpc config.set: Konnte model.default-Spiegelung nicht speichern: {e}");
+                            }
+                        } else if k == "model.default"
+                            && let Err(e) = state.db.set_config("model", trimmed_val)
+                        {
+                            tracing::warn!("rpc config.set: Konnte model-Spiegelung nicht speichern: {e}");
                         }
                     }
                     rpc_result(id, json!({ "ok": true }))

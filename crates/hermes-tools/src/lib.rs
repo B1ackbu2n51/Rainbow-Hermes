@@ -232,11 +232,13 @@ pub fn build_sanitized_windows_env_block() -> Vec<u16> {
 }
 
 /// Geteilter HTTP-Client-Pool für Tool-Aufrufe (Keep-Alive & TLS-Session-Reuse;
-/// Timeouts werden pro Request über `RequestBuilder::timeout` gesetzt).
+/// Standard-Request-Timeout 120s als Schutz gegen hängende Verbindungen, pro Request via
+/// `RequestBuilder::timeout` überschreibbar).
 pub fn shared_http_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
         reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(120))
             .build()
             .unwrap_or_default()
     });

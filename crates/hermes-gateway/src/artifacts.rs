@@ -372,8 +372,15 @@ impl ArtifactsManager {
     fn save_registered_paths(db: &hermes_state::StateDb, set: &HashSet<String>) {
         let mut list: Vec<&String> = set.iter().collect();
         list.sort();
-        if let Ok(raw) = serde_json::to_string(&list) {
-            let _ = db.set_config("artifacts.registered_paths", &raw);
+        match serde_json::to_string(&list) {
+            Ok(raw) => {
+                if let Err(e) = db.set_config("artifacts.registered_paths", &raw) {
+                    tracing::warn!("artifacts: Konnte artifacts.registered_paths nicht speichern: {e}");
+                }
+            }
+            Err(e) => {
+                tracing::warn!("artifacts: Konnte artifacts.registered_paths nicht serialisieren: {e}");
+            }
         }
     }
 
@@ -495,8 +502,15 @@ impl ArtifactsManager {
     fn save_dismissed_set(db: &hermes_state::StateDb, set: &HashSet<String>) {
         let mut list: Vec<&String> = set.iter().collect();
         list.sort();
-        if let Ok(raw) = serde_json::to_string(&list) {
-            let _ = db.set_config("artifacts.dismissed", &raw);
+        match serde_json::to_string(&list) {
+            Ok(raw) => {
+                if let Err(e) = db.set_config("artifacts.dismissed", &raw) {
+                    tracing::warn!("artifacts: Konnte artifacts.dismissed nicht speichern: {e}");
+                }
+            }
+            Err(e) => {
+                tracing::warn!("artifacts: Konnte artifacts.dismissed nicht serialisieren: {e}");
+            }
         }
     }
 
