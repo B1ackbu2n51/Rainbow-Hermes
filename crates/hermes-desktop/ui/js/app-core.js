@@ -210,7 +210,9 @@
                     : '';
             const full = prefix + text;
             if (typeof showButterbarNotice === 'function') {
-                showButterbarNotice(full);
+                showButterbarNotice(full, {
+                    durationMs: lvl === 'error' ? 8500 : (lvl === 'warn' ? 7000 : 4800)
+                });
             } else {
                 const bb = document.getElementById('butterbar');
                 const lbl = document.getElementById('butterbar-text');
@@ -900,35 +902,43 @@
             if (menu) menu.classList.remove("open");
 
             if (preset === 'default') {
-                sessionsPane.style.display = "flex";
-                sessResizer.style.display = "block";
+                sessionsPane.classList.remove("sidebar-collapsed");
+                sessionsPane.style.display = "";
+                sessResizer.style.display = "";
                 termPane.style.display = "none";
                 sidePane.style.display = "none";
                 sideResizer.style.display = "none";
                 lbl.innerText = "Default";
             } else if (preset === 'terminal-deck') {
-                sessionsPane.style.display = "flex";
-                sessResizer.style.display = "block";
+                sessionsPane.classList.remove("sidebar-collapsed");
+                sessionsPane.style.display = "";
+                sessResizer.style.display = "";
                 termPane.style.display = "flex";
                 sidePane.style.display = "none";
                 sideResizer.style.display = "none";
                 lbl.innerText = "Terminal";
             } else if (preset === 'quad') {
-                sessionsPane.style.display = "flex";
-                sessResizer.style.display = "block";
+                sessionsPane.classList.remove("sidebar-collapsed");
+                sessionsPane.style.display = "";
+                sessResizer.style.display = "";
                 termPane.style.display = "flex";
                 sidePane.style.display = "flex";
                 sideResizer.style.display = "block";
                 lbl.innerText = "Quad";
                 switchSideToolTab('files');
             } else if (preset === 'focus') {
-                sessionsPane.style.display = "none";
-                sessResizer.style.display = "none";
+                sessionsPane.classList.add("sidebar-collapsed");
+                sessionsPane.classList.remove("drawer-open");
+                const bd = document.getElementById("sidebar-drawer-backdrop");
+                if (bd) bd.classList.remove("open");
+                sessionsPane.style.display = "";
+                sessResizer.style.display = "";
                 termPane.style.display = "none";
                 sidePane.style.display = "none";
                 sideResizer.style.display = "none";
                 lbl.innerText = "Focus";
             }
+            if (typeof syncSessionsSidebarToggleUi === 'function') syncSessionsSidebarToggleUi();
             const termResizer = document.getElementById("resizer-terminal");
             if (termResizer) termResizer.style.display = (termPane.style.display !== "none") ? "block" : "none";
             if (termPane.style.display !== "none" && typeof ptyEnsureLocalSession === 'function') {
@@ -1400,7 +1410,7 @@
             const bar = document.getElementById("chat-tabs-bar");
             if (!bar) return;
             let html = `
-                <button class="btn-sidebar-toggle" id="btn-toggle-sidebar" data-on-click="toggleSessionsSidebar()" title="Sessions ein-/ausblenden">☰</button>
+                <button class="btn-sidebar-toggle" id="btn-toggle-sidebar" data-on-click="toggleSessionsSidebar()" title="Chathistorie ein-/ausblenden" data-i18n-title="sidebar_toggle_tip">☰</button>
                 <div style="display:flex; align-items:center; gap:0.4rem; padding-right:0.5rem; border-right:1px solid var(--border); font-size:1.1rem; color:var(--accent);">☤</div>
             `;
             chatTabs.forEach((tab, idx) => {
@@ -1418,6 +1428,7 @@
             html += `<button class="chat-tab-add" data-on-click="createNewChatTab()" title="Neuen Chat-Tab öffnen (Ctrl+T)">➕</button>`;
             html += `<button class="chat-tab-add ${splitMode ? 'active' : ''}" id="btn-split-mode" data-on-click="toggleSplitMode()" title="Mehrfenster-Modus: mehrere Sessions nebeneinander, Größen per Griff anpassbar">⧉</button>`;
             bar.innerHTML = html;
+            if (typeof syncSessionsSidebarToggleUi === 'function') syncSessionsSidebarToggleUi();
         }
 
         function switchChatTab(index) {

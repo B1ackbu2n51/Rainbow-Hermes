@@ -73,13 +73,15 @@ pub struct SetCwdRequest {
 
 #[derive(Deserialize)]
 pub struct WorkspacesUpdateRequest {
-    /// "add" | "remove" | "set" | "set_primary" | "set_writable" | "set_always_mount"
+    /// "add" | "add_readonly_auto" | "check_dirs" | "remove" | "set" | "set_primary" | "set_writable" | "set_always_mount"
     #[serde(default)]
     pub action: String,
     #[serde(default)]
     pub path: Option<String>,
     #[serde(default)]
     pub paths: Option<Vec<String>>,
+    #[serde(default)]
+    pub dismissed_paths: Option<Vec<String>>,
     #[serde(default)]
     pub writable: Option<bool>,
     #[serde(default)]

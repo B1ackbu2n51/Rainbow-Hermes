@@ -67,6 +67,7 @@
         saveState();
         try {
             localStorage.removeItem('hermes.pane.sessions');
+            localStorage.removeItem('hermes.pane.sessions.collapsed');
             localStorage.removeItem('hermes.pane.side-tools');
             localStorage.removeItem('hermes.pane.terminal');
             localStorage.removeItem('hermes.split.ratios');

@@ -455,9 +455,9 @@ impl GatewayServer {
                 "Pfad '{trimmed}' existiert nicht oder ist kein Verzeichnis."
             ));
         };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        if hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&meta) || !meta.is_dir() {
             return Err(format!(
-                "Pfad '{trimmed}' ist ein Symlink oder kein gültiges Verzeichnis."
+                "Pfad '{trimmed}' ist ein Symlink/Junction oder kein gültiges Verzeichnis."
             ));
         }
         let canon = target
@@ -644,12 +644,174 @@ impl GatewayServer {
         let db_cur = state.db.current();
         let configs = db_cur.get_all_configs().unwrap_or_default();
         let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
-        let (_, mut extra_dirs, _) = Self::effective_global_cwd_and_extras(&state);
+        let (cur_cwd_initial, mut extra_dirs, _) = Self::effective_global_cwd_and_extras(&state);
         let mut writable_dirs = guardrails.sandbox_writable_dirs.clone();
         let mut writable_dirs_dirty = false;
+        let mut auto_added: Vec<String> = Vec::new();
+        let mut auto_already_covered: Vec<String> = Vec::new();
+        let mut auto_skipped: Vec<String> = Vec::new();
         let action = req.action.trim().to_ascii_lowercase();
 
+        let paths_same = |a: &str, b: &str| -> bool {
+            let an = hermes_tools::GuardrailConfig::canonical_or_normalized(a);
+            let bn = hermes_tools::GuardrailConfig::canonical_or_normalized(b);
+            #[cfg(windows)]
+            {
+                an.eq_ignore_ascii_case(&bn)
+            }
+            #[cfg(not(windows))]
+            {
+                an == bn
+            }
+        };
+
+        let is_covered_by_roots = |canon: &str, primary: &str, extras: &[String]| -> bool {
+            let cn = hermes_tools::GuardrailConfig::canonical_or_normalized(canon);
+            std::iter::once(primary)
+                .chain(extras.iter().map(String::as_str))
+                .filter(|r| !r.trim().is_empty())
+                .any(|root| {
+                    let rn = hermes_tools::GuardrailConfig::canonical_or_normalized(root);
+                    hermes_tools::GuardrailConfig::path_within_root(&cn, &rn)
+                })
+        };
+
+        let mut auto_readonly_disabled = false;
         match action.as_str() {
+            "check_dirs" => {
+                let mut raw_candidates = Vec::new();
+                if let Some(p) = req.path.as_deref() {
+                    raw_candidates.push(p.to_string());
+                }
+                if let Some(ps) = req.paths {
+                    raw_candidates.extend(ps);
+                }
+                let mut candidates: Vec<String> = Vec::new();
+                let mut pairs: Vec<serde_json::Value> = Vec::new();
+                let mut already_covered: Vec<String> = Vec::new();
+                if !guardrails.sandbox_workspace_readonly || guardrails.sandbox_mode == "unrestricted" {
+                    return Json(json!({
+                        "ok": true,
+                        "candidates": candidates,
+                        "pairs": pairs,
+                        "already_covered": already_covered,
+                        "auto_readonly_disabled": true,
+                        "workspace_readonly_default": guardrails.sandbox_workspace_readonly,
+                    }));
+                }
+                for cand in raw_candidates.into_iter().take(8) {
+                    let Ok(canon) = Self::validate_workspace_dir_candidate(&guardrails, &cand) else {
+                        continue;
+                    };
+                    if is_covered_by_roots(&canon, &cur_cwd_initial, &extra_dirs) {
+                        if !already_covered.iter().any(|e| paths_same(e, &canon)) {
+                            already_covered.push(canon);
+                        }
+                        continue;
+                    }
+                    pairs.push(json!({ "raw": cand, "canonical": canon }));
+                    if !candidates.iter().any(|e| paths_same(e, &canon)) {
+                        candidates.push(canon);
+                    }
+                }
+                return Json(json!({
+                    "ok": true,
+                    "candidates": candidates,
+                    "pairs": pairs,
+                    "already_covered": already_covered,
+                    "auto_readonly_disabled": false,
+                    "workspace_readonly_default": guardrails.sandbox_workspace_readonly,
+                }));
+            }
+            "add_readonly_auto" => {
+                let mut raw_candidates = Vec::new();
+                if let Some(p) = req.path.as_deref() {
+                    raw_candidates.push(p.to_string());
+                }
+                if let Some(ps) = req.paths {
+                    raw_candidates.extend(ps);
+                }
+                // Audit H-01: Fail-Closed — Auto-Add nur erlaubt, wenn Sandbox-Standard tatsächlich
+                // schreibgeschützt (RO) ist; niemals stillschweigend RW-Projektordner erzeugen.
+                if !guardrails.sandbox_workspace_readonly || guardrails.sandbox_mode == "unrestricted" {
+                    auto_readonly_disabled = true;
+                    auto_skipped.extend(raw_candidates.into_iter().take(8));
+                    let (cwd, extra_dirs, all_dirs) = Self::effective_global_cwd_and_extras(&state);
+                    return Json(json!({
+                        "ok": true,
+                        "added": auto_added,
+                        "already_covered": auto_already_covered,
+                        "skipped": auto_skipped,
+                        "auto_readonly_disabled": auto_readonly_disabled,
+                        "cwd": cwd,
+                        "extra_dirs": extra_dirs,
+                        "all_dirs": all_dirs,
+                        "workspace_readonly_default": guardrails.sandbox_workspace_readonly,
+                        "writable_dirs": guardrails.sandbox_writable_dirs,
+                        "always_mount_dir": guardrails.always_mount_dir,
+                        "always_mount_mode": guardrails.always_mount_mode,
+                    }));
+                }
+                let dismissed_norms: Vec<String> = req
+                    .dismissed_paths
+                    .unwrap_or_default()
+                    .into_iter()
+                    .take(64)
+                    .filter_map(|d| {
+                        let t = d.trim();
+                        if t.is_empty() {
+                            None
+                        } else {
+                            Some(hermes_tools::GuardrailConfig::canonical_or_normalized(t))
+                        }
+                    })
+                    .collect();
+                const MAX_AUTO_WORKSPACE_DIRS: usize = 32;
+                for cand in raw_candidates.into_iter().take(8) {
+                    let canon = match Self::validate_workspace_dir_candidate(&guardrails, &cand) {
+                        Ok(c) => c,
+                        Err(_) => {
+                            auto_skipped.push(cand);
+                            continue;
+                        }
+                    };
+                    if dismissed_norms.iter().any(|d| paths_same(d, &canon)) {
+                        auto_skipped.push(canon);
+                        continue;
+                    }
+                    if is_covered_by_roots(&canon, &cur_cwd_initial, &extra_dirs) {
+                        if !auto_already_covered.iter().any(|e| paths_same(e, &canon)) {
+                            auto_already_covered.push(canon);
+                        }
+                        continue;
+                    }
+                    if extra_dirs.len() >= MAX_AUTO_WORKSPACE_DIRS {
+                        auto_skipped.push(canon);
+                        continue;
+                    }
+                    if !extra_dirs.iter().any(|e| paths_same(e, &canon)) {
+                        extra_dirs.push(canon.clone());
+                        auto_added.push(canon);
+                    }
+                }
+                if auto_added.is_empty() {
+                    let (cwd, extra_dirs, all_dirs) = Self::effective_global_cwd_and_extras(&state);
+                    return Json(json!({
+                        "ok": true,
+                        "added": auto_added,
+                        "already_covered": auto_already_covered,
+                        "skipped": auto_skipped,
+                        "auto_readonly_disabled": false,
+                        "cwd": cwd,
+                        "extra_dirs": extra_dirs,
+                        "all_dirs": all_dirs,
+                        "workspace_readonly_default": guardrails.sandbox_workspace_readonly,
+                        "writable_dirs": guardrails.sandbox_writable_dirs,
+                        "always_mount_dir": guardrails.always_mount_dir,
+                        "always_mount_mode": guardrails.always_mount_mode,
+                    }));
+                }
+            }
             "add" => {
                 let mut candidates = Vec::new();
                 if let Some(p) = req.path.as_deref() {
@@ -859,12 +1021,12 @@ impl GatewayServer {
             other => {
                 return Json(json!({
                     "ok": false,
-                    "error": format!("Unbekannte Aktion '{other}' (erlaubt: add, remove, set, set_primary, set_writable, set_always_mount).")
+                    "error": format!("Unbekannte Aktion '{other}' (erlaubt: add, add_readonly_auto, check_dirs, remove, set, set_primary, set_writable, set_always_mount).")
                 }));
             }
         }
 
-        if matches!(action.as_str(), "add" | "remove" | "set") {
+        if matches!(action.as_str(), "add" | "add_readonly_auto" | "remove" | "set") {
             let serialized = serde_json::to_string(&extra_dirs).unwrap_or_else(|_| "[]".to_string());
             let save_res = if writable_dirs_dirty {
                 let ser_w = serde_json::to_string(&writable_dirs).unwrap_or_else(|_| "[]".to_string());
@@ -914,6 +1076,10 @@ impl GatewayServer {
         );
         Json(json!({
             "ok": true,
+            "added": auto_added,
+            "already_covered": auto_already_covered,
+            "skipped": auto_skipped,
+            "auto_readonly_disabled": auto_readonly_disabled,
             "cwd": cwd,
             "extra_dirs": extra_dirs,
             "all_dirs": all_dirs,
@@ -1696,26 +1862,84 @@ impl GatewayServer {
             .filter(|s| !s.is_empty());
 
         if let Some(raw) = raw_opt {
-            let configs = state.db.get_all_configs().unwrap_or_default();
+            let db_cur = state.db.current();
+            let configs = db_cur.get_all_configs().unwrap_or_default();
             let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
             let canon = match Self::validate_workspace_dir_candidate(&guardrails, raw) {
                 Ok(c) => c,
                 Err(e) => return Json(json!({ "ok": false, "error": e })),
             };
-            let _ = state.db.ensure_session(&session_id, "desktop", None);
-            if let Err(e) = state.db.update_session_cwd(&session_id, &canon) {
+            let _ = db_cur.ensure_session(&session_id, "desktop", None);
+            if let Err(e) = db_cur.update_session_cwd(&session_id, &canon) {
                 return Json(json!({
                     "ok": false,
                     "error": format!("Konnte Chat-Arbeitsverzeichnis nicht speichern: {e}")
                 }));
             }
             hermes_agent::set_session_shell_cwd(&session_id, Some(&canon));
+
+            // v0.5.24: Eingegebenen Chat-Ordner automatisch auch zu den aktuellen Projektordnern
+            // hinzufügen — im Sandbox-Modus strikt Nur Lesen (RO), niemals automatisch in writable_dirs.
+            let mut next_extras = extra_dirs.clone();
+            let canon_norm = hermes_tools::GuardrailConfig::canonical_or_normalized(&canon);
+            let already_listed = std::iter::once(global_cwd.as_str())
+                .chain(next_extras.iter().map(String::as_str))
+                .filter(|r| !r.trim().is_empty())
+                .any(|root| {
+                    let rn = hermes_tools::GuardrailConfig::canonical_or_normalized(root);
+                    #[cfg(windows)]
+                    {
+                        rn.eq_ignore_ascii_case(&canon_norm)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        rn == canon_norm
+                    }
+                });
+            let mut added_to_workspaces = false;
+            if !already_listed && next_extras.len() < 64 {
+                next_extras.push(canon.clone());
+                let serialized =
+                    serde_json::to_string(&next_extras).unwrap_or_else(|_| "[]".to_string());
+                match db_cur.set_config("terminal.workspace_dirs", &serialized) {
+                    Ok(()) => {
+                        added_to_workspaces = true;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "session_cwd_set: Konnte Projektordner nicht in terminal.workspace_dirs übernehmen: {e}"
+                        );
+                    }
+                }
+            }
+            let (global_cwd, extra_dirs, all_dirs) = Self::effective_global_cwd_and_extras(&state);
+            let refreshed_cfg = db_cur.get_all_configs().unwrap_or_default();
+            let refreshed_g = hermes_tools::GuardrailConfig::from_configs(&refreshed_cfg);
+
             Self::record_workspace_audit(
                 &state,
                 Some(&session_id),
                 "session_cwd_set",
-                &format!("Chat-Arbeitsverzeichnis gesetzt: {canon}"),
+                &format!(
+                    "Chat-Arbeitsverzeichnis gesetzt: {canon} (added_to_workspaces_ro={added_to_workspaces})"
+                ),
             );
+            if added_to_workspaces {
+                let _ = state.event_bus.send(
+                    json!({
+                        "type": "workspaces_changed",
+                        "cwd": global_cwd,
+                        "extra_dirs": extra_dirs,
+                        "all_dirs": all_dirs,
+                        "workspace_readonly_default": refreshed_g.sandbox_workspace_readonly,
+                        "writable_dirs": refreshed_g.sandbox_writable_dirs,
+                        "always_mount_dir": refreshed_g.always_mount_dir,
+                        "always_mount_mode": refreshed_g.always_mount_mode,
+                        "timestamp": chrono::Utc::now().to_rfc3339()
+                    })
+                    .to_string(),
+                );
+            }
             let _ = state.event_bus.send(
                 json!({
                     "type": "session_cwd_changed",
@@ -1724,6 +1948,9 @@ impl GatewayServer {
                     "effective_cwd": canon,
                     "inherited": false,
                     "global_cwd": global_cwd,
+                    "extra_dirs": extra_dirs,
+                    "all_dirs": all_dirs,
+                    "added_to_workspaces": added_to_workspaces,
                     "timestamp": chrono::Utc::now().to_rfc3339()
                 })
                 .to_string(),
@@ -1734,8 +1961,15 @@ impl GatewayServer {
                 "session_cwd": canon,
                 "effective_cwd": canon,
                 "inherited": false,
+                "cwd": global_cwd,
                 "global_cwd": global_cwd,
                 "extra_dirs": extra_dirs,
+                "all_dirs": all_dirs,
+                "added_to_workspaces": added_to_workspaces,
+                "workspace_readonly_default": refreshed_g.sandbox_workspace_readonly,
+                "writable_dirs": refreshed_g.sandbox_writable_dirs,
+                "always_mount_dir": refreshed_g.always_mount_dir,
+                "always_mount_mode": refreshed_g.always_mount_mode,
             }))
         } else {
             let _ = state.db.clear_session_cwd(&session_id);
@@ -1918,6 +2152,7 @@ mod tests {
                 action: "add".into(),
                 path: Some(b_str.clone()),
                 paths: None,
+                dismissed_paths: None,
                 writable: None,
                 mode: None,
             }),
@@ -1932,6 +2167,7 @@ mod tests {
                 action: "set_writable".into(),
                 path: Some(b_str.clone()),
                 paths: None,
+                dismissed_paths: None,
                 writable: Some(true),
                 mode: None,
             }),
@@ -1946,6 +2182,7 @@ mod tests {
                 action: "set_writable".into(),
                 path: Some(c_str.clone()),
                 paths: None,
+                dismissed_paths: None,
                 writable: Some(true),
                 mode: None,
             }),
@@ -1960,6 +2197,7 @@ mod tests {
                 action: "remove".into(),
                 path: Some(b_str.clone()),
                 paths: None,
+                dismissed_paths: None,
                 writable: None,
                 mode: None,
             }),
@@ -1975,6 +2213,7 @@ mod tests {
                 action: "set_writable".into(),
                 path: Some(a_str.clone()),
                 paths: None,
+                dismissed_paths: None,
                 writable: Some(true),
                 mode: None,
             }),
@@ -1989,6 +2228,7 @@ mod tests {
                 action: "set_primary".into(),
                 path: Some(c_str.clone()),
                 paths: None,
+                dismissed_paths: None,
                 writable: None,
                 mode: None,
             }),
@@ -2007,6 +2247,7 @@ mod tests {
                 action: "set_writable".into(),
                 path: Some(c_str.clone()),
                 paths: None,
+                dismissed_paths: None,
                 writable: Some(true),
                 mode: None,
             }),
@@ -2034,6 +2275,7 @@ mod tests {
                 action: "set_always_mount".into(),
                 path: Some(shared_str.clone()),
                 paths: None,
+                dismissed_paths: None,
                 writable: None,
                 mode: Some("ro".into()),
             }),
@@ -2048,6 +2290,7 @@ mod tests {
                 action: "set_always_mount".into(),
                 path: Some(String::new()),
                 paths: None,
+                dismissed_paths: None,
                 writable: None,
                 mode: Some("off".into()),
             }),
@@ -2067,12 +2310,178 @@ mod tests {
                 action: "drop_all".into(),
                 path: None,
                 paths: None,
+                dismissed_paths: None,
                 writable: None,
                 mode: None,
             }),
         )
         .await;
         assert_eq!(r_unk["ok"], false);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn v0524_auto_readonly_folder_add_check_dirs_and_session_cwd_sync() {
+        let _env_guard = crate::test_env::ENV_LOCK.lock().await;
+        let state = test_state();
+        let root = std::env::temp_dir().join(format!(
+            "hermes-v0524-ws-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let dir_primary = root.join("primary_proj");
+        let dir_sub = dir_primary.join("nested_sub");
+        let dir_auto = root.join("auto_detected_proj");
+        let dir_chat = root.join("chat_dedicated_proj");
+        let file_not_dir = root.join("plain_file.txt");
+        for d in [&dir_primary, &dir_sub, &dir_auto, &dir_chat] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(&file_not_dir, "hello").unwrap();
+
+        let p_str = dir_primary.to_string_lossy().to_string();
+        let sub_str = dir_sub.to_string_lossy().to_string();
+        let auto_str = dir_auto.to_string_lossy().to_string();
+        let chat_str = dir_chat.to_string_lossy().to_string();
+        let file_str = file_not_dir.to_string_lossy().to_string();
+
+        let Json(r_prim) = GatewayServer::cwd_set_handler(
+            State(state.clone()),
+            Json(SetCwdRequest { cwd: p_str.clone() }),
+        )
+        .await;
+        assert_eq!(r_prim["ok"], true);
+
+        // 1. check_dirs: validates dir_auto, marks dir_sub as already_covered, ignores file & nonexistent without mutating DB
+        let Json(r_chk) = GatewayServer::workspaces_update_handler(
+            State(state.clone()),
+            Json(WorkspacesUpdateRequest {
+                action: "check_dirs".into(),
+                path: None,
+                paths: Some(vec![
+                    auto_str.clone(),
+                    sub_str.clone(),
+                    file_str.clone(),
+                    root.join("does_not_exist").to_string_lossy().to_string(),
+                ]),
+                dismissed_paths: None,
+                writable: None,
+                mode: None,
+            }),
+        )
+        .await;
+        assert_eq!(r_chk["ok"], true);
+        assert_eq!(r_chk["candidates"].as_array().unwrap().len(), 1);
+        assert_eq!(r_chk["pairs"].as_array().unwrap().len(), 1);
+        assert_eq!(r_chk["already_covered"].as_array().unwrap().len(), 1);
+        assert!(
+            state
+                .db
+                .current()
+                .get_config("terminal.workspace_dirs")
+                .unwrap()
+                .is_none(),
+            "check_dirs must be strictly read-only"
+        );
+
+        // 1b. add_readonly_auto honors dismissed_paths even when candidate is a non-canonical raw variant
+        let dir_dismissed = root.join("dismissed_proj");
+        std::fs::create_dir_all(&dir_dismissed).unwrap();
+        let dismissed_canon = dir_dismissed
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .replace(r"\\?\", "");
+        let non_canonical_raw = format!(
+            "{0}{1}..{1}dismissed_proj",
+            dir_primary.to_string_lossy(),
+            std::path::MAIN_SEPARATOR
+        );
+        let Json(r_dism) = GatewayServer::workspaces_update_handler(
+            State(state.clone()),
+            Json(WorkspacesUpdateRequest {
+                action: "add_readonly_auto".into(),
+                path: None,
+                paths: Some(vec![non_canonical_raw]),
+                dismissed_paths: Some(vec![dismissed_canon]),
+                writable: None,
+                mode: None,
+            }),
+        )
+        .await;
+        assert_eq!(r_dism["ok"], true);
+        assert!(
+            r_dism["added"].as_array().unwrap().is_empty(),
+            "dismissed canonical folder must not be bypassed via non-canonical raw path: {r_dism}"
+        );
+
+        // 2. add_readonly_auto: adds dir_auto to terminal.workspace_dirs as strictly RO (never in writable_dirs)
+        let Json(r_auto) = GatewayServer::workspaces_update_handler(
+            State(state.clone()),
+            Json(WorkspacesUpdateRequest {
+                action: "add_readonly_auto".into(),
+                path: None,
+                paths: Some(vec![auto_str.clone(), sub_str.clone(), file_str.clone()]),
+                dismissed_paths: None,
+                writable: None,
+                mode: None,
+            }),
+        )
+        .await;
+        assert_eq!(r_auto["ok"], true);
+        assert_eq!(r_auto["added"].as_array().unwrap().len(), 1);
+        assert_eq!(r_auto["already_covered"].as_array().unwrap().len(), 1);
+        assert_eq!(r_auto["workspace_readonly_default"], true);
+        assert!(
+            r_auto["writable_dirs"].as_array().unwrap().is_empty(),
+            "auto-added folder must stay strictly Read-Only in Sandbox"
+        );
+
+        // 3. session_cwd_set_handler: assigns chat folder AND adds it to terminal.workspace_dirs as RO
+        let Json(r_sess) = GatewayServer::session_cwd_set_handler(
+            State(state.clone()),
+            axum::extract::Path("sess-v0524-test".to_string()),
+            Json(SetSessionCwdRequest {
+                cwd: Some(chat_str.clone()),
+            }),
+        )
+        .await;
+        assert_eq!(r_sess["ok"], true);
+        assert_eq!(r_sess["added_to_workspaces"], true);
+        assert_eq!(r_sess["workspace_readonly_default"], true);
+        assert!(
+            r_sess["writable_dirs"].as_array().unwrap().is_empty(),
+            "session_cwd auto-sync must stay strictly Read-Only in Sandbox"
+        );
+        let extras = r_sess["extra_dirs"].as_array().unwrap();
+        assert_eq!(extras.len(), 2, "expected dir_auto + dir_chat in extra_dirs: {r_sess}");
+
+        // 4. Fail-closed: if permissions.sandbox_workspace_readonly=false, add_readonly_auto refuses to silently mount RW
+        state
+            .db
+            .current()
+            .set_config("permissions.sandbox_workspace_readonly", "false")
+            .unwrap();
+        let dir_rw_blocked = root.join("should_not_auto_mount_rw");
+        std::fs::create_dir_all(&dir_rw_blocked).unwrap();
+        let Json(r_fc) = GatewayServer::workspaces_update_handler(
+            State(state.clone()),
+            Json(WorkspacesUpdateRequest {
+                action: "add_readonly_auto".into(),
+                path: None,
+                paths: Some(vec![dir_rw_blocked.to_string_lossy().to_string()]),
+                dismissed_paths: None,
+                writable: None,
+                mode: None,
+            }),
+        )
+        .await;
+        assert_eq!(r_fc["ok"], true);
+        assert_eq!(r_fc["auto_readonly_disabled"], true);
+        assert!(
+            r_fc["added"].as_array().unwrap().is_empty(),
+            "add_readonly_auto must fail-closed when sandbox_workspace_readonly is false: {r_fc}"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

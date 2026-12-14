@@ -287,8 +287,300 @@
             }
         }
 
+        // v0.5.24: Automatische Ordnerpfad-Erkennung im Chat-Eingabefeld (Sandbox: strikt Nur Lesen / RO)
+        let __detectedFolderCandidates = [];
+        const __dismissedAutoFolders = new Set();
+        const __dismissedAutoFolderRawPaths = new Set();
+        let __folderDetectTimer = null;
+        let __folderDetectSeq = 0;
+
+        function normalizeFolderMatchKey(p) {
+            return String(p || '').trim().replace(/\\/g, '/').replace(/\/{2,}/g, '/').replace(/\/+$/, '').toLowerCase();
+        }
+
+        const __rawToCanonFolderMap = new Map();
+
+        function isFolderCoveredByKnownWorkspaces(candidatePath) {
+            const c = normalizeFolderMatchKey(candidatePath);
+            if (!c) return true;
+            const roots = [];
+            if (window.__globalCwdState && Array.isArray(window.__globalCwdState.all_dirs)) {
+                roots.push(...window.__globalCwdState.all_dirs);
+            } else if (window.__globalCwdState && window.__globalCwdState.cwd) {
+                roots.push(window.__globalCwdState.cwd);
+            }
+            if (window.__activeSessionCwdState && window.__activeSessionCwdState.effective_cwd) {
+                roots.push(window.__activeSessionCwdState.effective_cwd);
+            }
+            return roots.some(r => {
+                const rn = normalizeFolderMatchKey(r);
+                return rn && (c === rn || c.startsWith(rn + '/'));
+            });
+        }
+
+        function isFolderDismissed(candidatePath) {
+            const rawKey = normalizeFolderMatchKey(candidatePath);
+            if (!rawKey) return false;
+            if (__dismissedAutoFolders.has(rawKey)) return true;
+            const mappedCanon = __rawToCanonFolderMap.get(rawKey);
+            return Boolean(mappedCanon && __dismissedAutoFolders.has(mappedCanon));
+        }
+
+        function extractLocalFolderCandidatesFromText(rawText) {
+            const text = String(rawText || '');
+            if (!text.trim()) return [];
+            const found = [];
+            const seen = new Set();
+            const stripUnbalancedRight = (s, openCh, closeCh) => {
+                while (s.endsWith(closeCh)) {
+                    const opens = (s.split(openCh).length - 1);
+                    const closes = (s.split(closeCh).length - 1);
+                    if (closes > opens) s = s.slice(0, -1);
+                    else break;
+                }
+                return s;
+            };
+            const pushCand = (raw, wasQuoted) => {
+                if (!raw) return;
+                let cleaned = String(raw).trim();
+                if (!wasQuoted) {
+                    cleaned = cleaned.replace(/^['"`(\[<]+/, '');
+                    cleaned = cleaned.replace(/['"`.,;!?]+$/, '');
+                    cleaned = stripUnbalancedRight(cleaned, '(', ')');
+                    cleaned = stripUnbalancedRight(cleaned, '[', ']');
+                    cleaned = stripUnbalancedRight(cleaned, '<', '>');
+                }
+                // Trailing colon nur entfernen, wenn es kein Laufwerksbuchstabe (C:) ist
+                if (cleaned.endsWith(':') && !/^[A-Za-z]:$/.test(cleaned)) {
+                    cleaned = cleaned.slice(0, -1);
+                }
+                cleaned = cleaned.replace(/[\\/]+$/, '');
+                if (!cleaned) return;
+                // Laufwerks-Root allein (C:, C:\, /) ignorieren
+                if (/^[A-Za-z]:$/.test(cleaned) || cleaned === '/') return;
+                // Virtuelle Sandbox-Pfade & URLs ignorieren
+                const low = cleaned.toLowerCase();
+                if (/^(?:https?|ftp|file):/i.test(low)) return;
+                if (low === '/sandbox' || low.startsWith('/sandbox/') || low === '/workspace' || low === '/attachments' || low.startsWith('/attachments/') || low === '/shared' || low.startsWith('/shared/')) return;
+                const key = normalizeFolderMatchKey(cleaned);
+                if (!key || seen.has(key)) return;
+                seen.add(key);
+                found.push(cleaned);
+            };
+
+            // Pass 1: Quotierte Windows- & POSIX-Pfade (erlaubt Leerzeichen & Backslash/Slash) —
+            // Treffer werden im Arbeitsstring ausmaskiert, damit Pass 2 sie nicht abgeschnitten erneut trifft.
+            let unquotedText = text;
+            const quotedRe = /(["'])((?:[A-Za-z]:[\\/]|\/(?:home|Users|mnt|opt|srv|projects|data|tmp)\/)[^"'\r\n<>|*?\u0000]+)\1/g;
+            unquotedText = unquotedText.replace(quotedRe, (full, _q, inner) => {
+                if (found.length < 6) pushCand(inner, true);
+                return ' '.repeat(full.length);
+            });
+            if (found.length >= 6) return found;
+
+            // Pass 2: Unquotierte Windows-Pfade (D:\Projekte\App oder C:/Projekte/Demo)
+            const winBareRe = /(?:^|[\s(\[`])([A-Za-z]:[\\/][^\s"'<>|*?\u0000]+)/g;
+            let m;
+            while ((m = winBareRe.exec(unquotedText)) !== null) {
+                pushCand(m[1], false);
+                if (found.length >= 6) return found;
+            }
+            // Pass 3: Unquotierte POSIX-Projektpfade (ohne virtuelle Sandbox-Roots)
+            const posixRe = /(?:^|[\s(\[`])(\/(?:home|Users|mnt|opt|srv|projects|data|tmp)\/[^\s"'<>|*?\u0000]+)/g;
+            while ((m = posixRe.exec(unquotedText)) !== null) {
+                pushCand(m[1], false);
+                if (found.length >= 6) return found;
+            }
+            return found;
+        }
+
+        function clearDetectedFoldersBar() {
+            if (__folderDetectTimer) {
+                clearTimeout(__folderDetectTimer);
+                __folderDetectTimer = null;
+            }
+            __folderDetectSeq++;
+            __detectedFolderCandidates = [];
+            const bar = document.getElementById('hermes-folder-detect-bar');
+            if (bar) {
+                bar.style.display = 'none';
+                bar.innerHTML = '';
+            }
+        }
+
+        function renderDetectedFoldersBar() {
+            const bar = document.getElementById('hermes-folder-detect-bar');
+            if (!bar) return;
+            const visible = __detectedFolderCandidates.filter(p =>
+                !isFolderDismissed(p) && !isFolderCoveredByKnownWorkspaces(p)
+            );
+            __detectedFolderCandidates = visible;
+            if (visible.length === 0) {
+                bar.style.display = 'none';
+                bar.innerHTML = '';
+                return;
+            }
+            const tr = (k, fb) => (typeof t === 'function' ? t(k, fb) : fb);
+            const lblDetected = tr('folder_detect_label', '📁 Erkannter Ordner:');
+            const lblRoBadge = tr('folder_detect_ro_badge', '(Sandbox: 🔒 Nur Lesen)');
+            const lblAddBtn = tr('folder_detect_add_btn', '+ Als Projektordner (RO)');
+            const lblAddTip = tr('folder_detect_add_tip', 'Ordner sofort als Nur-Lesen-Projektordner hinzufügen');
+            const lblIgnoreBtn = tr('folder_detect_ignore_btn', '✕ Ignorieren');
+            const lblIgnoreTip = tr('folder_detect_ignore_tip', 'Diesen Ordner nicht automatisch hinzufügen');
+            const lblHint = tr('folder_detect_hint', 'Wird beim Absenden automatisch als 🔒 Nur Lesen (RO)-Projektordner übernommen (falls nicht ignoriert).');
+            const rowsHtml = visible.map(dir => {
+                const safeDir = escComposerAttr(dir);
+                return `
+                    <div class="h-folder-detect-item">
+                        <span>${escapeHtml(lblDetected)}</span>
+                        <span class="h-folder-detect-path">${escapeHtml(dir)}</span>
+                        <span style="font-size:0.69rem; color:var(--text-secondary);">${escapeHtml(lblRoBadge)}</span>
+                        <button type="button" class="btn-outline" style="font-size:0.69rem; padding:1px 7px; border-color:#38bdf8; color:#38bdf8;" data-folder-path="${safeDir}" data-on-click="addDetectedFolderReadOnly(this.dataset.folderPath)" title="${escComposerAttr(lblAddTip)}">${escapeHtml(lblAddBtn)}</button>
+                        <button type="button" class="btn-outline" style="font-size:0.69rem; padding:1px 6px;" data-folder-path="${safeDir}" data-on-click="dismissDetectedFolder(this.dataset.folderPath)" title="${escComposerAttr(lblIgnoreTip)}">${escapeHtml(lblIgnoreBtn)}</button>
+                    </div>
+                `;
+            }).join('');
+            bar.innerHTML = `
+                <div style="display:flex; flex-direction:column; gap:0.25rem; flex:1; min-width:0;">
+                    ${rowsHtml}
+                    <div style="font-size:0.67rem; color:var(--text-secondary);">${escapeHtml(lblHint)}</div>
+                </div>
+            `;
+            bar.style.display = 'flex';
+        }
+
+        async function addDetectedFolderReadOnly(folderPath) {
+            const target = String(folderPath || '').trim();
+            if (!target) return false;
+            try {
+                const res = await fetch(`${API_BASE}/api/system/workspaces`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: 'add_readonly_auto', paths: [target] })
+                });
+                const data = await res.json();
+                if (data && data.ok) {
+                    if (typeof applyGlobalWorkspacePayload === 'function') applyGlobalWorkspacePayload(data);
+                    if (typeof renderWorkspaceModalState === 'function') renderWorkspaceModalState({ preserveInputs: true });
+                    __detectedFolderCandidates = __detectedFolderCandidates.filter(
+                        p => normalizeFolderMatchKey(p) !== normalizeFolderMatchKey(target)
+                    );
+                    renderDetectedFoldersBar();
+                    if (Array.isArray(data.added) && data.added.length > 0 && typeof showButterbarNotice === 'function') {
+                        showButterbarNotice(`📁 Projektordner (Sandbox: 🔒 Nur Lesen) hinzugefügt: ${data.added.join(', ')}`);
+                    }
+                    return true;
+                }
+            } catch (_) {}
+            return false;
+        }
+
+        function dismissDetectedFolder(folderPath) {
+            const rawTrimmed = String(folderPath || '').trim();
+            if (rawTrimmed) __dismissedAutoFolderRawPaths.add(rawTrimmed);
+            const key = normalizeFolderMatchKey(folderPath);
+            if (key) {
+                __dismissedAutoFolders.add(key);
+                // Auch zugeordnete Roh-Pfade blockieren (verhindert Canonical-vs-Raw-Bypass)
+                for (const [rawKey, canonKey] of __rawToCanonFolderMap.entries()) {
+                    if (canonKey === key || rawKey === key) {
+                        __dismissedAutoFolders.add(rawKey);
+                        __dismissedAutoFolders.add(canonKey);
+                    }
+                }
+            }
+            __detectedFolderCandidates = __detectedFolderCandidates.filter(
+                p => normalizeFolderMatchKey(p) !== key
+            );
+            renderDetectedFoldersBar();
+        }
+
+        function scheduleChatFolderDetection(val) {
+            if (__folderDetectTimer) {
+                clearTimeout(__folderDetectTimer);
+                __folderDetectTimer = null;
+            }
+            const raw = String(val || '');
+            if (!raw.trim() || raw.trim().startsWith('/')) {
+                clearDetectedFoldersBar();
+                return;
+            }
+            const candidates = extractLocalFolderCandidatesFromText(raw).filter(
+                p => !isFolderDismissed(p) && !isFolderCoveredByKnownWorkspaces(p)
+            );
+            if (candidates.length === 0) {
+                clearDetectedFoldersBar();
+                return;
+            }
+            const reqSeq = ++__folderDetectSeq;
+            __folderDetectTimer = setTimeout(async () => {
+                __folderDetectTimer = null;
+                try {
+                    const res = await fetch(`${API_BASE}/api/system/workspaces`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ action: 'check_dirs', paths: candidates })
+                    });
+                    if (!res.ok) return;
+                    const data = await res.json();
+                    if (reqSeq !== __folderDetectSeq) return;
+                    if (data && data.ok && Array.isArray(data.candidates)) {
+                        if (Array.isArray(data.pairs)) {
+                            data.pairs.forEach(pair => {
+                                if (pair && pair.raw && pair.canonical) {
+                                    __rawToCanonFolderMap.set(
+                                        normalizeFolderMatchKey(pair.raw),
+                                        normalizeFolderMatchKey(pair.canonical)
+                                    );
+                                }
+                            });
+                        }
+                        __detectedFolderCandidates = data.candidates.filter(p => !isFolderDismissed(p));
+                        renderDetectedFoldersBar();
+                    }
+                } catch (_) {
+                    /* offline: kein Fehlerbanner beim Tippen */
+                }
+            }, 280);
+        }
+
+        async function autoRegisterPromptFoldersReadOnly(text) {
+            const candidates = extractLocalFolderCandidatesFromText(text).filter(
+                p => !isFolderDismissed(p) && !isFolderCoveredByKnownWorkspaces(p)
+            );
+            clearDetectedFoldersBar();
+            if (candidates.length === 0) return [];
+            try {
+                const res = await fetch(`${API_BASE}/api/system/workspaces`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        action: 'add_readonly_auto',
+                        paths: candidates,
+                        dismissed_paths: Array.from(new Set([
+                            ...Array.from(__dismissedAutoFolderRawPaths),
+                            ...Array.from(__dismissedAutoFolders)
+                        ]))
+                    })
+                });
+                if (!res.ok) return [];
+                const data = await res.json();
+                if (data && data.ok) {
+                    if (typeof applyGlobalWorkspacePayload === 'function') applyGlobalWorkspacePayload(data);
+                    if (Array.isArray(data.added) && data.added.length > 0) {
+                        if (typeof showButterbarNotice === 'function') {
+                            showButterbarNotice(`📁 Projektordner (Sandbox: 🔒 Nur Lesen) hinzugefügt: ${data.added.join(', ')}`);
+                        }
+                        return data.added;
+                    }
+                }
+            } catch (_) {}
+            return [];
+        }
+
         function handleChatInput(val) {
             resizeComposerInput();
+            scheduleChatFolderDetection(val);
             const wrap = document.getElementById("chat-slash-suggestions");
             if (val.startsWith('/')) {
                 activeMentionRange = null;
@@ -531,13 +823,14 @@
                     : (lowerText.startsWith('/steer ') ? text.slice(6).trim() : text.slice(1).trim());
                 if (isSessionTurnRunning(curTab.sessionId)) {
                     await sendLiveSteer(isInterrupt, steerBody, attachmentsForSend);
-                    if (!isFromSplit && inp) { inp.value = ""; resizeComposerInput(); }
+                    if (!isFromSplit && inp) { inp.value = ""; resizeComposerInput(); clearDetectedFoldersBar(); }
                     if (!isFromSplit) { pendingAttachments = []; renderAttachmentPills(); }
                     return;
                 }
             }
 
             if (!isFromQueue && isSessionTurnRunning(curTab.sessionId) && (text || attachmentsForSend.length > 0) && !text.startsWith('/') && window.HermesQueue) {
+                if (!isFromSplit) void autoRegisterPromptFoldersReadOnly(text);
                 window.HermesQueue.enqueue(text, curTab.sessionId, { attachments: attachmentsForSend });
                 if (!isFromSplit && inp) { inp.value = ""; resizeComposerInput(); }
                 if (!isFromSplit) {
@@ -897,6 +1190,13 @@
             persistOpenTabs();
             renderChatTabs();
             if (splitMode && chatTabs[activeChatTabIndex] !== curTab) refreshSplitPaneMessages(curTab);
+
+            // v0.5.24: Direkt vom Nutzer im Haupt-Composer eingegebene lokale Ordnerpfade vor dem Turn als Nur-Lesen-Projektordner aufnehmen
+            if (!isFromQueue && !isFromSplit && text && !text.startsWith('/')) {
+                await autoRegisterPromptFoldersReadOnly(text);
+            } else if (!isFromSplit) {
+                clearDetectedFoldersBar();
+            }
 
             // Sende an Axum Gateway — WP-8.2a: inkrementelles SSE-Streaming mit Fallback auf Blocking-POST
             if (typeof setPetMood === "function") setPetMood('thinking', 'Ich überlege... 💭');
@@ -4017,22 +4317,28 @@
         let settingsSearchQuery = '';
 
         function handleSettingsSearch(val) {
-            settingsSearchQuery = val.trim();
-            renderSettingsNav();
+            settingsSearchQuery = String(val ?? '');
+            renderSettingsNav({ skipContent: true });
         }
 
         function filterSettingsTag(tag) {
-            settingsSearchQuery = tag;
-            renderSettingsNav();
+            settingsSearchQuery = String(tag ?? '');
+            renderSettingsNav({ skipContent: true });
             const inp = document.getElementById("settings-search-input");
-            if (inp) inp.value = tag;
+            if (inp) {
+                inp.value = settingsSearchQuery;
+                inp.focus();
+            }
         }
 
         function clearSettingsSearch() {
             settingsSearchQuery = "";
-            renderSettingsNav();
+            renderSettingsNav({ skipContent: true });
             const inp = document.getElementById("settings-search-input");
-            if (inp) inp.value = "";
+            if (inp) {
+                inp.value = "";
+                inp.focus();
+            }
         }
 
         function parseModelIdListConfig(key) {
@@ -4316,29 +4622,60 @@
             }
         }
 
-        function renderSettingsNav() {
+        function renderSettingsNav(opts) {
             const nav = document.getElementById("settings-nav-pane");
             if (!nav) return;
-            let html = `
-                <div class="settings-search-header">
-                    <div class="settings-search-input-wrap">
-                        <span style="font-size:0.8rem; color:var(--text-secondary);">🔍</span>
-                        <input type="text" id="settings-search-input" class="settings-search-input" placeholder="${escapeHtml(stx('search_placeholder', 'Einstellungen filtern & durchsuchen…'))}" value="${escapeHtml(settingsSearchQuery)}" data-on-input="handleSettingsSearch(this.value)">
-                        ${settingsSearchQuery ? `<button class="settings-search-clear" data-on-click="clearSettingsSearch()" title="${escapeHtml(stx('search_clear', 'Suche leeren'))}">✕</button>` : ''}
-                    </div>
-                    <div class="settings-quick-suggestions">
-                        <div class="sugg-tag" data-tag-q="${escComposerAttr(stx('tag_persona_q', 'Persona'))}" data-on-click="filterSettingsTag(this.dataset.tagQ)">${escapeHtml(stx('tag_persona', '🧠 Profile & Soul'))}</div>
-                        <div class="sugg-tag" data-tag-q="${escComposerAttr(stx('tag_inference_q', 'Inferenz'))}" data-on-click="filterSettingsTag(this.dataset.tagQ)">${escapeHtml(stx('tag_inference', '⚡ Inferenz'))}</div>
-                        <div class="sugg-tag" data-tag-q="${escComposerAttr(stx('tag_themes_q', 'Themes'))}" data-on-click="filterSettingsTag(this.dataset.tagQ)">${escapeHtml(stx('tag_themes', '🎨 Themes'))}</div>
-                        <div class="sugg-tag" data-tag-q="${escComposerAttr(stx('tag_vault_q', 'Vault'))}" data-on-click="filterSettingsTag(this.dataset.tagQ)">${escapeHtml(stx('tag_vault', '🔑 Vault'))}</div>
-                        <div class="sugg-tag" data-tag-q="${escComposerAttr(stx('tag_terminal_q', 'Terminal'))}" data-on-click="filterSettingsTag(this.dataset.tagQ)">${escapeHtml(stx('tag_terminal', '💻 Terminal'))}</div>
-                        <div class="sugg-tag" data-tag-q="${escComposerAttr(stx('tag_approvals_q', 'Freigabe'))}" data-on-click="filterSettingsTag(this.dataset.tagQ)">${escapeHtml(stx('tag_approvals', '🛡️ Freigabe'))}</div>
-                        <div class="sugg-tag" data-tag-q="${escComposerAttr(stx('tag_updates_q', 'Updates'))}" data-on-click="filterSettingsTag(this.dataset.tagQ)">${escapeHtml(stx('tag_updates', 'ℹ️ Updates'))}</div>
-                    </div>
-                </div>
-            `;
+            const uiLang = (typeof getLang === 'function')
+                ? String(getLang() || 'de')
+                : String((document.documentElement && document.documentElement.lang) || 'de');
+            let dyn = document.getElementById("settings-nav-dynamic");
+            const headerEl = document.getElementById("settings-search-header");
+            const existingInp = document.getElementById("settings-search-input");
+            const needsShellRebuild = !dyn || !headerEl || !existingInp || (headerEl.dataset && headerEl.dataset.lang !== uiLang);
 
-            const q = settingsSearchQuery.toLowerCase();
+            if (needsShellRebuild) {
+                const hadFocus = Boolean(existingInp && document.activeElement === existingInp);
+                const selStart = hadFocus && typeof existingInp.selectionStart === 'number' ? existingInp.selectionStart : null;
+                const selEnd = hadFocus && typeof existingInp.selectionEnd === 'number' ? existingInp.selectionEnd : null;
+                nav.innerHTML = `
+                    <div class="settings-search-header" id="settings-search-header" data-lang="${escComposerAttr(uiLang)}">
+                        <div class="settings-search-input-wrap">
+                            <span style="font-size:0.8rem; color:var(--text-secondary);">🔍</span>
+                            <input type="text" id="settings-search-input" class="settings-search-input" placeholder="${escapeHtml(stx('search_placeholder', 'Einstellungen filtern & durchsuchen…'))}" value="${escapeHtml(settingsSearchQuery)}" data-on-input="handleSettingsSearch(this.value)">
+                            <button type="button" id="settings-search-clear" class="settings-search-clear" style="display:${settingsSearchQuery.length > 0 ? 'inline-flex' : 'none'};" data-on-click="clearSettingsSearch()" title="${escapeHtml(stx('search_clear', 'Suche leeren'))}">✕</button>
+                        </div>
+                        <div class="settings-quick-suggestions">
+                            <div class="sugg-tag" data-tag-q="${escComposerAttr(stx('tag_persona_q', 'Persona'))}" data-on-click="filterSettingsTag(this.dataset.tagQ)">${escapeHtml(stx('tag_persona', '🧠 Profile & Soul'))}</div>
+                            <div class="sugg-tag" data-tag-q="${escComposerAttr(stx('tag_inference_q', 'Inferenz'))}" data-on-click="filterSettingsTag(this.dataset.tagQ)">${escapeHtml(stx('tag_inference', '⚡ Inferenz'))}</div>
+                            <div class="sugg-tag" data-tag-q="${escComposerAttr(stx('tag_themes_q', 'Themes'))}" data-on-click="filterSettingsTag(this.dataset.tagQ)">${escapeHtml(stx('tag_themes', '🎨 Themes'))}</div>
+                            <div class="sugg-tag" data-tag-q="${escComposerAttr(stx('tag_vault_q', 'Vault'))}" data-on-click="filterSettingsTag(this.dataset.tagQ)">${escapeHtml(stx('tag_vault', '🔑 Vault'))}</div>
+                            <div class="sugg-tag" data-tag-q="${escComposerAttr(stx('tag_terminal_q', 'Terminal'))}" data-on-click="filterSettingsTag(this.dataset.tagQ)">${escapeHtml(stx('tag_terminal', '💻 Terminal'))}</div>
+                            <div class="sugg-tag" data-tag-q="${escComposerAttr(stx('tag_approvals_q', 'Freigabe'))}" data-on-click="filterSettingsTag(this.dataset.tagQ)">${escapeHtml(stx('tag_approvals', '🛡️ Freigabe'))}</div>
+                            <div class="sugg-tag" data-tag-q="${escComposerAttr(stx('tag_updates_q', 'Updates'))}" data-on-click="filterSettingsTag(this.dataset.tagQ)">${escapeHtml(stx('tag_updates', 'ℹ️ Updates'))}</div>
+                        </div>
+                    </div>
+                    <div id="settings-nav-dynamic"></div>
+                `;
+                dyn = document.getElementById("settings-nav-dynamic");
+                const freshInp = document.getElementById("settings-search-input");
+                if (hadFocus && freshInp && typeof freshInp.focus === 'function') {
+                    freshInp.focus();
+                    if (selStart !== null && selEnd !== null && typeof freshInp.setSelectionRange === 'function') {
+                        try { freshInp.setSelectionRange(selStart, selEnd); } catch (_) {}
+                    }
+                }
+            } else {
+                if (document.activeElement !== existingInp && existingInp.value !== settingsSearchQuery) {
+                    existingInp.value = settingsSearchQuery;
+                }
+                const clearBtn = document.getElementById("settings-search-clear");
+                if (clearBtn) {
+                    clearBtn.style.display = settingsSearchQuery.length > 0 ? 'inline-flex' : 'none';
+                }
+            }
+
+            let html = '';
+            const q = settingsSearchQuery.trim().toLowerCase();
             let matchedFields = [];
             let matchedSubpages = [];
 
@@ -4462,8 +4799,14 @@
                     </div>
                 `;
             }
-            nav.innerHTML = html;
-            renderSettingsContent(activeSettingsSection, activeSettingsSubpage);
+            if (dyn) {
+                dyn.innerHTML = html;
+            } else {
+                nav.innerHTML = html;
+            }
+            if (!(opts && opts.skipContent)) {
+                renderSettingsContent(activeSettingsSection, activeSettingsSubpage);
+            }
         }
 
         function selectSettingsSection(secId) {

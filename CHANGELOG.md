@@ -3,6 +3,25 @@
 Alle wesentlichen Änderungen an **Rusty Hermes** werden in dieser Datei dokumentiert.
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/).
 
+## [0.5.24] - 2026-12-14
+
+### Improved & Fixed (Einstellungen-Suche-Fokus, Desktop-Chathistorie-Ausblenden, Auto-Hide-Benachrichtigungsleiste, automatische Nur-Lesen-Ordnerübernahme & klarere Sandbox-/Lease-Erklärungen — 3-Runden-Audit `PASS`)
+- **Einstellungen-Suche behält Fokus, Cursor & Leerzeichen (`crates/hermes-desktop/ui/js/app-composer.js`):**
+  - `#settings-nav-pane` trennt jetzt die persistente Suchleiste (`#settings-search-header`) vom dynamischen Ergebnis-Container (`#settings-nav-dynamic`), sodass `#settings-search-input` beim Tippen nicht mehr neu erzeugt wird und den Fokus nie verliert.
+  - Leerzeichen bei Mehrfachbegriffen bleiben erhalten, unnötiges Neu-Rendern der rechten Einstellungsseite beim Tippen entfällt und Sprachwechsel DE↔EN (`getLang()`) aktualisieren die Suchleiste sauber.
+- **Desktop-Ausblend-Button für die Chathistorie (`index.html`, `app.css`, `app-events.js`, `app-core.js`, `app-panels.js`, `app-extras.js`, `pane-shell.js`):**
+  - Neuer Einklapp-Button (`«`, `#btn-hide-sessions-sidebar`) in der Sessions-Kopfzeile sowie dauerhaft sichtbarer Ein-/Ausblend-Button (`☰`, `#btn-toggle-sidebar`) in der Chat-Tab-Leiste auch am Desktop (`> 820px`), mit `localStorage`-Persistenz (`hermes.pane.sessions.collapsed`), sauberem Sync über `renderChatTabs()`, `applyPreset()`, `resize`, `applyLanguage()`, `resetLayout()` sowie konfliktfreiem Drawer-Verhalten auf schmalen Fenstern (`<= 820px`).
+- **Automatisch ausblendende Benachrichtigungsleiste (`crates/hermes-desktop/ui/js/{app-panels.js, app-core.js, app-events.js}`):**
+  - `#butterbar` blendet normale Infos/Erfolge nach `4,8 s` und Warnungen/Fehler/Export-Hinweise (`⚠`/`✖`/`⛔`) nach `8–8,5 s` automatisch aus (inkl. initialer Startmeldung).
+  - Maus-Hover pausiert den Countdown und setzt ihn beim Verlassen fort; manuelles Schließen über `✕` setzt den Hover-Pause-Zustand sauber zurück (`opts.sticky: true` bleibt weiter möglich).
+- **Eingegebene Ordner automatisch als Nur-Lesen-Projektordner (RO) übernehmen (`crates/hermes-gateway/src/gateway_server/{files_terminal_api.rs, types.rs}`, `app-composer.js`, `app-panels.js`, `index.html`, `app.css`):**
+  - **Chat-Eingabefeld:** Erkennt beim Tippen lokale Windows-/POSIX-Ordnerpfade (inkl. quotierter Leerzeichen-Pfade & Klammern, ohne URLs/Laufwerks-Roots/virtuelle Sandbox-Pfade), prüft sie rein lesend via `POST /api/system/workspaces` (`action: "check_dirs"`), zeigt eine 1-Klick-Leiste (`+ Als Projektordner (RO)` / `✕ Ignorieren`) über dem Composer und übernimmt nicht-ignorierte existierende Ordner beim Absenden über `action: "add_readonly_auto"` **strikter Nur-Lesen (RO)** im Sandbox-Modus (fail-closed, wenn `sandbox_workspace_readonly` deaktiviert ist; `dismissed_paths` serverseitig kanonisch geprüft; Split-Pane-Nachrichten bleiben frei von stillem Auto-Mount).
+  - **Ordner-Dialog (`POST /api/sessions/{id}/cwd`):** Ein gesetzter Chat-Ordner wird automatisch auch als **🔒 Nur Lesen (RO)** in die aktuellen Projektordner (`terminal.workspace_dirs`) aufgenommen.
+  - **Symlink-/NTFS-Junction-Schutz (`M-01`):** `validate_workspace_dir_candidate` prüft `GuardrailConfig::is_symlink_or_reparse_meta(&meta)` gegen Windows-NTFS-Junctions und Symlinks.
+- **Verständlichere Erklärungen für Sandbox, Ordnerfreigaben & 2-Stufen-Lease (`index.html`, `i18n.js`, `i18n-settings.js`, `settings-panel.js`, `app-events.js`):**
+  - Ausführungsort-Menü, Arbeitsverzeichnisse-Dialog, Lease-Bestätigungsdialoge und Sandbox-Einstellungen in klarer, alltagstauglicher Sprache (DE & EN, mit Leaf-`data-i18n`-Struktur ohne HTML-Überschreibung und direktem Link zur Ordner-Rechteverwaltung).
+- **Tests & 3-Runden-Audit (`VERDICT: PASS`):** Neuer Rust-Test `v0524_auto_readonly_folder_add_check_dirs_and_session_cwd_sync` (`5,871` literale Rust-Tests, `0` Makros) sowie 6 neue Verhaltens-/Regressionstests in `crates/hermes-desktop/tests/ui_controllers_test.mjs`.
+
 ## [0.5.23] - 2026-12-13
 
 ### Improved & Fixed (Skill-Bundle-Limit, 6-Versionen-Preload-Schutz & Installer-TL-Discovery)

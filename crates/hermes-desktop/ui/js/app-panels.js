@@ -1173,6 +1173,9 @@
                         // v0.5.19: Standard-Layout startet sauber ohne geöffnete Konsole.
                         applyPreset('default');
                     }
+                    if (startupLayout !== 'focus' && typeof restoreSessionsSidebarState === 'function') {
+                        restoreSessionsSidebarState();
+                    }
                     if (window.HermesSubagents) {
                         const curTab = typeof chatTabs !== 'undefined' ? chatTabs[activeChatTabIndex] : null;
                         window.HermesSubagents.setActiveSession(curTab ? curTab.sessionId : null);
@@ -3858,10 +3861,81 @@
                         chatEl.scrollTop = chatEl.scrollHeight;
                     });
                 }
+                scheduleButterbarAutoDismiss(bb, text, opts);
             }
         }
 
+        let __butterbarAutoHideTimer = null;
+        let __butterbarHideDeadline = 0;
+        let __butterbarRemainingMs = 0;
+        let __butterbarHoverPaused = false;
+        let __butterbarListenersBound = false;
+
+        function clearButterbarAutoDismissTimer() {
+            if (__butterbarAutoHideTimer) {
+                clearTimeout(__butterbarAutoHideTimer);
+                __butterbarAutoHideTimer = null;
+            }
+        }
+
+        function ensureButterbarHoverListeners(bb) {
+            if (!bb || __butterbarListenersBound || typeof bb.addEventListener !== "function") return;
+            __butterbarListenersBound = true;
+            bb.addEventListener("mouseenter", () => {
+                __butterbarHoverPaused = true;
+                if (__butterbarAutoHideTimer) {
+                    __butterbarRemainingMs = Math.max(1500, __butterbarHideDeadline - Date.now());
+                    clearButterbarAutoDismissTimer();
+                }
+            });
+            bb.addEventListener("mouseleave", () => {
+                __butterbarHoverPaused = false;
+                if (bb.style.display !== "none" && __butterbarRemainingMs > 0) {
+                    const ms = __butterbarRemainingMs;
+                    __butterbarHideDeadline = Date.now() + ms;
+                    clearButterbarAutoDismissTimer();
+                    __butterbarAutoHideTimer = setTimeout(() => {
+                        __butterbarAutoHideTimer = null;
+                        __butterbarRemainingMs = 0;
+                        dismissButterbar();
+                    }, ms);
+                }
+            });
+        }
+
+        function computeButterbarDurationMs(text, opts) {
+            if (opts && opts.sticky === true) return 0;
+            if (opts && Number.isFinite(opts.durationMs)) {
+                return Math.max(1500, Math.min(30000, Math.round(opts.durationMs)));
+            }
+            if (opts && opts.showOpenExport) return 8500;
+            const raw = String(text ?? "");
+            if (/^\s*(?:⚠|✖|❌|🔴|⛔|Fehler|Error)/i.test(raw)) return 8000;
+            return 4800;
+        }
+
+        function scheduleButterbarAutoDismiss(bb, text, opts) {
+            clearButterbarAutoDismissTimer();
+            __butterbarRemainingMs = 0;
+            __butterbarHideDeadline = 0;
+            ensureButterbarHoverListeners(bb);
+            const ms = computeButterbarDurationMs(text, opts);
+            if (ms <= 0) return;
+            __butterbarRemainingMs = ms;
+            if (__butterbarHoverPaused) return;
+            __butterbarHideDeadline = Date.now() + ms;
+            __butterbarAutoHideTimer = setTimeout(() => {
+                __butterbarAutoHideTimer = null;
+                __butterbarRemainingMs = 0;
+                dismissButterbar();
+            }, ms);
+        }
+
         function dismissButterbar() {
+            clearButterbarAutoDismissTimer();
+            __butterbarHoverPaused = false;
+            __butterbarRemainingMs = 0;
+            __butterbarHideDeadline = 0;
             const bb = document.getElementById("butterbar");
             if (bb) bb.style.display = "none";
         }
@@ -5363,6 +5437,7 @@
                 });
                 const data = await res.json();
                 if (data && data.ok) {
+                    applyGlobalWorkspacePayload(data);
                     __cwdModalSessionState = {
                         session_id: sid,
                         session_cwd: data.session_cwd || null,
@@ -5381,7 +5456,12 @@
                     }
                     renderWorkspaceModalState();
                     closeDirectoryPickerModal();
-                    showButterbarNotice(`📌 Chat-Ordner gesetzt: ${data.session_cwd}`);
+                    const roSuffix = data.workspace_readonly_default === false
+                        ? 'als Projektordner hinzugefügt'
+                        : 'als Projektordner (Sandbox: 🔒 Nur Lesen) hinzugefügt';
+                    showButterbarNotice(data.added_to_workspaces
+                        ? `📌 Chat-Ordner gesetzt & ${roSuffix}: ${data.session_cwd}`
+                        : `📌 Chat-Ordner gesetzt: ${data.session_cwd}`);
                     return true;
                 }
                 const msg = (data && data.error) || 'Chat-Ordner konnte nicht gesetzt werden.';

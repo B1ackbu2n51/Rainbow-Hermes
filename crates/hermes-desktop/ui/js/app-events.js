@@ -2390,18 +2390,80 @@
             renderSessionTree();
         }
 
-        function toggleSessionsSidebar(forceState) {
+        const SESSIONS_SIDEBAR_COLLAPSED_KEY = "hermes.pane.sessions.collapsed";
+
+        function isNarrowSidebarViewport() {
+            return typeof window !== "undefined" && typeof window.innerWidth === "number" && window.innerWidth <= 820;
+        }
+
+        function syncSessionsSidebarToggleUi() {
             const pane = document.getElementById("pane-sessions");
+            const btn = document.getElementById("btn-toggle-sidebar");
+            if (!pane || !btn) return;
+            const narrow = isNarrowSidebarViewport();
+            const isHidden = narrow
+                ? !pane.classList.contains("drawer-open")
+                : (pane.classList.contains("sidebar-collapsed") || pane.style.display === "none");
+            btn.classList.toggle("is-collapsed", isHidden);
+            if (typeof btn.setAttribute === "function") btn.setAttribute("aria-expanded", isHidden ? "false" : "true");
+            const tipShow = (typeof t === "function") ? t("sidebar_show_tip", "Chathistorie einblenden") : "Chathistorie einblenden";
+            const tipHide = (typeof t === "function") ? t("sidebar_hide_tip", "Chathistorie ausblenden") : "Chathistorie ausblenden";
+            btn.title = isHidden ? tipShow : tipHide;
+        }
+
+        function toggleSessionsSidebar(forceState, opts) {
+            const pane = document.getElementById("pane-sessions");
+            const resizer = document.getElementById("resizer-sessions");
             const backdrop = document.getElementById("sidebar-drawer-backdrop");
             if (!pane) return;
-            const shouldOpen = forceState !== undefined ? forceState : !pane.classList.contains("drawer-open");
-            if (shouldOpen) {
-                pane.classList.add("drawer-open");
-                if (backdrop) backdrop.classList.add("open");
-            } else {
-                pane.classList.remove("drawer-open");
-                if (backdrop) backdrop.classList.remove("open");
+            if (isNarrowSidebarViewport()) {
+                const shouldOpen = forceState !== undefined ? Boolean(forceState) : !pane.classList.contains("drawer-open");
+                if (shouldOpen) {
+                    pane.classList.add("drawer-open");
+                    if (backdrop) backdrop.classList.add("open");
+                } else {
+                    pane.classList.remove("drawer-open");
+                    if (backdrop) backdrop.classList.remove("open");
+                }
+                syncSessionsSidebarToggleUi();
+                return;
             }
+            const currentlyHidden = pane.classList.contains("sidebar-collapsed") || pane.style.display === "none";
+            const shouldShow = forceState !== undefined ? Boolean(forceState) : currentlyHidden;
+            pane.classList.remove("drawer-open");
+            if (backdrop) backdrop.classList.remove("open");
+            // Inline display leeren, damit CSS (.sidebar-collapsed & @media <= 820px) konfliktfrei steuert
+            pane.style.display = "";
+            if (resizer) resizer.style.display = "";
+            if (shouldShow) {
+                pane.classList.remove("sidebar-collapsed");
+            } else {
+                pane.classList.add("sidebar-collapsed");
+            }
+            if (!(opts && opts.persist === false)) {
+                try {
+                    localStorage.setItem(SESSIONS_SIDEBAR_COLLAPSED_KEY, shouldShow ? "0" : "1");
+                } catch (_) {}
+            }
+            syncSessionsSidebarToggleUi();
+        }
+
+        function restoreSessionsSidebarState() {
+            let collapsed = false;
+            try {
+                collapsed = localStorage.getItem(SESSIONS_SIDEBAR_COLLAPSED_KEY) === "1";
+            } catch (_) {}
+            if (collapsed && !isNarrowSidebarViewport()) {
+                toggleSessionsSidebar(false, { persist: false });
+            } else {
+                syncSessionsSidebarToggleUi();
+            }
+        }
+        if (typeof window !== "undefined" && typeof window.addEventListener === "function" && !window.__hermesSidebarResizeBound) {
+            window.__hermesSidebarResizeBound = true;
+            window.addEventListener("resize", () => {
+                if (typeof syncSessionsSidebarToggleUi === "function") syncSessionsSidebarToggleUi();
+            });
         }
 
         function switchSidebarTab(tab) {
@@ -3799,8 +3861,8 @@
             if (nextVal) {
                 const ok = typeof window.hermesConfirm === 'function'
                     ? await window.hermesConfirm(
-                        '1-Shot Live-PC-Anfragen für diese Session erlauben?\n\nDer Agent darf getestete Befehle für den echten PC anfragen. Jeder einzelne Befehl erfordert weiterhin eine rote 1-Shot-Bestätigung (kein Auto-Approve, gesperrte Pfade bleiben aktiv).',
-                        { title: '1-Shot Live-PC-Anfragen aktivieren', okLabel: 'Aktivieren', danger: true }
+                        'Einzelne Live-PC-Anfragen (1-Shot) für diesen Chat erlauben?\n\n• Der Agent bleibt weiter in der Sandbox — darf aber getestete Befehle für deinen echten PC vorschlagen.\n• Du prüfst und bestätigst JEDEN einzelnen Befehl separat in einer roten Sicherheitsabfrage (kein Dauerzugriff, gesperrte Pfade & Destruktiv-Schutz bleiben aktiv).',
+                        { title: '🎯 Einzelne Live-PC-Anfragen (1-Shot) aktivieren', okLabel: 'Aktivieren', danger: true }
                     )
                     : false;
                 if (!ok) return;
@@ -3860,8 +3922,8 @@
                 ? `\n\n⚠️ Langzeit-Lease (> 60 Min.): Die Freigabe bleibt bis zu ${durLabel} aktiv (jederzeit oben über „⛔ Beenden“ stoppbar).`
                 : '';
             const confirmMsg = isWs
-                ? `Stufe 1 — Arbeitsverzeichnisse-Lease für ${durLabel} starten?\n\n• Nur im Arbeitsspeicher (erlischt nach ${durLabel} oder Neustart)\n• Öffnet ausschließlich deine konfigurierten Projekt-/Arbeitsverzeichnisse zum Schreiben (RW)\n• Container-/Pfad-Isolation für den Rest deines PCs bleibt aktiv; es gilt dein Freigabemodus, blocked_paths & Audit-Log.${longWarning}`
-                : `Stufe 2 — Vollen Live-PC-Lease für ${durLabel} starten?\n\n• Nur im Arbeitsspeicher (erlischt automatisch nach ${durLabel} oder Neustart)\n• Aktivierte Toolsets (Shell & Datei-Tools) dürfen direkt auf dem echten Host-Dateisystem laufen\n• Es gilt dein aktiver Freigabemodus (Auto / Smart / Manuell); gesperrte Pfade (blocked_paths), Destruktiv-/Credential-Schutz & Audit-Log bleiben zwingend aktiv.${longWarning}`;
+                ? `Stufe 1 — Ordner-Lease (nur Projektordner schreibbar) für ${durLabel} starten?\n\n• Gilt nur in diesem Chat und nur im Arbeitsspeicher (endet automatisch nach ${durLabel}, per „⛔ Beenden“ oder Neustart)\n• Hebt den Nur-Lesen-Schutz (RO) ausschließlich für deine konfigurierten Projekt-/Arbeitsverzeichnisse auf (RW)\n• Der Rest deines PCs bleibt weiterhin isoliert; dein Freigabemodus, gesperrte Pfade (blocked_paths) & das Audit-Log bleiben aktiv.${longWarning}`
+                : `Stufe 2 — Vollen Live-PC-Lease für ${durLabel} starten?\n\n• Gilt nur in diesem Chat und nur im Arbeitsspeicher (endet automatisch nach ${durLabel}, per „⛔ Beenden“ oder Neustart)\n• Hebt die Sandbox vorübergehend auf: aktivierte Shell- & Datei-Tools laufen direkt auf deinem echten PC (z. B. für Git, Builds oder lokale Tools)\n• Es gilt dein aktiver Freigabemodus (Auto / Smart / Manuell); gesperrte Pfade (blocked_paths), Destruktiv-/Credential-Schutz & Audit-Log bleiben zwingend aktiv.${longWarning}`;
             const ok = typeof window.hermesConfirm === 'function'
                 ? await window.hermesConfirm(
                     confirmMsg,
@@ -3968,6 +4030,11 @@
         if (!window.__HERMES_AUX_WIN) {
             renderSettingsNav();
             renderChatTabs();
+            restoreSessionsSidebarState();
+            const initBb = document.getElementById("butterbar");
+            if (initBb && initBb.style.display !== "none" && typeof scheduleButterbarAutoDismiss === "function") {
+                scheduleButterbarAutoDismiss(initBb, "", { durationMs: 4500 });
+            }
             loadSavedConfigs();
             Promise.allSettled([
                 typeof loadProfiles === 'function' ? loadProfiles() : Promise.resolve(),

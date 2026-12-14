@@ -36,6 +36,9 @@ fn desktop_starts_and_serves_on_configured_port() {
         let db = hermes_state::StateDb::open(&db_path).expect("seed state DB");
         db.set_config("gateway.port", &port.to_string())
             .expect("set gateway.port");
+        // Isolate smoke test from any live local LLM (LM Studio :1234 / Ollama :11434) running on the host
+        db.set_config("LMSTUDIO_BASE_URL", "http://127.0.0.1:1/v1")
+            .expect("set isolated smoke LMSTUDIO_BASE_URL");
     }
 
     let mut child = std::process::Command::new(exe_path())

@@ -2934,16 +2934,16 @@
            RESPONSIVE DESIGN (SCHMALE FENSTER & MOBILE / TILING ANPASSUNGEN)
            ========================================================================== */
 
-        /* Standard-Definitionen für Sidebar Drawer Toggle & Backdrop */
+        /* Standard-Definitionen für Sidebar Toggle, Desktop-Collapse & Drawer-Backdrop */
         .btn-sidebar-toggle {
-            display: none;
+            display: inline-flex;
             background: transparent;
             border: 1px solid var(--border);
             border-radius: 6px;
-            color: var(--accent);
-            font-size: 1.05rem;
-            width: 30px;
-            height: 28px;
+            color: var(--text-secondary);
+            font-size: 0.95rem;
+            width: 28px;
+            height: 26px;
             cursor: pointer;
             align-items: center;
             justify-content: center;
@@ -2951,22 +2951,65 @@
             transition: all 0.15s ease;
             flex-shrink: 0;
         }
-        .btn-sidebar-toggle:hover {
+        .btn-sidebar-toggle:hover,
+        .btn-sidebar-toggle.is-collapsed {
             background: var(--accent-dim);
             border-color: var(--accent);
+            color: var(--accent);
         }
         .sidebar-close-btn {
-            display: none;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
             background: transparent;
-            border: none;
+            border: 1px solid transparent;
+            border-radius: 5px;
             color: var(--text-secondary);
-            font-size: 1.15rem;
+            font-size: 0.95rem;
+            line-height: 1;
             cursor: pointer;
-            padding: 0 0.5rem;
+            padding: 2px 6px;
             margin-left: auto;
+            transition: all 0.15s ease;
         }
         .sidebar-close-btn:hover {
             color: var(--text-primary);
+            background: var(--accent-dim);
+            border-color: var(--border);
+        }
+        @media (min-width: 821px) {
+            #pane-sessions.sidebar-collapsed {
+                display: none !important;
+            }
+            #pane-sessions.sidebar-collapsed + #resizer-sessions {
+                display: none !important;
+            }
+        }
+        .h-folder-detect-bar {
+            display: none;
+            align-items: center;
+            justify-content: space-between;
+            gap: 0.5rem;
+            flex-wrap: wrap;
+            padding: 0.38rem 0.7rem;
+            margin-bottom: 0.35rem;
+            border-radius: 8px;
+            border: 1px solid rgba(56, 189, 248, 0.38);
+            background: rgba(56, 189, 248, 0.09);
+            color: var(--text-primary);
+            font-size: 0.75rem;
+        }
+        .h-folder-detect-item {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.38rem;
+            flex-wrap: wrap;
+        }
+        .h-folder-detect-path {
+            font-family: 'JetBrains Mono', Consolas, monospace;
+            font-size: 0.73rem;
+            color: var(--accent);
+            word-break: break-all;
         }
         #sidebar-drawer-backdrop {
             display: none;
@@ -3165,9 +3208,11 @@
                 width: 280px !important;
                 max-width: 85vw !important;
                 z-index: 100;
-                display: none;
                 box-shadow: 4px 0 24px rgba(0, 0, 0, 0.75);
                 border-right: 1px solid var(--border);
+            }
+            #pane-sessions:not(.drawer-open) {
+                display: none !important;
             }
             #pane-sessions.drawer-open {
                 display: flex !important;

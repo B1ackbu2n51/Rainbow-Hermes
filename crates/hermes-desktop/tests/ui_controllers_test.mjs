@@ -5595,7 +5595,7 @@ await (async () => {
             return { ok: true, json: async () => ({ ok: true }) };
         },
     });
-    const panelsSrcLf = fs.readFileSync(path.join(jsDir, 'app-panels.js'), 'utf8');
+    const panelsSrcLf = fs.readFileSync(path.join(jsDir, 'app-panels.js'), 'utf8').replace(/\r\n/g, '\n');
     const evSrcForEsc = fs.readFileSync(path.join(jsDir, 'app-events.js'), 'utf8');
     const escMatchForLf = evSrcForEsc.match(/function escapeHtml\(text\)\s*\{[\s\S]*?\n\s*\}/);
     const escPanelsMatch = panelsSrcLf.match(/function escPanelsAttr\(s\)\s*\{[\s\S]*?\n        \}/);
@@ -5632,6 +5632,243 @@ await (async () => {
     await lfCtx.sandbox.copyLangflowComponent();
     assert.equal(copiedCode.length, 1);
     assert.ok(copiedCode[0].includes('RainbowHermesAgentComponent'));
+})();
+
+// ── v0.5.24: Settings Search Focus, Desktop Sidebar Collapse, Auto-Hide Butterbar, Folder Auto-RO & Clearer Sandbox/Lease UX ──
+await (async () => {
+    const uiRoot = path.resolve(__dirname, '../ui');
+    const html = fs.readFileSync(path.join(uiRoot, 'index.html'), 'utf8');
+    const css = fs.readFileSync(path.join(uiRoot, 'css', 'app.css'), 'utf8');
+    const composerSrc = fs.readFileSync(path.join(jsDir, 'app-composer.js'), 'utf8');
+    const panelsSrc = fs.readFileSync(path.join(jsDir, 'app-panels.js'), 'utf8');
+    const eventsSrc = fs.readFileSync(path.join(jsDir, 'app-events.js'), 'utf8');
+    const i18nSrc = fs.readFileSync(path.join(jsDir, 'i18n.js'), 'utf8');
+    const i18nSettingsSrc = fs.readFileSync(path.join(jsDir, 'i18n-settings.js'), 'utf8');
+    const settingsSrc = fs.readFileSync(path.join(jsDir, 'settings-panel.js'), 'utf8');
+
+    // 1. Strict CSP & BOM hygiene on all touched files
+    for (const filePath of [
+        path.join(uiRoot, 'index.html'),
+        path.join(uiRoot, 'css', 'app.css'),
+        path.join(jsDir, 'app-composer.js'),
+        path.join(jsDir, 'app-panels.js'),
+        path.join(jsDir, 'app-events.js'),
+        path.join(jsDir, 'i18n.js'),
+        path.join(jsDir, 'i18n-settings.js'),
+        path.join(jsDir, 'settings-panel.js'),
+    ]) {
+        const buf = fs.readFileSync(filePath);
+        assert.ok(!(buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf), `UTF-8 BOM in ${filePath}`);
+    }
+    assert.doesNotMatch(composerSrc, /\sonclick\s*=|\soninput\s*=/i, 'app-composer.js must stay CSP-clean');
+    assert.doesNotMatch(html, /<[^>]+\son(?:click|input|change|mouseenter|mouseleave)\s*=/i, 'index.html must stay CSP-clean');
+
+    // 2. Settings search preserves input DOM node & focus across keystrokes (never destroys #settings-search-input)
+    {
+        const navPane = createFakeElement('settings-nav-pane');
+        const dynEl = createFakeElement('settings-nav-dynamic');
+        const hdrEl = createFakeElement('settings-search-header');
+        hdrEl.dataset.lang = 'de';
+        const inpEl = createFakeElement('settings-search-input');
+        const clrEl = createFakeElement('settings-search-clear');
+        let navRewrites = 0;
+        Object.defineProperty(navPane, 'innerHTML', {
+            get() { return this._h || ''; },
+            set(v) { navRewrites++; this._h = String(v); },
+        });
+        let contentRenderCalls = 0;
+        const sCtx = createSandbox();
+        const evEsc = eventsSrc.match(/function escapeHtml\(text\)\s*\{[\s\S]*?\n        \}/);
+        const compEsc = composerSrc.match(/function escComposerAttr\(s\)\s*\{[\s\S]*?\n        \}/);
+        const sStart = composerSrc.indexOf("let activeSettingsSection = 'model';");
+        const sEnd = composerSrc.indexOf('function selectSettingsSection(secId)', sStart);
+        assert.ok(evEsc && compEsc && sStart !== -1 && sEnd > sStart, 'must slice settings search block');
+        sCtx.sandbox.SETTINGS_SECTIONS = [
+            { id: 'model', title: 'Modell', icon: '🤖', subpages: [{ id: 'main', title: 'Hauptmodell', easy: true, fields: [{ key: 'model', label: 'Live Lease Test', hint: 'Sandbox Lease' }] }] },
+        ];
+        sCtx.sandbox.stx = (_k, fb) => fb;
+        let curLang = 'de';
+        sCtx.sandbox.getLang = () => curLang;
+        sCtx.sandbox.window.__configCache = { 'ui.experience_mode': 'developer' };
+        sCtx.sandbox.renderSettingsContent = () => { contentRenderCalls++; };
+        const elMap = {
+            'settings-nav-pane': navPane,
+            'settings-nav-dynamic': dynEl,
+            'settings-search-header': hdrEl,
+            'settings-search-input': inpEl,
+            'settings-search-clear': clrEl,
+        };
+        sCtx.sandbox.document.getElementById = (id) => elMap[id] || null;
+        sCtx.sandbox.document.activeElement = inpEl;
+        vm.runInContext(`${evEsc[0]}\n${compEsc[0]}\n${composerSrc.slice(sStart, sEnd)}`, sCtx.sandbox, { filename: 'settings-search.js' });
+
+        inpEl.value = '   ';
+        sCtx.sandbox.handleSettingsSearch('   ');
+        assert.equal(clrEl.style.display, 'inline-flex', 'clear button must show even for whitespace-only search');
+
+        inpEl.value = 'Live ';
+        sCtx.sandbox.handleSettingsSearch('Live ');
+        inpEl.value = 'Live Lease';
+        sCtx.sandbox.handleSettingsSearch('Live Lease');
+        assert.equal(navRewrites, 0, 'handleSettingsSearch must NOT rewrite #settings-nav-pane when shell exists');
+        assert.equal(sCtx.sandbox.document.activeElement, inpEl, 'search input must retain focus');
+        assert.equal(inpEl.value, 'Live Lease', 'spaces in search input must be preserved');
+        assert.equal(clrEl.style.display, 'inline-flex', 'clear button must show when search non-empty');
+        assert.ok(dynEl.innerHTML.includes('Live Lease Test'), 'dynamic results container must render matching field');
+        assert.equal(contentRenderCalls, 0, 'typing in search must skip unnecessary full settings body re-renders');
+
+        // Switching language via global getLang() MUST rebuild #settings-search-header
+        curLang = 'en';
+        sCtx.sandbox.renderSettingsNav({ skipContent: true });
+        assert.equal(navRewrites, 1, 'language change must rebuild settings search header');
+    }
+
+    // 3. Desktop chat-history hide/show button & localStorage persistence + narrow drawer compatibility
+    {
+        assert.ok(html.includes('id="btn-hide-sessions-sidebar"'), 'sessions sidebar must have hide button');
+        assert.ok(html.includes('id="btn-toggle-sidebar"'), 'chat tabs bar must have sidebar toggle button');
+        assert.ok(css.includes('#pane-sessions.sidebar-collapsed'), 'app.css must support desktop sidebar collapse');
+        assert.ok(css.includes('#pane-sessions:not(.drawer-open)'), 'narrow media query must force closed drawer via !important');
+        const pane = createFakeElement('pane-sessions');
+        const resizer = createFakeElement('resizer-sessions');
+        const backdrop = createFakeElement('sidebar-drawer-backdrop');
+        const toggleBtn = createFakeElement('btn-toggle-sidebar');
+        const sbCtx = createSandbox();
+        sbCtx.sandbox.window.innerWidth = 1440;
+        const map = {
+            'pane-sessions': pane,
+            'resizer-sessions': resizer,
+            'sidebar-drawer-backdrop': backdrop,
+            'btn-toggle-sidebar': toggleBtn,
+        };
+        sbCtx.sandbox.document.getElementById = (id) => map[id] || null;
+        const sbStart = eventsSrc.indexOf('const SESSIONS_SIDEBAR_COLLAPSED_KEY =');
+        const sbEnd = eventsSrc.indexOf('function switchSidebarTab(tab)', sbStart);
+        assert.ok(sbStart !== -1 && sbEnd > sbStart, 'must slice sidebar toggle helpers');
+        vm.runInContext(eventsSrc.slice(sbStart, sbEnd), sbCtx.sandbox, { filename: 'sidebar-toggle.js' });
+
+        sbCtx.sandbox.toggleSessionsSidebar(false);
+        assert.equal(pane.classList.contains('sidebar-collapsed'), true);
+        assert.equal(pane.style.display, '', 'desktop toggle must clear inline display so CSS controls visibility cleanly');
+        assert.equal(toggleBtn.classList.contains('is-collapsed'), true);
+        assert.equal(sbCtx.sandbox.localStorage.getItem('hermes.pane.sessions.collapsed'), '1');
+
+        // Narrow viewport toggle uses drawer-open cleanly
+        sbCtx.sandbox.window.innerWidth = 700;
+        sbCtx.sandbox.toggleSessionsSidebar(true);
+        assert.equal(pane.classList.contains('drawer-open'), true);
+        sbCtx.sandbox.toggleSessionsSidebar(false);
+        assert.equal(pane.classList.contains('drawer-open'), false);
+
+        // Desktop restore keeps persisted collapsed state
+        sbCtx.sandbox.window.innerWidth = 1440;
+        pane.classList.remove('sidebar-collapsed');
+        sbCtx.sandbox.restoreSessionsSidebarState();
+        assert.equal(pane.classList.contains('sidebar-collapsed'), true);
+
+        sbCtx.sandbox.toggleSessionsSidebar();
+        assert.equal(pane.classList.contains('sidebar-collapsed'), false);
+        assert.equal(sbCtx.sandbox.localStorage.getItem('hermes.pane.sessions.collapsed'), '0');
+    }
+
+    // 4. Auto-dismissing butterbar with hover pause, manual X hover-reset & warning duration
+    {
+        const bb = createFakeElement('butterbar');
+        const listeners = {};
+        bb.addEventListener = (evt, fn) => { listeners[evt] = fn; };
+        const lbl = createFakeElement('butterbar-text');
+        const expBtn = createFakeElement('butterbar-open-export-btn');
+        const scheduled = [];
+        let clearedIds = [];
+        let nextTid = 1;
+        const bbCtx = createSandbox();
+        bbCtx.sandbox.setTimeout = (fn, ms) => {
+            const id = nextTid++;
+            scheduled.push({ id, fn, ms });
+            return id;
+        };
+        bbCtx.sandbox.clearTimeout = (id) => { clearedIds.push(id); };
+        bbCtx.sandbox.requestAnimationFrame = (fn) => fn();
+        const map = { 'butterbar': bb, 'butterbar-text': lbl, 'butterbar-open-export-btn': expBtn };
+        bbCtx.sandbox.document.getElementById = (id) => map[id] || null;
+        const bStart = panelsSrc.indexOf('function showButterbarNotice(text, opts)');
+        const bEnd = panelsSrc.indexOf('function openRecoveryModal()', bStart);
+        assert.ok(bStart !== -1 && bEnd > bStart, 'must slice butterbar helpers');
+        vm.runInContext(panelsSrc.slice(bStart, bEnd), bbCtx.sandbox, { filename: 'butterbar.js' });
+
+        bbCtx.sandbox.showButterbarNotice('✔ Gespeichert');
+        assert.equal(bb.style.display, 'flex');
+        assert.equal(scheduled.length, 1);
+        assert.equal(scheduled[0].ms, 4800);
+        // Hover pauses timer, manual dismiss resets hover pause even without mouseleave
+        listeners.mouseenter();
+        assert.ok(clearedIds.includes(scheduled[0].id), 'mouseenter must pause auto-dismiss timer');
+        bbCtx.sandbox.dismissButterbar();
+        assert.equal(bb.style.display, 'none');
+        // Next notice MUST schedule auto-dismiss (not stuck paused!)
+        bbCtx.sandbox.showButterbarNotice('✔ Nächster Hinweis');
+        assert.equal(scheduled.length, 2, 'notice after manual dismiss while hovered must still auto-dismiss');
+        scheduled[1].fn();
+        assert.equal(bb.style.display, 'none');
+
+        // Warning / stop icon stays visible longer (8s)
+        bbCtx.sandbox.showButterbarNotice('⛔ Gestoppt');
+        assert.equal(scheduled[scheduled.length - 1].ms, 8000);
+        // Sticky opts suppresses auto-dismiss
+        const beforeSticky = scheduled.length;
+        bbCtx.sandbox.showButterbarNotice('Persistenter Hinweis', { sticky: true });
+        assert.equal(scheduled.length, beforeSticky);
+    }
+
+    // 5. Folder candidate extractor & auto-RO composer hook (M-03 regex & H-01 dismissed canonical defense)
+    {
+        const fCtx = createSandbox();
+        const evEsc = eventsSrc.match(/function escapeHtml\(text\)\s*\{[\s\S]*?\n        \}/);
+        const compEsc = composerSrc.match(/function escComposerAttr\(s\)\s*\{[\s\S]*?\n        \}/);
+        const fStart = composerSrc.indexOf('// v0.5.24: Automatische Ordnerpfad-Erkennung');
+        const fEnd = composerSrc.indexOf('function handleChatInput(val)', fStart);
+        assert.ok(evEsc && compEsc && fStart !== -1 && fEnd > fStart, 'must slice folder detection helpers');
+        fCtx.sandbox.API_BASE = 'http://127.0.0.1:8808';
+        fCtx.sandbox.window.__globalCwdState = { cwd: 'C:\\AI\\Hermes_rust', all_dirs: ['C:\\AI\\Hermes_rust'] };
+        const postCalls = [];
+        fCtx.sandbox.fetch = async (url, init) => {
+            postCalls.push({ url, body: JSON.parse(init.body) });
+            return { ok: true, json: async () => ({ ok: true, added: ['D:\\Projekte\\KundeX'], cwd: 'C:\\AI\\Hermes_rust', extra_dirs: ['D:\\Projekte\\KundeX'], all_dirs: ['C:\\AI\\Hermes_rust', 'D:\\Projekte\\KundeX'], writable_dirs: [], workspace_readonly_default: true }) };
+        };
+        const notices = [];
+        fCtx.sandbox.showButterbarNotice = (m) => notices.push(m);
+        vm.runInContext(`${evEsc[0]}\n${compEsc[0]}\n${composerSrc.slice(fStart, fEnd)}`, fCtx.sandbox, { filename: 'folder-detect.js' });
+
+        const extracted = fCtx.sandbox.extractLocalFolderCandidatesFromText(
+            `Prüfe 'D:\\Projekte\\v2 final', "D:/Apps/Tool (v2)", "/home/alice/My Project", (D:\\Projekte\\KundeX), ignoriere C:\\ sowie /sandbox/test.html und https://example.com/home/foo`
+        );
+        assert.deepEqual(
+            Array.from(extracted),
+            ['D:\\Projekte\\v2 final', 'D:/Apps/Tool (v2)', '/home/alice/My Project', 'D:\\Projekte\\KundeX']
+        );
+        assert.equal(fCtx.sandbox.isFolderCoveredByKnownWorkspaces('C:\\AI\\Hermes_rust\\crates'), true);
+        assert.equal(fCtx.sandbox.isFolderCoveredByKnownWorkspaces('D:\\Projekte\\KundeX'), false);
+
+        const added = await fCtx.sandbox.autoRegisterPromptFoldersReadOnly('Pruefe D:\\Projekte\\KundeX');
+        assert.deepEqual(Array.from(added), ['D:\\Projekte\\KundeX']);
+        assert.equal(postCalls[0].body.action, 'add_readonly_auto');
+        assert.ok(Array.isArray(postCalls[0].body.dismissed_paths), 'must forward dismissed_paths to backend');
+        assert.ok(notices.some((n) => n.includes('Nur Lesen')));
+
+        // Dismissed folder must NOT be auto-registered even with repeated slashes (D:\Projekte\\Ignoriert)
+        fCtx.sandbox.dismissDetectedFolder('D:\\Projekte\\Ignoriert');
+        const skipped = await fCtx.sandbox.autoRegisterPromptFoldersReadOnly('Pruefe D:\\Projekte\\\\Ignoriert');
+        assert.deepEqual(Array.from(skipped), []);
+    }
+
+    // 6. Clearer Sandbox / Lease / Folder-grant texts present on leaf data-i18n nodes, i18n.js & i18n-settings.js (H-03)
+    assert.ok(html.includes('id="hermes-folder-detect-bar"'), 'composer must mount folder-detect bar');
+    assert.ok(html.includes('data-i18n="chat_live_sandbox_title"'), 'live menu must use leaf data-i18n nodes');
+    assert.ok(html.includes('data-i18n="modal_cwd_chat_hint_title"'), 'cwd modal must use leaf data-i18n nodes');
+    assert.ok(html.includes('chat_live_manage_folders'), 'live menu must link to project folder permissions');
+    assert.ok(i18nSrc.includes('sidebar_hide_tip') && i18nSrc.includes('folder_detect_add_btn') && i18nSrc.includes('modal_cwd_shared_title'), 'i18n.js must cover new DE/EN keys');
+    assert.ok(settingsSrc.includes('Fester Austausch-Ordner / Immer-Mount (/shared)'), 'settings-panel.js must use clear /shared label');
+    assert.ok(i18nSettingsSrc.includes('Fester Austausch-Ordner / Immer-Mount (/shared)') && i18nSettingsSrc.includes('Shared Exchange Folder / Always-Mount (/shared)'), 'i18n-settings.js must carry updated DE & EN labels so localizeSettingsSections does not revert them');
 })();
 
 console.log('ui_controllers_test.mjs: all assertions passed');

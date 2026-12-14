@@ -187,6 +187,7 @@ function applyLanguage() {
     }
     if (typeof syncSecurityFailClosedBadges === 'function') syncSecurityFailClosedBadges();
     if (typeof updateForkProvenanceBanner === 'function') updateForkProvenanceBanner();
+    if (typeof syncSessionsSidebarToggleUi === 'function') syncSessionsSidebarToggleUi();
 }
 function setLanguage(code, opts) {
     const o = opts || {};
