@@ -172,6 +172,24 @@ impl GatewayServer {
             guardrails = guardrails
                 .with_session_attachments_dir(own_att.to_str())
                 .with_session_sandbox_dir(own_sb.to_str());
+            if !hermes_agent::is_external_protocol_or_platform_session(sid) {
+                let lease_st = hermes_state::sync_scope_profile_db(Arc::clone(&db_cur), || {
+                    hermes_agent::approval::live_lease_status(sid)
+                });
+                if lease_st.lease_active {
+                    if lease_st.lease_scope == hermes_agent::approval::LeaseScope::FullHost.as_str()
+                    {
+                        guardrails.sandbox_mode = "unrestricted".to_string();
+                        guardrails.sandbox_workspace_readonly = false;
+                        guardrails.workspace_lease_only = false;
+                    } else if lease_st.lease_scope
+                        == hermes_agent::approval::LeaseScope::Workspace.as_str()
+                    {
+                        guardrails.sandbox_workspace_readonly = false;
+                        guardrails.workspace_lease_only = true;
+                    }
+                }
+            }
         }
         let raw_trimmed = query.path.trim();
         let resolved_path = match guardrails.resolve_virtual_path(raw_trimmed, false) {
@@ -455,7 +473,7 @@ impl GatewayServer {
                 "Pfad '{trimmed}' existiert nicht oder ist kein Verzeichnis."
             ));
         };
-        if hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&meta) || !meta.is_dir() {
+        if hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(target, &meta) || !meta.is_dir() {
             return Err(format!(
                 "Pfad '{trimmed}' ist ein Symlink/Junction oder kein gültiges Verzeichnis."
             ));
@@ -1108,7 +1126,7 @@ impl GatewayServer {
         let sb_dir = hermes_tools::GuardrailConfig::session_sandbox_dir(&profile_name, &session_id);
         let mut files: Vec<serde_json::Value> = Vec::new();
         if let Ok(meta) = std::fs::symlink_metadata(&sb_dir)
-            && !hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&meta)
+            && !hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(&sb_dir, &meta)
             && meta.is_dir()
         {
             let base_real =
@@ -1296,7 +1314,7 @@ impl GatewayServer {
         let Ok(proj_meta) = std::fs::symlink_metadata(&proj_root) else {
             return Json(json!({ "ok": false, "error": "Ziel-Projektverzeichnis existiert nicht." }));
         };
-        if hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&proj_meta)
+        if hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(&proj_root, &proj_meta)
             || !proj_meta.is_dir()
         {
             return Json(json!({ "ok": false, "error": "Ziel-Projektverzeichnis ist ungültig." }));
@@ -1305,7 +1323,7 @@ impl GatewayServer {
         for seg in &dest_segments {
             dest_path.push(seg);
             if let Ok(m) = std::fs::symlink_metadata(&dest_path)
-                && hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&m)
+                && hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(&dest_path, &m)
             {
                 return Json(json!({
                     "ok": false,
@@ -1419,7 +1437,7 @@ impl GatewayServer {
             let Ok(meta) = std::fs::symlink_metadata(&sb_dir) else {
                 continue;
             };
-            if hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&meta) || !meta.is_dir() {
+            if hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(&sb_dir, &meta) || !meta.is_dir() {
                 continue;
             }
             let base_real =
@@ -1484,7 +1502,7 @@ impl GatewayServer {
             };
             // Audit HIGH-1: Sowohl Symlinks als auch Windows-NTFS-Junctions/Reparse-Points
             // blockieren + kanonisches Containment unter `base_real` erzwingen.
-            if hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&m) {
+            if hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(&p, &m) {
                 continue;
             }
             let p_real =

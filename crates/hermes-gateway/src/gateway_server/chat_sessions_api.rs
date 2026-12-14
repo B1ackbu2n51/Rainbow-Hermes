@@ -463,6 +463,7 @@ impl GatewayServer {
                         // Phase 4: Denkprozess für Live-Sync (🧠-Block in anderen Tabs/Clients)
                         "reasoning": turn.reasoning.clone(),
                         "tool_calls_count": turn.tool_calls.len(),
+                        "aborted": turn.aborted,
                         "prompt_tokens": turn.prompt_tokens,
                         "completion_tokens": turn.completion_tokens,
                         "total_tokens": turn_total_tokens,

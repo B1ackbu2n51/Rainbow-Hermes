@@ -168,7 +168,9 @@ impl LoopGuard {
                 self.last_error_sig = Some(err.to_string());
                 self.consecutive_error_repeats = 1;
             }
-            if let Some(target_key) = normalize_target_from_call_or_error(call_sig, Some(err)) {
+            if !is_code_or_policy_progress_error(err)
+                && let Some(target_key) = normalize_target_from_call_or_error(call_sig, Some(err))
+            {
                 let count = self.target_failure_counts.entry(target_key.clone()).or_insert(0);
                 *count += 1;
                 if *count >= 2 {
@@ -693,6 +695,36 @@ fn normalize_readonly_probe_key(call_sig: &str) -> Option<String> {
     Some(format!("{tool_norm}:{target}"))
 }
 
+/// v0.6.0 (Paket A): Unterscheidet aktive Compile-/Syntax-/ExecutionPolicy-Debugging-Fehler
+/// von echten Missing-File-Fehlern, damit iteratives Fixen derselben Datei keinen falschen
+/// `RepeatedTargetFailure`-Loop-Guard auslöst.
+fn is_code_or_policy_progress_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    if low.contains("nicht gefunden")
+        || low.contains("existiert nicht")
+        || low.contains("no such file")
+        || low.contains("file not found")
+        || low.contains("pathnotfound")
+        || low.contains("cannot find path")
+        || low.contains("does not exist")
+    {
+        return false;
+    }
+    low.contains("parsererror")
+        || low.contains("syntaxerror")
+        || low.contains("indentationerror")
+        || low.contains("nameerror")
+        || low.contains("typeerror")
+        || low.contains("attributeerror")
+        || low.contains("pssecurityexception")
+        || low.contains("memoryerror")
+        || low.contains("error cs")
+        || low.contains("error msb")
+        || low.contains("compilation failed")
+        || low.contains("build failed")
+        || low.contains("cannot compile")
+}
+
 pub(crate) fn is_mutating_call_batch(call_sig: &str) -> bool {
     // Hinweis: Shell-Pipelines enthalten selbst `|`, daher erst Top-Level-Tool-Name prüfen.
     if let Some((first_tool, first_args)) = call_sig.split_once(':')
@@ -710,6 +742,9 @@ pub(crate) fn is_mutating_call_batch(call_sig: &str) -> bool {
                 | "terminal_exec"
                 | "process_manage"
                 | "memory"
+                | "folder_memory"
+                | "markdown_doc_write"
+                | "skill_manage"
                 | "todo_list"
                 | "goal_manage"
                 | "execute_code"
@@ -1080,5 +1115,25 @@ mod tests {
         ));
         assert_eq!(g4.record_approval_denial("terminal_exec", "rm foo"), 1);
         assert_eq!(g4.record_approval_denial("terminal_exec", "rm foo"), 2);
+    }
+
+    #[test]
+    fn v060_skill_manage_mutating_and_syntax_error_not_target_failure() {
+        assert!(is_mutating_call_batch(r#"skill_manage:{"action":"patch","name":"demo"}"#));
+        assert!(is_mutating_call_batch(r#"folder_memory:{"action":"append"}"#));
+        assert!(is_mutating_call_batch(r#"markdown_doc_write:{"path":"plan.md"}"#));
+
+        // Two distinct syntax/compile errors on the same script must NOT trigger RepeatedTargetFailure
+        let mut g = LoopGuard::new(true, 2);
+        let a1 = g.record_step(
+            r#"terminal_exec:{"cmd":"python script.py"}"#,
+            Some("SyntaxError: invalid syntax in script.py line 10"),
+        );
+        assert_eq!(a1, LoopAction::Continue);
+        let a2 = g.record_step(
+            r#"terminal_exec:{"cmd":"python script.py --retry"}"#,
+            Some("ParserError: unexpected token in script.py line 14"),
+        );
+        assert_eq!(a2, LoopAction::Continue, "distinct syntax errors are debugging progress, not missing-file loops");
     }
 }

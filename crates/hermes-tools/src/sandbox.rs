@@ -444,10 +444,10 @@ impl SandboxLimits {
     }
 
     /// Aktiviert explizit vom Menschen freigegebene Live-PC-Ausführung (1-Shot oder zeitlich
-    /// begrenzter Stufe-2-Live-PC-Lease). Hebt das Sandbox-Strict-/Namespace-Gate und Restricted-Token/
-    /// Landlock-Projektzaun für diesen direkten Host-Aufruf auf (`blocked_paths`,
-    /// `prevent_destructive`, `is_credential_store_command` und Audit-Log bleiben im Aufrufer
-    /// weiterhin vollständig aktiv; Job-Object/Process-Group-Cleanup bleibt bestehen).
+    /// begrenzter Stufe-2-Live-PC-Lease). Hebt das Sandbox-Strict-/Namespace-Gate, Restricted-Token/
+    /// Landlock-Projektzaun sowie das isolierte Sandbox-RAM-Limit (`sandbox_max_memory_mb`, v0.6.0)
+    /// für diesen direkten Host-Aufruf auf (`blocked_paths`, `prevent_destructive`,
+    /// `is_credential_store_command`, Audit-Log und Job-Object/Process-Group-Cleanup bleiben bestehen).
     pub fn with_live_host_execution(mut self) -> Self {
         self.strict_profile = false;
         self.require_network_isolation = false;
@@ -455,6 +455,7 @@ impl SandboxLimits {
         self.windows_restricted_token = false;
         self.windows_low_integrity = false;
         self.workspace_readonly = false;
+        self.max_memory_mb = None;
         self.sandbox_mode = Some("unrestricted".to_string());
         self
     }

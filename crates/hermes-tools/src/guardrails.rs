@@ -573,6 +573,10 @@ pub struct GuardrailConfig {
     /// Schreiben ist dann nur in `/sandbox`, explizit in `sandbox_writable_dirs` freigegebenen
     /// Ordnern sowie einem optionalen RW-Immer-Mount (`/shared`) erlaubt.
     pub sandbox_workspace_readonly: bool,
+    /// v0.6.0 (Paket B): Bei aktivem Stufe-1-Workspace-Lease (`WorkspaceOnly`) sind nur die
+    /// konfigurierten Projekt-/Arbeitsverzeichnisse schreibbar — auch im `sandbox_mode="home"`
+    /// darf nicht der gesamte Benutzerordner (`%USERPROFILE%`) beschrieben werden.
+    pub workspace_lease_only: bool,
     /// v0.5.13: Explizit je Ordner auch im Sandbox-Modus (ohne Lease) schreibbare Verzeichnisse —
     /// `terminal.sandbox_writable_dirs`.
     pub sandbox_writable_dirs: Vec<String>,
@@ -749,6 +753,7 @@ impl GuardrailConfig {
             url_domain_whitelist: list("permissions.url_domain_whitelist"),
             allow_workspace_builds: bool_cfg("permissions.allow_workspace_builds", false),
             allow_workspace_scripts: bool_cfg("permissions.allow_workspace_scripts", false),
+            workspace_lease_only: false,
         }
     }
 
@@ -1272,6 +1277,141 @@ impl GuardrailConfig {
         false
     }
 
+    /// v0.6.0 (Paket B): Prüft, ob ein Windows-Reparse-Tag zu einem harmlosen Cloud-Files-/OneDrive-
+    /// Platzhalter (`IO_REPARSE_TAG_CLOUD*` = `0x9000_001A..0x9000_F01A` oder `IO_REPARSE_TAG_ONEDRIVE`
+    /// = `0x8000_0021`) gehört. Symlinks (`0xA000_000C`), NTFS-Junctions (`0xA000_0003`),
+    /// AppExecLinks (`0x8000_001B`) sowie unbekannte Tags liefern fail-closed `false`.
+    pub fn is_benign_windows_cloud_reparse_tag(tag: u32) -> bool {
+        (tag & !0x0000_F000) == 0x9000_001A || tag == 0x8000_0021
+    }
+
+    #[cfg(windows)]
+    fn windows_reparse_tag_for_path(path: &std::path::Path) -> Option<u32> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FindClose, FindFirstFileW, WIN32_FIND_DATAW,
+        };
+        let raw = path.to_string_lossy();
+        let after_verbatim = raw.strip_prefix(r"\\?\").unwrap_or(raw.as_ref());
+        // Wildcards (`*`, `?`) würden FindFirstFileW auf fremde Einträge matchen → fail-closed ablehnen.
+        if after_verbatim.is_empty() || after_verbatim.contains(['*', '?']) {
+            return None;
+        }
+        // Laufwerkswurzel (`C:\` oder `\\?\C:\`) nicht kürzen; sonst abschließende Slashes entfernen.
+        let is_drive_root = after_verbatim.len() == 3
+            && after_verbatim.as_bytes()[0].is_ascii_alphabetic()
+            && after_verbatim.as_bytes()[1] == b':'
+            && matches!(after_verbatim.as_bytes()[2], b'\\' | b'/');
+        let trimmed = if is_drive_root {
+            raw.as_ref()
+        } else {
+            raw.trim_end_matches(['\\', '/'])
+        };
+        if trimmed.is_empty() {
+            return None;
+        }
+        let wide: Vec<u16> = std::ffi::OsStr::new(trimmed)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is NUL-terminated UTF-16; `data` is POD and closed immediately on valid handle.
+        unsafe {
+            let mut data: WIN32_FIND_DATAW = std::mem::zeroed();
+            let handle = FindFirstFileW(wide.as_ptr(), &mut data);
+            if handle == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            FindClose(handle);
+            // Laut MSDN ist `dwReserved0` nur gültig, wenn `FILE_ATTRIBUTE_REPARSE_POINT` (0x0400) gesetzt ist.
+            if (data.dwFileAttributes & 0x0400) == 0 {
+                return None;
+            }
+            Some(data.dwReserved0)
+        }
+    }
+
+    /// v0.6.0 (Paket B): Pfad-bewusste Symlink-/NTFS-Junction-Erkennung.
+    /// Unter Windows werden OneDrive-/Cloud-Files-Platzhalter (`IO_REPARSE_TAG_CLOUD*`,
+    /// `IO_REPARSE_TAG_ONEDRIVE`) erlaubt, während Symlinks, NTFS-Junctions (`mklink /J`),
+    /// AppExecLinks und nicht abfragbare Reparse-Points weiterhin fail-closed blockiert bleiben.
+    pub fn is_symlink_or_reparse_at(path: &std::path::Path, meta: &std::fs::Metadata) -> bool {
+        if meta.file_type().is_symlink() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if (meta.file_attributes() & 0x0400) != 0 {
+                if let Some(tag) = Self::windows_reparse_tag_for_path(path)
+                    && Self::is_benign_windows_cloud_reparse_tag(tag)
+                {
+                    return false;
+                }
+                return true;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+        }
+        false
+    }
+
+    /// v0.6.0 (Paket B): Normalisiert Host-Pfad-Eingaben (z. B. WSL-`/mnt/<drive>/...` → `<DRIVE>:\...`
+    /// auf Windows sowie führendes `~/` / `~\` → Benutzerprofil), ohne virtuelle Sandbox-Präfixe
+    /// (`/workspace`, `/sandbox`, `/shared`, `/skills`, `/attachments`) zu verändern.
+    pub fn normalize_host_path_input(raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        #[cfg(windows)]
+        {
+            let b = trimmed.as_bytes();
+            if b.len() >= 6
+                && b[0..5].eq_ignore_ascii_case(b"/mnt/")
+                && b[5].is_ascii_alphabetic()
+                && (b.len() == 6 || b[6] == b'/' || b[6] == b'\\')
+            {
+                let drive = (b[5] as char).to_ascii_uppercase();
+                let rest = trimmed.get(6..).unwrap_or("").trim_start_matches(['/', '\\']);
+                if rest.is_empty() {
+                    return format!("{drive}:\\");
+                }
+                return format!("{drive}:\\{}", rest.replace('/', "\\"));
+            }
+        }
+        if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+            let home = std::env::var("USERPROFILE")
+                .or_else(|_| std::env::var("HOME"))
+                .unwrap_or_default();
+            let home_trimmed = home.trim().trim_end_matches(['/', '\\']);
+            if !home_trimmed.is_empty() {
+                if trimmed == "~" {
+                    return home_trimmed.to_string();
+                }
+                let raw_rest = &trimmed[2..];
+                // Audit C-1: Niemals absolute/UNC-/Device-/Laufwerks-Reste per `Path::join`
+                // das `home_trimmed`-Präfix verwerfen lassen (z. B. `~/\\attacker\share` oder `~/C:\...`)!
+                if raw_rest.starts_with(['/', '\\'])
+                    || raw_rest.contains(':')
+                    || std::path::Path::new(raw_rest).is_absolute()
+                {
+                    return trimmed.to_string();
+                }
+                if raw_rest.is_empty() {
+                    return home_trimmed.to_string();
+                }
+                return std::path::Path::new(home_trimmed)
+                    .join(raw_rest)
+                    .to_string_lossy()
+                    .into_owned();
+            }
+        }
+        trimmed.to_string()
+    }
+
     /// v0.5.18 (Audit HIGH-3): Erkennt reservierte Windows-DOS-Gerätenamen (`CON`, `PRN`, `AUX`,
     /// `NUL`, `COM1..9`, `LPT1..9`, inkl. Erweiterungen wie `NUL.txt`).
     pub fn is_windows_reserved_device_segment(seg: &str) -> bool {
@@ -1311,7 +1451,7 @@ impl GuardrailConfig {
             let mut cur = std::path::Path::new(&raw);
             loop {
                 if let Ok(meta) = std::fs::symlink_metadata(cur)
-                    && Self::is_symlink_or_reparse_meta(&meta)
+                    && Self::is_symlink_or_reparse_at(cur, &meta)
                 {
                     return true;
                 }
@@ -1950,7 +2090,7 @@ impl GuardrailConfig {
         let mut cur = p;
         loop {
             if let Ok(meta) = std::fs::symlink_metadata(cur)
-                && Self::is_symlink_or_reparse_meta(&meta)
+                && Self::is_symlink_or_reparse_at(cur, &meta)
                 && let Ok(link_target) = std::fs::read_link(cur)
             {
                 let mut resolved = if link_target.is_absolute() {
@@ -1997,6 +2137,20 @@ impl GuardrailConfig {
         let is_env_template = norm.ends_with(".env.example")
             || norm.ends_with(".env.sample")
             || norm.ends_with(".env.template");
+        // v0.6.0 (Paket B): Code-Dateien mit `.env.` im Namen (z. B. `app.env.ts`, `config.env.cs`,
+        // `client.env.d.ts`) nicht pauschal durch `"*.env.*"` sperren — echte Dotfiles (`.env`,
+        // `.env.local`, `.env.production`, `.env.ts`, `staging.env.local`, `prod.env`) bleiben gesperrt!
+        let file_basename = norm.rsplit(['\\', '/']).next().unwrap_or(&norm);
+        let is_named_env_code_file = !file_basename.starts_with(".env.")
+            && !file_basename.contains(':')
+            && file_basename.contains(".env.")
+            && [
+                ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".cs", ".rs", ".py", ".go", ".java",
+                ".kt", ".rb", ".php", ".c", ".cpp", ".h", ".hpp", ".md", ".html", ".css", ".scss",
+                ".vue", ".svelte",
+            ]
+            .iter()
+            .any(|ext| file_basename.ends_with(ext));
         self.blocked_paths.iter().any(|entry| {
             let e_raw = entry.trim();
             if is_env_template
@@ -2005,6 +2159,9 @@ impl GuardrailConfig {
                     ".env" | r"*\.env" | "*.env" | ".env.*" | r"*\.env.*" | "*.env.*"
                 )
             {
+                return false;
+            }
+            if is_named_env_code_file && e_raw == "*.env.*" {
                 return false;
             }
             let e_slash_norm = e_raw.replace('/', "\\");
@@ -2532,7 +2689,7 @@ impl GuardrailConfig {
         }
         if Self::is_virtual_shared_path(raw) {
             let mode = parse_always_mount_mode(&self.always_mount_mode);
-            if is_write && mode != "rw" {
+            if is_write && mode != "rw" && self.sandbox_mode != "unrestricted" {
                 return Err(format!(
                     "Schreibzugriff auf Immer-Mount (/shared) blockiert (Modus '{mode}' — stelle auf 'rw' oder schreibe nach /sandbox)."
                 ));
@@ -3071,7 +3228,7 @@ impl GuardrailConfig {
         let mut bases: Vec<std::path::PathBuf> = Vec::new();
         for b in [own_base, parent_base].into_iter().flatten() {
             if let Ok(meta) = std::fs::symlink_metadata(&b)
-                && !Self::is_symlink_or_reparse_meta(&meta)
+                && !Self::is_symlink_or_reparse_at(&b, &meta)
                 && meta.is_dir()
             {
                 bases.push(b);
@@ -3097,7 +3254,7 @@ impl GuardrailConfig {
             for seg in &segments {
                 cursor.push(seg);
                 if let Ok(meta) = std::fs::symlink_metadata(&cursor)
-                    && Self::is_symlink_or_reparse_meta(&meta)
+                    && Self::is_symlink_or_reparse_at(&cursor, &meta)
                 {
                     return Err(format!("Symlink/Junction in /sandbox blockiert: {}", trimmed));
                 }
@@ -3186,7 +3343,7 @@ impl GuardrailConfig {
                 raw_base
             ));
         };
-        if Self::is_symlink_or_reparse_meta(&base_meta) || !base_meta.is_dir() {
+        if Self::is_symlink_or_reparse_at(&base, &base_meta) || !base_meta.is_dir() {
             return Err(format!(
                 "Immer-Mount-Verzeichnis (/shared) ist kein gültiger Ordner (Symlink/Junction blockiert): {}",
                 raw_base
@@ -3196,7 +3353,7 @@ impl GuardrailConfig {
         for seg in &segments {
             joined.push(seg);
             if let Ok(meta) = std::fs::symlink_metadata(&joined)
-                && Self::is_symlink_or_reparse_meta(&meta)
+                && Self::is_symlink_or_reparse_at(&joined, &meta)
             {
                 return Err(format!("Symlink/Junction in /shared blockiert: {}", trimmed));
             }
@@ -3272,7 +3429,7 @@ impl GuardrailConfig {
                 raw_base
             ));
         };
-        if Self::is_symlink_or_reparse_meta(&base_meta) || !base_meta.is_dir() {
+        if Self::is_symlink_or_reparse_at(&base, &base_meta) || !base_meta.is_dir() {
             return Err(format!(
                 "Skill-Verzeichnis (/skills) ist kein gültiger Ordner (Symlink/Junction blockiert): {}",
                 raw_base
@@ -3282,7 +3439,7 @@ impl GuardrailConfig {
         for seg in &segments {
             joined.push(seg);
             if let Ok(meta) = std::fs::symlink_metadata(&joined)
-                && Self::is_symlink_or_reparse_meta(&meta)
+                && Self::is_symlink_or_reparse_at(&joined, &meta)
             {
                 return Err(format!("Symlink/Junction in /skills blockiert: {}", trimmed));
             }
@@ -3316,7 +3473,7 @@ impl GuardrailConfig {
         let Ok(meta) = std::fs::symlink_metadata(raw_base) else {
             return false;
         };
-        if Self::is_symlink_or_reparse_meta(&meta) || !meta.is_dir() {
+        if Self::is_symlink_or_reparse_at(std::path::Path::new(raw_base), &meta) || !meta.is_dir() {
             return false;
         }
         let base_real = Self::canonical_or_normalized(raw_base);
@@ -4017,7 +4174,7 @@ impl GuardrailConfig {
             }
             if Self::is_virtual_shared_path(trimmed) {
                 let mode = parse_always_mount_mode(&self.always_mount_mode);
-                if is_write && mode != "rw" {
+                if is_write && mode != "rw" && self.sandbox_mode != "unrestricted" {
                     return Err(format!(
                         "{verb} auf Immer-Mount (/shared) blockiert (Modus '{mode}' — stelle den Immer-Mount auf 'rw' oder schreibe nach /sandbox): {trimmed}"
                     ));
@@ -4032,6 +4189,16 @@ impl GuardrailConfig {
                 let resolved_s = resolved.to_string_lossy().into_owned();
                 return self.check_sandbox_containment_inner(&resolved_s, verb, is_write, false);
             }
+        }
+        let host_norm_owned = Self::normalize_host_path_input(trimmed);
+        let trimmed = host_norm_owned.as_str();
+        // Audit C-1: Nach Host-Normalisierung UNC-/NT-Device-Pfade sofort fail-closed ablehnen,
+        // BEVOR irgendein `symlink_metadata`- oder `canonicalize`-Syscall (SMB/NTLM-Leak) läuft!
+        if cfg!(windows) && Self::is_unc_or_nt_device_path(trimmed) {
+            return Err(format!(
+                "{verb} auf Windows UNC-/Device-Pfad blockiert: {}",
+                trimmed
+            ));
         }
         if trimmed.len() >= 2
             && trimmed.as_bytes()[0].is_ascii_alphabetic()
@@ -4076,7 +4243,7 @@ impl GuardrailConfig {
         // sowie Symlink-Komponenten innerhalb von /sandboxes, /attachments oder /shared ablehnen.
         if is_write
             && std::fs::symlink_metadata(&effective_path)
-                .is_ok_and(|m| m.file_type().is_symlink())
+                .is_ok_and(|m| Self::is_symlink_or_reparse_at(std::path::Path::new(&effective_path), &m))
         {
             return Err(format!(
                 "{verb} auf Symlink/Junction blockiert (Symlink-Schutz): {}",
@@ -4282,7 +4449,10 @@ impl GuardrailConfig {
                     return Ok(());
                 }
                 if Self::path_within_root(&target_real, &home_real) {
-                    if !is_write || !self.sandbox_workspace_readonly || in_writable_override {
+                    if !is_write
+                        || (!self.sandbox_workspace_readonly && !self.workspace_lease_only)
+                        || in_writable_override
+                    {
                         return Ok(());
                     }
                     return Err(format!(
@@ -4371,17 +4541,32 @@ impl GuardrailConfig {
                 .filter_map(|(pat, mask)| regex::Regex::new(pat).ok().map(|r| (r, mask)))
                 .collect()
             });
+        // Audit M-7: Nur horizontales Whitespace `[ \t]*` um `[=:]` (kein Zeilenumbruch-Match!)
+        // sowie vollständige gequotete Werte inkl. Leerzeichen (`"my secret pass"`) komplett maskieren.
         static KEY_ASSIGN_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(r"(?i)(?:^|[^A-Za-z0-9_])([A-Za-z0-9_]*(?:api[_-]?key|token|secret))([=:]\s*)\S+")
+            regex::Regex::new(r#"(?i)(?:^|[^A-Za-z0-9_])([A-Za-z0-9_]*(?:api[_-]?key|token|secret))(["']?[ \t]*[=:][ \t]*)("[^"\r\n]*"|'[^'\r\n]*'|\S+)"#)
                 .unwrap()
         });
         static PASS_FLAG_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(r"(?i)(--pass(?:word)?[=\s]+)\S+").unwrap()
+            regex::Regex::new(r#"(?i)(--pass(?:word)?(?:=[ \t]*|[ \t]+))("[^"\r\n]*"|'[^'\r\n]*'|\S+)"#).unwrap()
         });
         static PASS_ASSIGN_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(r"(?i)(?:^|[^A-Za-z0-9_])([A-Za-z0-9_]*(?:password|passwd|pwd))([=:]\s*)\S+")
+            regex::Regex::new(r#"(?i)(?:^|[^A-Za-z0-9_])([A-Za-z0-9_]*(?:password|passwd|pwd))(["']?[ \t]*[=:][ \t]*)("[^"\r\n]*"|'[^'\r\n]*'|\S+)"#)
                 .unwrap()
         });
+        fn split_quoted_or_delim(val: &str) -> (&str, &str, &str) {
+            if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
+                return ("\"", &val[1..val.len() - 1], "\"");
+            }
+            if val.len() >= 2 && val.starts_with('\'') && val.ends_with('\'') {
+                return ("'", &val[1..val.len() - 1], "'");
+            }
+            let trimmed = val.trim_end_matches(|c: char| {
+                matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '>')
+            });
+            let suffix = &val[trimmed.len()..];
+            ("", trimmed, suffix)
+        }
 
         let mut out = text.to_string();
         if self.redact_secrets {
@@ -4395,15 +4580,31 @@ impl GuardrailConfig {
                     };
                     let full = m0.as_str();
                     let k = m1.as_str();
+                    let val_raw = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+                    let (q_open, val_core, q_close) = split_quoted_or_delim(val_raw);
+                    // v0.6.0 (Paket A): .NET-Assembly-PublicKeyToken (16-Hex oder `null`) ist ein
+                    // öffentlicher Signatur-Hash, kein Secret — unverändert erhalten (inkl. Quotes!).
+                    if k.eq_ignore_ascii_case("PublicKeyToken")
+                        && (val_core.eq_ignore_ascii_case("null")
+                            || (val_core.len() == 16
+                                && val_core.bytes().all(|b| b.is_ascii_hexdigit())))
+                    {
+                        return full.to_string();
+                    }
                     let sep = caps.get(2).map(|m| m.as_str()).unwrap_or("=");
                     let prefix = &full[..(m1.start() - m0.start())];
-                    format!("{prefix}{k}{sep}****REDACTED****")
+                    format!("{prefix}{k}{sep}{q_open}****REDACTED****{q_close}")
                 })
                 .to_string();
         }
         if self.redact_passwords {
             out = PASS_FLAG_RE
-                .replace_all(&out, "$1****REDACTED****")
+                .replace_all(&out, |caps: &regex::Captures| {
+                    let lead = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                    let val_raw = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+                    let (q_open, _, q_close) = split_quoted_or_delim(val_raw);
+                    format!("{lead}{q_open}****REDACTED****{q_close}")
+                })
                 .to_string();
             out = PASS_ASSIGN_RE
                 .replace_all(&out, |caps: &regex::Captures| {
@@ -4413,8 +4614,10 @@ impl GuardrailConfig {
                     let full = m0.as_str();
                     let k = m1.as_str();
                     let sep = caps.get(2).map(|m| m.as_str()).unwrap_or("=");
+                    let val_raw = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+                    let (q_open, _, q_close) = split_quoted_or_delim(val_raw);
                     let prefix = &full[..(m1.start() - m0.start())];
-                    format!("{prefix}{k}{sep}****REDACTED****")
+                    format!("{prefix}{k}{sep}{q_open}****REDACTED****{q_close}")
                 })
                 .to_string();
         }
@@ -4943,6 +5146,7 @@ impl GuardrailConfig {
             } else {
                 self.sandbox_workspace_readonly
             },
+            workspace_lease_only: self.workspace_lease_only,
             sandbox_writable_dirs: if live.contains_key("terminal.sandbox_writable_dirs") {
                 parsed.sandbox_writable_dirs
             } else {
@@ -5282,6 +5486,7 @@ mod tests {
             project_dir: project_dir.map(|s| s.to_string()),
             extra_workspace_dirs: vec![],
             sandbox_workspace_readonly: false,
+            workspace_lease_only: false,
             sandbox_writable_dirs: vec![],
             always_mount_dir: None,
             always_mount_mode: "off".to_string(),
@@ -6795,5 +7000,73 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v060_reparse_tags_env_code_redaction_and_host_paths() {
+        // 1. OneDrive / Cloud Filter tags allowed; Symlink / Junction / AppExecLink / unknown fail-closed
+        assert!(GuardrailConfig::is_benign_windows_cloud_reparse_tag(0x9000_001A));
+        assert!(GuardrailConfig::is_benign_windows_cloud_reparse_tag(0x9000_301A));
+        assert!(GuardrailConfig::is_benign_windows_cloud_reparse_tag(0x8000_0021));
+        assert!(!GuardrailConfig::is_benign_windows_cloud_reparse_tag(0xA000_000C)); // SYMLINK
+        assert!(!GuardrailConfig::is_benign_windows_cloud_reparse_tag(0xA000_0003)); // MOUNT_POINT / Junction
+        assert!(!GuardrailConfig::is_benign_windows_cloud_reparse_tag(0x8000_001B)); // APPEXECLINK
+        assert!(!GuardrailConfig::is_benign_windows_cloud_reparse_tag(0x0000_0000));
+
+        // 2. Named code files with `.env.` allowed while real dotenv secrets remain blocked
+        let g = GuardrailConfig::default();
+        assert!(!g.path_blocked(r"C:\proj\src\app.env.ts"));
+        assert!(!g.path_blocked(r"C:\proj\src\config.env.cs"));
+        assert!(!g.path_blocked("/workspace/client.env.js"));
+        assert!(g.path_blocked(r"C:\proj\.env"));
+        assert!(g.path_blocked(r"C:\proj\.env.local"));
+        assert!(g.path_blocked(r"C:\proj\.env.ts"));
+        assert!(g.path_blocked(r"C:\proj\staging.env.local"));
+        assert!(g.path_blocked(r"C:\proj\prod.env"));
+
+        // 3. Redaction preserves .NET PublicKeyToken & quotes, redacts multi-word quoted passwords, no cross-newline leak
+        let xml = r#"<Reference Include="FactoorSharp, PublicKeyToken=31bf3856ad364e35" />"#;
+        let red_xml = g.redact_output(xml);
+        assert_eq!(red_xml, xml, "PublicKeyToken must not be redacted or lose closing quote");
+        let ini = "DeveloperPassword = SuperSecret99\npassword: \"my secret with spaces\"\ntoken:\nusername: alice\napi_key: \"sk_test_value123456789\"";
+        let red_ini = g.redact_output(ini);
+        assert!(!red_ini.contains("SuperSecret99"), "DeveloperPassword with spaces must be redacted: {red_ini}");
+        assert!(!red_ini.contains("secret") && !red_ini.contains("spaces"), "quoted multi-word password must be completely redacted: {red_ini}");
+        assert!(red_ini.contains("username: alice"), "token: newline must NOT redact next line: {red_ini}");
+        assert!(red_ini.contains("DeveloperPassword = ****REDACTED****"), "{red_ini}");
+        assert!(red_ini.ends_with('"'), "closing quote must be preserved: {red_ini}");
+
+        // 4. WSL /mnt/<drive> normalization & Audit C-1: `~/\\attacker\share` MUST NOT drop home into UNC!
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                GuardrailConfig::normalize_host_path_input("/mnt/d/KundenDaten/test.cs"),
+                r"D:\KundenDaten\test.cs"
+            );
+            assert_eq!(GuardrailConfig::normalize_host_path_input("/mnt/c"), r"C:\");
+            let unc_smuggle = r"~/\\attacker.example\share\x";
+            let norm_unc = GuardrailConfig::normalize_host_path_input(unc_smuggle);
+            assert!(
+                !norm_unc.starts_with(r"\\"),
+                "Audit C-1: ~/ + UNC must NEVER expand into raw UNC path, got: {norm_unc}"
+            );
+            assert!(
+                GuardrailConfig::default().write_allowed(r"\\attacker.example\share\x").is_err(),
+                "Audit C-1: UNC path must fail closed in write_allowed"
+            );
+        }
+
+        // 5. /shared writable under Stage-2 unrestricted even when always_mount_mode='ro'
+        let tmp = std::env::temp_dir().join(format!("hermes_v060_shared_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let mut g_unr = GuardrailConfig {
+            always_mount_dir: Some(tmp.to_string_lossy().into_owned()),
+            always_mount_mode: "ro".to_string(),
+            ..Default::default()
+        };
+        assert!(g_unr.resolve_virtual_path("/shared/out.txt", true).is_err());
+        g_unr.sandbox_mode = "unrestricted".to_string();
+        assert!(g_unr.resolve_virtual_path("/shared/out.txt", true).is_ok());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

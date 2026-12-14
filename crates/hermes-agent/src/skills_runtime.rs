@@ -334,6 +334,63 @@ pub fn upsert_skill_frontmatter(
     out
 }
 
+/// Audit H-1: Ersetzt einen bestehenden Top-Level-`name:`-Eintrag im YAML-Frontmatter einer
+/// `SKILL.md` sauber durch `new_name` (für `skill_manage action="rename"`).
+pub fn replace_skill_frontmatter_name(raw_content: &str, new_name: &str) -> String {
+    let safe_name: String = new_name
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(64)
+        .collect();
+    if safe_name.is_empty() {
+        return raw_content.to_string();
+    }
+    let normalized = raw_content.replace("\r\n", "\n");
+    let trimmed = normalized.trim_start_matches('\u{FEFF}');
+    let mut lines = trimmed.lines();
+    if lines.next().map(str::trim) == Some("---") {
+        let mut fm_lines: Vec<String> = Vec::new();
+        let mut replaced = false;
+        let mut found_end = false;
+        for line in lines.by_ref() {
+            if line.trim() == "---" {
+                found_end = true;
+                break;
+            }
+            let is_top_level = !line.starts_with(' ') && !line.starts_with('\t');
+            if is_top_level && line.trim_start().starts_with("name:") {
+                if !replaced {
+                    fm_lines.push(format!("name: {safe_name}"));
+                    replaced = true;
+                }
+                continue;
+            }
+            fm_lines.push(line.to_string());
+        }
+        if found_end {
+            if !replaced {
+                fm_lines.insert(0, format!("name: {safe_name}"));
+            }
+            let body: String = lines.collect::<Vec<_>>().join("\n");
+            let mut out = String::from("---\n");
+            for l in fm_lines {
+                out.push_str(&l);
+                out.push('\n');
+            }
+            out.push_str("---\n");
+            if !body.is_empty() {
+                out.push_str(&body);
+                if normalized.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            return out;
+        }
+    }
+    upsert_skill_frontmatter(raw_content, &safe_name, None, None, None)
+}
+
 /// Ergebnis eines rekursiv aufgelösten Skill-Bundles (Haupt-Skill + eingebundene Sub-Skills).
 #[derive(Debug, Clone)]
 pub struct ResolvedSkillBundle {
@@ -754,7 +811,7 @@ fn collect_skill_dirs_limited(
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        if hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&meta) || !meta.is_dir() {
+        if hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(&path, &meta) || !meta.is_dir() {
             continue;
         }
         let dir_name = path
@@ -774,7 +831,7 @@ fn collect_skill_dirs_limited(
         let skill_md = path.join("SKILL.md");
         if skill_md.is_file()
             && std::fs::symlink_metadata(&skill_md)
-                .map(|m| !hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&m))
+                .map(|m| !hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(&skill_md, &m))
                 .unwrap_or(false)
         {
             let meta = std::fs::read_to_string(&skill_md)
@@ -1045,6 +1102,48 @@ fn is_skill_stopword(tok: &str) -> bool {
     )
 }
 
+/// v0.6.0 (Paket A): Begrenzte Optimal-String-Alignment / Damerau-Levenshtein-Distanz
+/// (fängt z. B. Buchstabendreher wie `inovice` ↔ `invoice` mit Distanz 1 ab).
+pub(crate) fn damerau_levenshtein_bounded(a: &str, b: &str, max_dist: usize) -> usize {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let n = ac.len();
+    let m = bc.len();
+    if n.abs_diff(m) > max_dist {
+        return max_dist + 1;
+    }
+    if n == 0 {
+        return m;
+    }
+    if m == 0 {
+        return n;
+    }
+    let mut prev2 = vec![0usize; m + 1];
+    let mut prev1: Vec<usize> = (0..=m).collect();
+    let mut cur = vec![0usize; m + 1];
+    for i in 1..=n {
+        cur[0] = i;
+        let mut row_min = cur[0];
+        for j in 1..=m {
+            let cost = usize::from(ac[i - 1] != bc[j - 1]);
+            let mut v = (prev1[j] + 1).min(cur[j - 1] + 1).min(prev1[j - 1] + cost);
+            if i > 1 && j > 1 && ac[i - 1] == bc[j - 2] && ac[i - 2] == bc[j - 1] {
+                v = v.min(prev2[j - 2] + 1);
+            }
+            cur[j] = v;
+            if v < row_min {
+                row_min = v;
+            }
+        }
+        if row_min > max_dist {
+            return max_dist + 1;
+        }
+        std::mem::swap(&mut prev2, &mut prev1);
+        std::mem::swap(&mut prev1, &mut cur);
+    }
+    prev1[m]
+}
+
 /// Zerlegt Text (inkl. CamelCase, Buchstabe↔Ziffer-Grenzen wie `TimeLine13`, Pfade
 /// `D:\mycode\TLCustom`, Bindestriche) in normalisierte Such-Tokens plus gezielte technische
 /// Synonyme (z. B. `v13` ↔ `13`, `anpassung` → `customizing`).
@@ -1246,13 +1345,13 @@ pub fn select_and_preload_skills_for_turn(
             }
         };
 
-        // 1. Direkter Skill-Name oder `/skill-name` im Prompt
-        if prompt_lower.contains(&format!("/{name_lower}")) || prompt_lower.contains(&name_lower) {
-            score += 100;
-            push_term(&name_lower);
-        }
+        // 1. Direkter exakter Skill-Name oder `/skill-name` im Prompt
+        let exact_name_hit = prompt_lower.contains(&format!("/{name_lower}"))
+            || prompt_lower.contains(&name_lower);
 
-        // 2. Versions-Schutz (TimeLine V12.7 / V13 / V14 / V15 / V16-net4 / E4 nicht kreuzweise mischen)
+        // 2. Versions-Schutz ZUERST auswerten (Audit H-2): TimeLine V12.7 / V13 / V14 / V15 / V16-net4 / E4
+        //    dürfen niemals über Fuzzy-Matching kreuzweise gemischt werden!
+        let mut version_mismatch = false;
         if any_tl_version_mentioned {
             let grp_lower = meta
                 .group
@@ -1297,11 +1396,38 @@ pub fn select_and_preload_skills_for_turn(
                 _ => true,
             };
             if !matches_mentioned {
+                version_mismatch = true;
+                if !exact_name_hit {
+                    continue;
+                }
                 score -= 60;
             }
         }
 
-        // 3. Token-Treffer im Skill-Namen
+        let extract_digits = |s: &str| -> String { s.chars().filter(|c| c.is_ascii_digit()).collect() };
+        let name_digits = extract_digits(&name_lower);
+        if exact_name_hit {
+            score += 100;
+            push_term(&name_lower);
+        } else if !version_mismatch && name_lower.len() >= 10 {
+            // v0.6.0 Fuzzy-Tippfehler-Toleranz (z. B. `timeline-15-e-inovice-merge` → `timeline-15-e-invoice-merge`),
+            // aber Ziffernfolgen (Versionsnummern wie 13/14/15) MÜSSEN exakt übereinstimmen!
+            let fuzzy_slug_hit = prompt_lower
+                .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+                .any(|cand| {
+                    let c_clean = cand.trim_matches(['-', '_']);
+                    c_clean.len() >= 8
+                        && c_clean.len().abs_diff(name_lower.len()) <= 2
+                        && extract_digits(c_clean) == name_digits
+                        && damerau_levenshtein_bounded(c_clean, &name_lower, 2) <= 2
+                });
+            if fuzzy_slug_hit {
+                score += 85;
+                push_term(&name_lower);
+            }
+        }
+
+        // 3. Token-Treffer im Skill-Namen (exakt + Damerau-Levenshtein Distanz 1 für Tokens >= 5 Zeichen ohne Ziffern-Drift)
         let name_tokens: Vec<String> = name_lower
             .split(|c: char| !c.is_alphanumeric())
             .filter(|s| s.len() >= 2 && !is_skill_stopword(s))
@@ -1311,6 +1437,18 @@ pub fn select_and_preload_skills_for_turn(
         for nt in &name_tokens {
             if query_tokens.contains(nt) {
                 score += 18;
+                name_hits += 1;
+                push_term(nt);
+            } else if nt.len() >= 5
+                && !nt.chars().any(|c| c.is_ascii_digit())
+                && query_tokens.iter().any(|qt| {
+                    qt.len() >= 5
+                        && !qt.chars().any(|c| c.is_ascii_digit())
+                        && qt.len().abs_diff(nt.len()) <= 1
+                        && damerau_levenshtein_bounded(qt, nt, 1) <= 1
+                })
+            {
+                score += 14;
                 name_hits += 1;
                 push_term(nt);
             }
@@ -1497,9 +1635,9 @@ pub fn select_and_preload_skills_for_turn(
 
 // ── Feature 3 (v0.5.21): Screenrecord + Skill-Lernen aus dem Gesehenen ───────────────────────
 
-pub const MAX_RECORDED_SKILL_FRAMES: usize = 20;
+pub const MAX_RECORDED_SKILL_FRAMES: usize = 40;
 pub const MAX_RECORDED_FRAME_BYTES: usize = 2 * 1024 * 1024;
-pub const MAX_RECORDED_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_RECORDED_TOTAL_BYTES: usize = 24 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct RecordedSkillFrame {
@@ -1561,7 +1699,10 @@ pub fn validate_recorded_frames(frames: &[RecordedSkillFrame]) -> Result<(), Str
         }
         total_bytes = total_bytes.saturating_add(trimmed.len());
         if total_bytes > MAX_RECORDED_TOTAL_BYTES {
-            return Err("Gesamtgröße aller Keyframes überschreitet das 16-MiB-Limit.".to_string());
+            let max_mib = MAX_RECORDED_TOTAL_BYTES / (1024 * 1024);
+            return Err(format!(
+                "Gesamtgröße aller Keyframes überschreitet das {max_mib}-MiB-Limit."
+            ));
         }
     }
     Ok(())
@@ -1749,8 +1890,12 @@ pub async fn extract_skill_from_recording(
         .or_else(|| configs.get("model.default").filter(|m| !m.trim().is_empty()).cloned())
         .unwrap_or_else(|| "default".to_string());
 
-    let timeout_secs =
-        crate::AgentLoop::resolve_timeout_secs(configs, &["vision.timeout", "agent.timeout"], 180);
+    let default_vision_timeout = 180u64.saturating_add((frames.len() as u64).saturating_mul(2));
+    let timeout_secs = crate::AgentLoop::resolve_timeout_secs(
+        configs,
+        &["vision.timeout", "agent.timeout"],
+        default_vision_timeout,
+    );
     let messages = build_screen_learn_messages(
         frames,
         transcript,
@@ -2213,5 +2358,43 @@ mod tests {
 
         let (reserved_name, _) = clean_extracted_skill_markdown("---\nname: CON\n---\n# Test", None, None, None);
         assert_eq!(reserved_name, "skill-con");
+    }
+
+    #[test]
+    fn v060_fuzzy_damerau_levenshtein_and_40_frame_limit() {
+        assert_eq!(damerau_levenshtein_bounded("inovice", "invoice", 1), 1);
+        assert_eq!(
+            damerau_levenshtein_bounded(
+                "timeline-15-e-inovice-merge",
+                "timeline-15-e-invoice-merge",
+                2
+            ),
+            1
+        );
+        assert!(damerau_levenshtein_bounded("completely", "different", 2) > 2);
+
+        let frames_40: Vec<RecordedSkillFrame> = (0..40)
+            .map(|i| RecordedSkillFrame {
+                data_url: "data:image/jpeg;base64,/9j/4AAQSkZJRg==".into(),
+                timestamp_ms: i * 1000,
+                note: None,
+            })
+            .collect();
+        assert!(validate_recorded_frames(&frames_40).is_ok());
+
+        let mut frames_41 = frames_40;
+        frames_41.push(RecordedSkillFrame {
+            data_url: "data:image/jpeg;base64,/9j/4AAQSkZJRg==".into(),
+            timestamp_ms: 41_000,
+            note: None,
+        });
+        assert!(validate_recorded_frames(&frames_41).is_err());
+
+        // Audit H-1: replace_skill_frontmatter_name actually replaces existing `name:`
+        let orig = "---\nname: old-skill\ndescription: Test\nkind: workflow\n---\n# Body\n";
+        let renamed = replace_skill_frontmatter_name(orig, "new-skill");
+        assert!(renamed.contains("name: new-skill\n"), "{renamed}");
+        assert!(!renamed.contains("name: old-skill"), "{renamed}");
+        assert!(renamed.contains("description: Test"), "{renamed}");
     }
 }

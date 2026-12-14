@@ -16,7 +16,7 @@ pub fn write_file_no_symlink(
 ) -> std::io::Result<()> {
     use std::io::Write;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if crate::guardrails::GuardrailConfig::is_symlink_or_reparse_meta(&meta) {
+        if crate::guardrails::GuardrailConfig::is_symlink_or_reparse_at(path, &meta) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "Schreibzugriff auf Symlink/Junction blockiert",
@@ -56,7 +56,7 @@ pub fn write_file_no_symlink(
 /// (`O_NOFOLLOW` auf Unix + `symlink_metadata`-Prüfung + Handle-Regular-File-Check).
 pub fn open_file_read_no_symlink(path: &Path) -> std::io::Result<std::fs::File> {
     let meta = std::fs::symlink_metadata(path)?;
-    if crate::guardrails::GuardrailConfig::is_symlink_or_reparse_meta(&meta) {
+    if crate::guardrails::GuardrailConfig::is_symlink_or_reparse_at(path, &meta) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "Lesezugriff über Symlink/Junction blockiert",
@@ -112,7 +112,7 @@ pub fn remove_file_under_root_no_symlink(root: &Path, rel_segments: &[&str]) -> 
         }
     }
     let root_meta = std::fs::symlink_metadata(root)?;
-    if crate::guardrails::GuardrailConfig::is_symlink_or_reparse_meta(&root_meta)
+    if crate::guardrails::GuardrailConfig::is_symlink_or_reparse_at(root, &root_meta)
         || !root_meta.is_dir()
     {
         return Err(std::io::Error::new(
@@ -193,7 +193,7 @@ pub fn remove_file_under_root_no_symlink(root: &Path, rel_segments: &[&str]) -> 
         for &seg in parents {
             cur.push(seg);
             let m = std::fs::symlink_metadata(&cur)?;
-            if crate::guardrails::GuardrailConfig::is_symlink_or_reparse_meta(&m) || !m.is_dir() {
+            if crate::guardrails::GuardrailConfig::is_symlink_or_reparse_at(&cur, &m) || !m.is_dir() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "Zwischenordner ist Symlink/Junction",
@@ -209,7 +209,7 @@ pub fn remove_file_under_root_no_symlink(root: &Path, rel_segments: &[&str]) -> 
         }
         let target = parent_canon.join(leaf_slice[0]);
         let meta = std::fs::symlink_metadata(&target)?;
-        if crate::guardrails::GuardrailConfig::is_symlink_or_reparse_meta(&meta) || !meta.is_file()
+        if crate::guardrails::GuardrailConfig::is_symlink_or_reparse_at(&target, &meta) || !meta.is_file()
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -220,20 +220,60 @@ pub fn remove_file_under_root_no_symlink(root: &Path, rel_segments: &[&str]) -> 
     }
 }
 
-/// Verzeichnisse, die bei der Suche übersprungen werden (Build-/Abhängigkeits-Junk).
+/// Verzeichnisse, die bei der Suche übersprungen (und per `.filter_entry` direkt geprunt)
+/// werden — verhindert minutenlange Scans über Build-/Binary-/Graph-Ordner (v0.6.0).
 const SKIP_DIRS: &[&str] = &[
     ".git",
+    ".hg",
+    ".svn",
+    ".vs",
+    ".idea",
+    ".diff",
+    ".next",
+    ".nuxt",
+    ".venv",
+    "venv",
+    ".tox",
     "node_modules",
     "target",
     "__pycache__",
     "dist",
     "build",
-    ".venv",
-    "venv",
-    ".tox",
     "coverage",
-    ".idea",
+    "bin",
+    "obj",
+    "release",
+    "debug",
+    "packages",
+    "testresults",
+    "graphify-out",
+    "vendor",
 ];
+
+/// Maximale Dateigröße für `search_files` (target='content'): 5 MiB (verhindert Hänger/OOM bei Logs & DBs).
+const MAX_SEARCH_CONTENT_FILE_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Offensichtlich binäre Dateiendungen, die im Content-Modus ohne `open()` übersprungen werden.
+const SKIP_BINARY_EXTS: &[&str] = &[
+    "dll", "exe", "pdb", "obj", "lib", "so", "dylib", "a", "o", "class", "jar", "zip", "7z",
+    "rar", "gz", "tar", "nupkg", "msi", "iso", "db", "sqlite", "sqlite3", "db-wal", "db-shm",
+    "png", "jpg", "jpeg", "gif", "bmp", "ico", "webp", "mp3", "mp4", "wav", "avi", "mov", "pdf",
+    "woff", "woff2", "ttf", "otf", "eot",
+];
+
+fn is_skipped_dir_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    SKIP_DIRS.iter().any(|&d| d == lower)
+}
+
+fn has_skipped_binary_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            let low = ext.to_ascii_lowercase();
+            SKIP_BINARY_EXTS.iter().any(|&b| b == low)
+        })
+}
 
 /// Wandelt einen einfachen Glob (`*`, `?`) in eine Regex um.
 fn glob_to_regex(glob: &str) -> String {
@@ -337,6 +377,16 @@ fn search_files_mode(
     let mut hits: Vec<String> = Vec::new();
     for entry in walkdir::WalkDir::new(base)
         .into_iter()
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            if e.file_type().is_dir() {
+                let name = e.file_name().to_string_lossy();
+                return !is_skipped_dir_name(&name);
+            }
+            true
+        })
         .filter_map(|e| e.ok())
     {
         if !entry.file_type().is_file() {
@@ -346,14 +396,7 @@ fn search_files_mode(
         if guard.read_allowed_host(&p.to_string_lossy()).is_err() {
             continue;
         }
-        // Junk-Verzeichnisse überspringen
         let rel = p.strip_prefix(base).unwrap_or(p);
-        if rel
-            .components()
-            .any(|c| SKIP_DIRS.contains(&c.as_os_str().to_string_lossy().as_ref()))
-        {
-            continue;
-        }
         let name = p
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -406,9 +449,20 @@ fn search_content_mode(
         .context("Ungültiger file_glob")?;
 
     let mut hits: Vec<(String, String)> = Vec::new(); // (datei, zeile)
+    let mut skipped_large_files: usize = 0;
 
     for entry in walkdir::WalkDir::new(base)
         .into_iter()
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            if e.file_type().is_dir() {
+                let name = e.file_name().to_string_lossy();
+                return !is_skipped_dir_name(&name);
+            }
+            true
+        })
         .filter_map(|e| e.ok())
     {
         if !entry.file_type().is_file() {
@@ -419,12 +473,6 @@ fn search_content_mode(
             continue;
         }
         let rel = p.strip_prefix(base).unwrap_or(p);
-        if rel
-            .components()
-            .any(|c| SKIP_DIRS.contains(&c.as_os_str().to_string_lossy().as_ref()))
-        {
-            continue;
-        }
         let name = p
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -432,6 +480,16 @@ fn search_content_mode(
         if let Some(g) = &glob_re
             && !g.is_match(&name)
         {
+            continue;
+        }
+        if has_skipped_binary_ext(p) {
+            continue;
+        }
+        if entry
+            .metadata()
+            .is_ok_and(|m| m.len() > MAX_SEARCH_CONTENT_FILE_BYTES)
+        {
+            skipped_large_files += 1;
             continue;
         }
         if looks_binary(p) {
@@ -474,10 +532,18 @@ fn search_content_mode(
         }
     }
 
+    let skipped_note = if skipped_large_files > 0 {
+        format!(
+            "\n[Hinweis: {} Datei(en) > 5 MiB übersprungen — bei Bedarf gezielt mit fs_read(offset/limit) prüfen]",
+            skipped_large_files
+        )
+    } else {
+        String::new()
+    };
     if hits.is_empty() {
         Ok(format!(
-            "Keine Treffer für Pattern '{}' unter '{}'",
-            opts.pattern, opts.path
+            "Keine Treffer für Pattern '{}' unter '{}'{}",
+            opts.pattern, opts.path, skipped_note
         ))
     } else {
         let files = distinct_file_count(&hits);
@@ -487,6 +553,9 @@ fn search_content_mode(
             out.push(':');
             out.push_str(l);
             out.push('\n');
+        }
+        if !skipped_note.is_empty() {
+            out.push_str(skipped_note.trim_start_matches('\n'));
         }
         Ok(out.trim_end().to_string())
     }
@@ -1248,6 +1317,64 @@ mod tests {
             outside.to_string().contains("blockiert") || outside.to_string().contains("gesperrt"),
             "{outside}"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v060_search_files_prunes_build_dirs_and_skips_large_files() {
+        let root = std::env::temp_dir().join(format!(
+            "hermes_v060_search_prune_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::create_dir_all(root.join("obj")).unwrap();
+        std::fs::create_dir_all(root.join("graphify-out")).unwrap();
+        std::fs::write(root.join("src/main.cs"), "public class TargetNeedle {}\n").unwrap();
+        std::fs::write(root.join("bin/artifact.cs"), "TargetNeedle in bin\n").unwrap();
+        std::fs::write(root.join("obj/gen.cs"), "TargetNeedle in obj\n").unwrap();
+        std::fs::write(root.join("graphify-out/graph.json"), "TargetNeedle in graph\n").unwrap();
+        // Create a >5 MiB text file that must be skipped cleanly
+        let huge = "x".repeat(5 * 1024 * 1024 + 1024) + "\nTargetNeedle in huge\n";
+        std::fs::write(root.join("src/huge.log"), huge).unwrap();
+
+        let mut cfg = std::collections::HashMap::new();
+        cfg.insert("permissions.sandbox_mode".to_string(), "project".to_string());
+        cfg.insert("terminal.cwd".to_string(), root.to_string_lossy().into_owned());
+        let guard = crate::guardrails::GuardrailConfig::from_configs(&cfg);
+
+        let res = search_files_with_guardrails(
+            &SearchOptions {
+                pattern: "TargetNeedle".to_string(),
+                target: "content",
+                path: ".".to_string(),
+                file_glob: None,
+                limit: 50,
+            },
+            &guard,
+        )
+        .unwrap();
+        assert!(res.contains("src/main.cs"), "{res}");
+        assert!(!res.contains("bin/artifact.cs"), "bin/ must be pruned: {res}");
+        assert!(!res.contains("obj/gen.cs"), "obj/ must be pruned: {res}");
+        assert!(!res.contains("graphify-out"), "graphify-out/ must be pruned: {res}");
+        assert!(!res.contains("huge.log"), ">5 MiB file must be skipped: {res}");
+        assert!(res.contains("5 MiB übersprungen"), "footer must note skipped large file: {res}");
+
+        // Explicitly searching directly inside `bin` (depth 0) must still work
+        let res_bin = search_files_with_guardrails(
+            &SearchOptions {
+                pattern: "TargetNeedle".to_string(),
+                target: "content",
+                path: "bin".to_string(),
+                file_glob: None,
+                limit: 50,
+            },
+            &guard,
+        )
+        .unwrap();
+        assert!(res_bin.contains("artifact.cs"), "explicit depth-0 search in bin/ must work: {res_bin}");
 
         let _ = std::fs::remove_dir_all(&root);
     }

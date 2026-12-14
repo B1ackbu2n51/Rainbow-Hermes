@@ -2631,7 +2631,14 @@
                     }
                 }
             }
-            if (files.length > 0) processAttachedFiles(files);
+            if (files.length > 0) {
+                if (window.HermesScreenLearn && typeof window.HermesScreenLearn.isOpen === 'function' && window.HermesScreenLearn.isOpen()) {
+                    e.preventDefault();
+                    window.HermesScreenLearn.ingestImageFiles(files, 'paste');
+                    return;
+                }
+                processAttachedFiles(files);
+            }
         });
 
         // Drag-and-Drop für Bild- und Dateianhänge (Variante A: HTML5-Drop, Tauri-Handler deaktiviert)
@@ -2698,6 +2705,9 @@
         document.addEventListener('dragenter', (e) => {
             if (!hasDraggedFiles(e)) return;
             e.preventDefault();
+            if (window.HermesScreenLearn && typeof window.HermesScreenLearn.isOpen === 'function' && window.HermesScreenLearn.isOpen()) {
+                return;
+            }
             fileDragDepth++;
             setChatDropOverlay(true);
         });
@@ -2705,6 +2715,9 @@
             if (!hasDraggedFiles(e)) return;
             e.preventDefault();
             if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+            if (window.HermesScreenLearn && typeof window.HermesScreenLearn.isOpen === 'function' && window.HermesScreenLearn.isOpen()) {
+                return;
+            }
             if (fileDragDepth === 0) {
                 fileDragDepth = 1;
                 setChatDropOverlay(true);
@@ -2725,6 +2738,10 @@
             e.preventDefault();
             resetFileDragOverlay();
             const { files, folderCount } = splitDroppedFilesAndFolders(e.dataTransfer);
+            if (window.HermesScreenLearn && typeof window.HermesScreenLearn.isOpen === 'function' && window.HermesScreenLearn.isOpen()) {
+                if (files.length > 0) window.HermesScreenLearn.ingestImageFiles(files, 'drop');
+                return;
+            }
             if (folderCount > 0 && typeof showButterbarNotice === 'function') {
                 showButterbarNotice('📁 Ordner können nicht direkt hochgeladen werden — bitte einzelne Dateien hineinziehen oder den Ordnerpfad im Chat nennen.');
             }

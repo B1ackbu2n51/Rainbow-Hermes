@@ -420,7 +420,7 @@ impl AgentLoop {
                 let root_s = root_dir.to_string_lossy();
                 let cand_s = cand.to_string_lossy();
                 if let Ok(rm) = std::fs::symlink_metadata(&root_dir)
-                    && (hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&rm)
+                    && (hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(&root_dir, &rm)
                         || !rm.is_dir())
                 {
                     continue;

@@ -791,6 +791,15 @@
                 </div>`;
             });
 
+            const isPartialMultiInit = payload.totalCount > 1 && payload.answeredCount > 0 && payload.answeredCount < payload.totalCount;
+            const progressTextInit = isPartialMultiInit
+                ? `${payload.answeredCount} / ${payload.totalCount} beantwortet — offene Fragen ggf. noch ausfüllen`
+                : `${payload.answeredCount} / ${payload.totalCount} beantwortet`;
+            const confirmTextInit = isBusy
+                ? "⏳ Sende..."
+                : (isPartialMultiInit
+                    ? `✔ Teilweise senden (${payload.answeredCount}/${payload.totalCount})`
+                    : "✔ Bestätigen");
             return `<div class="${cardClass}" data-clarify-card="${cidEsc}">
                 <div class="${headerClass}">
                     <span>❓ <strong>Rückfrage (${qs.length} ${qLabel})</strong>${subagentBadge}${sessBadge}</span>
@@ -798,10 +807,10 @@
                 </div>
                 <div class="${qWrapClass}">${questionsHtml}</div>
                 <div class="inline-clarify-footer">
-                    <span class="clarify-progress-hint" data-clarify-progress="${cidEsc}">${payload.answeredCount} / ${payload.totalCount} beantwortet</span>
+                    <span class="clarify-progress-hint" data-clarify-progress="${cidEsc}">${progressTextInit}</span>
                     <div class="pending-actions">
                         <button type="button" class="btn-secondary" data-clarify-skip="${cidEsc}" data-clarify-id="${cidEsc}" ${isBusy ? "disabled" : ""} data-on-click="skipClarify(this.dataset.clarifyId)">Überspringen</button>
-                        <button type="button" class="btn-clarify-confirm" data-clarify-confirm="${cidEsc}" data-clarify-id="${cidEsc}" ${(isBusy || payload.answeredCount === 0) ? "disabled" : ""} data-on-click="submitClarifyAnswers(this.dataset.clarifyId)">${isBusy ? "⏳ Sende..." : "✔ Bestätigen"}</button>
+                        <button type="button" class="btn-clarify-confirm" data-clarify-confirm="${cidEsc}" data-clarify-id="${cidEsc}" ${(isBusy || payload.answeredCount === 0) ? "disabled" : ""} data-on-click="submitClarifyAnswers(this.dataset.clarifyId)">${confirmTextInit}</button>
                     </div>
                 </div>
             </div>`;
@@ -825,11 +834,20 @@
                     if (markEl) markEl.textContent = bMulti ? (sel ? "[x]" : "[ ]") : (sel ? "(•)" : "( )");
                 });
                 const hintEl = card.querySelector("[data-clarify-progress]");
-                if (hintEl) hintEl.textContent = `${payload.answeredCount} / ${payload.totalCount} beantwortet`;
+                const isPartialMulti = payload.totalCount > 1 && payload.answeredCount > 0 && payload.answeredCount < payload.totalCount;
+                if (hintEl) {
+                    hintEl.textContent = isPartialMulti
+                        ? `${payload.answeredCount} / ${payload.totalCount} beantwortet — offene Fragen ggf. noch ausfüllen`
+                        : `${payload.answeredCount} / ${payload.totalCount} beantwortet`;
+                }
                 const confirmBtn = card.querySelector("[data-clarify-confirm]");
                 if (confirmBtn) {
                     confirmBtn.disabled = isBusy || payload.answeredCount === 0;
-                    confirmBtn.textContent = isBusy ? "⏳ Sende..." : "✔ Bestätigen";
+                    confirmBtn.textContent = isBusy
+                        ? "⏳ Sende..."
+                        : (isPartialMulti
+                            ? `✔ Teilweise senden (${payload.answeredCount}/${payload.totalCount})`
+                            : "✔ Bestätigen");
                 }
                 const skipBtn = card.querySelector("[data-clarify-skip]");
                 if (skipBtn) skipBtn.disabled = isBusy;

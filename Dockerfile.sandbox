@@ -54,7 +54,13 @@ USER root
 RUN apk add --no-cache \
         build-base \
         nodejs \
-        npm
+        npm \
+        py3-lxml \
+        py3-pip \
+    && pip3 install --no-cache-dir --break-system-packages \
+        "python-docx==1.1.2" \
+        "defusedxml==0.7.1" \
+    && apk del --no-cache py3-pip
 
 ENV NPM_CONFIG_CACHE=/tmp/.npm \
     NPM_CONFIG_UPDATE_NOTIFIER=false

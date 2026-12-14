@@ -718,6 +718,8 @@ async function exportActiveSession(format, sessionIdOverride) {
         }
     }
     const reasonQuery = `&include_reasoning=${includeReasoning ? 'true' : 'false'}`;
+    if (window.__hermesExportInFlight) return;
+    window.__hermesExportInFlight = true;
     try {
         // Primär: direkt im lokalen Export-Ordner speichern, damit der volle Pfad sichtbar & per Explorer öffenbar ist.
         const saveRes = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sid)}/export/save?format=${fmt}${msgQuery}${reasonQuery}`, {
@@ -762,6 +764,8 @@ async function exportActiveSession(format, sessionIdOverride) {
         if (typeof showButterbarNotice === 'function') showButterbarNotice(`📥 ${t('export_saved')}: ${a.download} (Browser-Download-Ordner)`);
     } catch (e) {
         if (typeof showButterbarNotice === 'function') showButterbarNotice('Export-Fehler: ' + (e.message || e));
+    } finally {
+        window.__hermesExportInFlight = false;
     }
 }
 

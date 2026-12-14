@@ -7,22 +7,29 @@
 (function (global) {
     'use strict';
 
-    const MAX_FRAMES = 16;
+    const MAX_FRAMES = 40;
     const DIFF_WIDTH = 64;
     const DIFF_HEIGHT = 36;
     const DIFF_MAD_THRESHOLD = 7;
+    const BLANK_SPATIAL_MAD_THRESHOLD = 1.5;
     const HEARTBEAT_MS = 8000;
     const MAX_CAPTURE_WIDTH = 1280;
+    const HIGH_COUNT_CAPTURE_WIDTH = 1024;
+    const HIGH_COUNT_THRESHOLD = 20;
 
     const state = {
         recording: false,
         starting: false,
+        capturingPhoto: false,
         sessionGen: 0,
         analyzing: false,
         startedAt: 0,
+        timelineOffsetMs: 0,
         lastCapturedAt: 0,
         lastDiffRgba: null,
-        frames: [], // { data_url, timestamp_ms, note }
+        framesVersion: 0,
+        lastRenderedVersion: -1,
+        frames: [], // { data_url, timestamp_ms, note, source }
         transcript: '',
         draftName: '',
         draftGroup: '',
@@ -87,6 +94,103 @@
         return pixels > 0 ? sum / pixels : 0;
     }
 
+    /**
+     * Erkennt einfarbige Leer-/DWM-Initialframes (z. B. komplett blau/schwarz/weiß),
+     * indem die räumliche mittlere Abweichung vom Durchschnittsfarbton berechnet wird.
+     */
+    function isUniformBlankFrame(rgba) {
+        if (!rgba || rgba.length < 4) return true;
+        const pxCount = Math.floor(rgba.length / 4);
+        let sr = 0, sg = 0, sb = 0;
+        for (let i = 0; i < rgba.length; i += 4) {
+            sr += rgba[i];
+            sg += rgba[i + 1];
+            sb += rgba[i + 2];
+        }
+        const mr = sr / pxCount;
+        const mg = sg / pxCount;
+        const mb = sb / pxCount;
+        let dev = 0;
+        for (let i = 0; i < rgba.length; i += 4) {
+            dev += Math.abs(rgba[i] - mr) + Math.abs(rgba[i + 1] - mg) + Math.abs(rgba[i + 2] - mb);
+        }
+        const spatialMad = dev / (pxCount * 3);
+        return spatialMad < BLANK_SPATIAL_MAD_THRESHOLD;
+    }
+
+    function nextMonotonicTimestampMs(fromRecordingNow) {
+        const prevTs = state.frames.length > 0
+            ? (Number(state.frames[state.frames.length - 1].timestamp_ms) || 0)
+            : -1;
+        if (fromRecordingNow !== undefined) {
+            const cand = state.timelineOffsetMs + Math.max(0, fromRecordingNow - state.startedAt);
+            return prevTs >= 0 ? Math.max(prevTs + 100, cand) : cand;
+        }
+        return prevTs >= 0 ? (prevTs + 1000) : 0;
+    }
+
+    function currentTargetCaptureWidth() {
+        return state.frames.length >= HIGH_COUNT_THRESHOLD ? HIGH_COUNT_CAPTURE_WIDTH : MAX_CAPTURE_WIDTH;
+    }
+
+    async function waitForDecodedVideoFrame(vid, minFrames = 2, timeoutMs = 1500) {
+        if (!vid) return false;
+        const waitReady = () => new Promise((resolve) => {
+            if (vid.readyState >= 2 && (vid.videoWidth || 0) >= 16) {
+                resolve(true);
+                return;
+            }
+            let settled = false;
+            const done = (ok) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(t);
+                if (typeof vid.removeEventListener === 'function') {
+                    vid.removeEventListener('loadeddata', onReady);
+                    vid.removeEventListener('playing', onReady);
+                }
+                resolve(ok);
+            };
+            const onReady = () => {
+                if (vid.readyState >= 2 && (vid.videoWidth || 0) >= 16) done(true);
+            };
+            const t = setTimeout(() => done(vid.readyState >= 2 && (vid.videoWidth || 0) >= 16), timeoutMs);
+            if (typeof vid.addEventListener === 'function') {
+                vid.addEventListener('loadeddata', onReady);
+                vid.addEventListener('playing', onReady);
+            }
+        });
+        await waitReady();
+        if (typeof vid.requestVideoFrameCallback === 'function') {
+            let count = 0;
+            await new Promise((resolve) => {
+                let settled = false;
+                const finish = () => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    resolve();
+                };
+                const timer = setTimeout(finish, Math.min(timeoutMs, 1200));
+                const onFrame = () => {
+                    if (settled) return;
+                    count += 1;
+                    if (count >= minFrames) finish();
+                    else vid.requestVideoFrameCallback(onFrame);
+                };
+                vid.requestVideoFrameCallback(onFrame);
+            });
+        } else {
+            await new Promise((r) => setTimeout(r, 250));
+        }
+        return (vid.videoWidth || 0) >= 16 && (vid.videoHeight || 0) >= 16;
+    }
+
+    function isOpen() {
+        const modal = document.getElementById('modal-screen-learn');
+        return Boolean(modal && modal.classList && modal.classList.contains('open'));
+    }
+
     function ensureModal() {
         let modal = document.getElementById('modal-screen-learn');
         if (modal) return modal;
@@ -106,7 +210,7 @@
                     <span style="cursor:pointer; color:var(--text-secondary); font-size:1.2rem;" data-on-click="window.HermesScreenLearn && window.HermesScreenLearn.closeModal()">✕</span>
                 </div>
 
-                <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(175px, 1fr)); gap:0.5rem;">
+                <div class="sl-meta-grid" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(175px, 1fr)); gap:0.65rem;">
                     <div>
                         <label style="font-size:0.71rem; color:var(--text-secondary); display:block; margin-bottom:2px; font-weight:600;">Ziel / Aufgabe (optional)</label>
                         <input id="sl-goal" type="text" class="input-text" placeholder="z. B. Monatsbericht exportieren" style="width:100%; font-size:0.78rem;">
@@ -135,25 +239,30 @@
                 </div>
 
                 <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:0.5rem; padding:0.55rem 0.7rem; border:1px solid var(--border); border-radius:8px; background:var(--bg-input);">
-                    <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
+                    <div style="display:flex; align-items:center; gap:0.45rem; flex-wrap:wrap;">
                         <button type="button" id="sl-btn-start" class="btn-send" style="padding:0.4rem 0.85rem; font-size:0.79rem; background:#f43f5e; color:#fff;" data-on-click="window.HermesScreenLearn.startRecording()">🔴 Aufnahme starten</button>
                         <button type="button" id="sl-btn-stop" class="btn-outline" style="display:none; padding:0.4rem 0.85rem; font-size:0.79rem; border-color:#f43f5e; color:#fb7185; font-weight:700;" data-on-click="window.HermesScreenLearn.stopRecording()">■ Aufnahme stoppen</button>
-                        <button type="button" id="sl-btn-snap" class="btn-outline" style="display:none; padding:0.4rem 0.75rem; font-size:0.76rem;" data-on-click="window.HermesScreenLearn.captureManualFrame()">📸 Frame merken</button>
+                        <button type="button" id="sl-btn-photo" class="btn-outline" style="padding:0.4rem 0.78rem; font-size:0.76rem; border-color:var(--accent); color:var(--accent);" data-on-click="window.HermesScreenLearn.capturePhotoOrSnap()" title="Einzelnen Screenshot aufnehmen (oder während Aufnahme aktuellen Frame merken · Strg+Shift+S)">📷 Foto</button>
+                        <button type="button" id="sl-btn-upload" class="btn-outline" style="padding:0.4rem 0.75rem; font-size:0.76rem;" data-on-click="window.HermesScreenLearn.triggerFileUpload()" title="Screenshots / Bilder von Festplatte einfügen (oder Strg+V / Drag &amp; Drop)">🖼️ Bilder einfügen</button>
+                        <input type="file" id="sl-file-input" accept="image/png,image/jpeg,image/webp,image/bmp,image/gif" multiple style="display:none;" data-on-change="window.HermesScreenLearn.onFilesSelected(event)">
                         <label style="display:inline-flex; align-items:center; gap:5px; font-size:0.75rem; color:var(--text-secondary); cursor:pointer;">
-                            <input id="sl-mic-toggle" type="checkbox" checked> 🎙️ Mikrofon-Kommentar (STT)
+                            <input id="sl-mic-toggle" type="checkbox" checked> 🎙️ Mikrofon (STT)
                         </label>
                     </div>
                     <div style="display:flex; align-items:center; gap:0.5rem;">
-                        <span id="sl-status-pill" style="font-size:0.73rem; font-family:monospace; color:var(--text-secondary);">Bereit · 0/${MAX_FRAMES} Keyframes</span>
+                        <span id="sl-status-pill" style="font-size:0.73rem; font-family:monospace; color:var(--text-secondary);">Bereit · 0/${MAX_FRAMES} Bilder</span>
                         <button type="button" id="sl-btn-clear" class="btn-outline" style="font-size:0.72rem; padding:2px 8px;" data-on-click="window.HermesScreenLearn.clearFrames()">🗑️ Leeren</button>
                     </div>
                 </div>
 
                 <div style="flex:1; overflow-y:auto; display:flex; flex-direction:column; gap:0.65rem; min-height:220px;">
                     <div>
-                        <div style="font-size:0.73rem; font-weight:700; color:var(--text-secondary); margin-bottom:0.35rem;">Aufgenommene Keyframes (sensible Frames vor Analyse mit ✕ entfernen)</div>
-                        <div id="sl-frames-strip" style="display:flex; gap:0.5rem; overflow-x:auto; padding:0.35rem; min-height:84px; border:1px dashed var(--border); border-radius:8px; align-items:center;">
-                            <span style="font-size:0.76rem; color:var(--text-secondary); padding:0 0.5rem;">Noch keine Keyframes aufgenommen — klicke auf „🔴 Aufnahme starten“.</span>
+                        <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; margin-bottom:0.35rem; flex-wrap:wrap;">
+                            <div style="font-size:0.73rem; font-weight:700; color:var(--text-secondary);">Aufgenommene / eingefügte Screenshots (Drag &amp; Drop oder Strg+V · sensible Frames mit ✕ entfernen)</div>
+                            <span id="sl-vlm-hint" style="display:none; font-size:0.69rem; color:#fbbf24;">ℹ️ &gt;20 Bilder: ab Bild 21 wird auf 1024 px skaliert (für lokale VLMs mind. 64k Kontext empfohlen).</span>
+                        </div>
+                        <div id="sl-frames-strip" data-on-dragover="window.HermesScreenLearn.onDragOver(event)" data-on-dragleave="window.HermesScreenLearn.onDragLeave(event)" data-on-drop="window.HermesScreenLearn.onDropFiles(event)" style="display:flex; gap:0.5rem; overflow-x:auto; padding:0.4rem; min-height:92px; border:1px dashed var(--border); border-radius:8px; align-items:center;">
+                            <span style="font-size:0.76rem; color:var(--text-secondary); padding:0 0.5rem;">Noch keine Bilder — klicke „🔴 Aufnahme starten“, „📷 Foto“, „🖼️ Bilder einfügen“ oder nutze Drag &amp; Drop / Strg+V.</span>
                         </div>
                     </div>
 
@@ -198,38 +307,51 @@
         const statusEl = document.getElementById('sl-status-pill');
         if (!statusEl) return;
         if (state.recording) {
-            const elapsed = formatMmSs(Date.now() - state.startedAt);
+            const elapsed = formatMmSs(state.timelineOffsetMs + Math.max(0, Date.now() - state.startedAt));
             statusEl.style.color = '#fb7185';
-            statusEl.textContent = `● REC ${elapsed} · ${state.frames.length}/${MAX_FRAMES} Keyframes`;
+            statusEl.textContent = `● REC ${elapsed} · ${state.frames.length}/${MAX_FRAMES} Bilder`;
         } else if (state.analyzing) {
             statusEl.style.color = 'var(--accent)';
-            statusEl.textContent = `⏳ Vision-Modell analysiert ${state.frames.length} Keyframes…`;
+            statusEl.textContent = `⏳ Vision-Modell analysiert ${state.frames.length} Bilder…`;
         } else {
             statusEl.style.color = 'var(--text-secondary)';
-            statusEl.textContent = `Bereit · ${state.frames.length}/${MAX_FRAMES} Keyframes`;
+            statusEl.textContent = `Bereit · ${state.frames.length}/${MAX_FRAMES} Bilder`;
         }
     }
 
-    function updateUiState() {
+    function updateUiState(opts) {
+        const o = opts || {};
         const btnStart = document.getElementById('sl-btn-start');
         const btnStop = document.getElementById('sl-btn-stop');
-        const btnSnap = document.getElementById('sl-btn-snap');
+        const btnPhoto = document.getElementById('sl-btn-photo');
+        const btnUpload = document.getElementById('sl-btn-upload');
         const btnAnalyze = document.getElementById('sl-btn-analyze');
         const btnSave = document.getElementById('sl-btn-save');
+        const vlmHint = document.getElementById('sl-vlm-hint');
         const strip = document.getElementById('sl-frames-strip');
         const composerBtn = document.getElementById('btn-screen-learn');
 
         if (btnStart) {
             btnStart.style.display = state.recording ? 'none' : 'inline-flex';
-            btnStart.disabled = state.starting;
+            btnStart.disabled = state.starting || state.capturingPhoto || state.frames.length >= MAX_FRAMES;
         }
         if (btnStop) btnStop.style.display = state.recording ? 'inline-flex' : 'none';
-        if (btnSnap) btnSnap.style.display = state.recording ? 'inline-flex' : 'none';
+        if (btnPhoto) {
+            btnPhoto.style.display = 'inline-flex';
+            btnPhoto.disabled = state.starting || state.capturingPhoto || state.analyzing || state.frames.length >= MAX_FRAMES;
+            btnPhoto.textContent = state.recording ? '📸 Frame merken' : (state.capturingPhoto ? '📷 Foto…' : '📷 Foto');
+        }
+        if (btnUpload) {
+            btnUpload.disabled = state.analyzing || state.frames.length >= MAX_FRAMES;
+        }
+        if (vlmHint) {
+            vlmHint.style.display = state.frames.length > HIGH_COUNT_THRESHOLD ? 'inline' : 'none';
+        }
         if (composerBtn) composerBtn.classList.toggle('is-recording', state.recording);
 
         updateTimerDisplay();
         if (btnAnalyze) {
-            btnAnalyze.disabled = state.recording || state.starting || state.analyzing || state.frames.length === 0;
+            btnAnalyze.disabled = state.recording || state.starting || state.capturingPhoto || state.analyzing || state.frames.length === 0;
             btnAnalyze.textContent = state.analyzing ? '⏳ Analysiere…' : '✨ Skill aus Aufnahme generieren';
         }
         if (btnSave) {
@@ -237,27 +359,59 @@
             const verdictLow = String(state.draftGuardVerdict || '').trim().toLowerCase();
             btnSave.disabled = (verdictLow === 'danger' || verdictLow === 'dangerous');
         }
-        if (strip) {
+        if (strip && (state.framesVersion !== state.lastRenderedVersion || o.forceStrip)) {
+            const prevScrollLeft = typeof strip.scrollLeft === 'number' ? strip.scrollLeft : 0;
+            state.lastRenderedVersion = state.framesVersion;
             if (state.frames.length === 0) {
-                strip.innerHTML = `<span style="font-size:0.76rem; color:var(--text-secondary); padding:0 0.5rem;">Noch keine Keyframes aufgenommen — klicke auf „🔴 Aufnahme starten“.</span>`;
+                strip.innerHTML = `<span style="font-size:0.76rem; color:var(--text-secondary); padding:0 0.5rem;">Noch keine Bilder — klicke „🔴 Aufnahme starten“, „📷 Foto“, „🖼️ Bilder einfügen“ oder nutze Drag &amp; Drop / Strg+V.</span>`;
             } else {
-                strip.innerHTML = state.frames.map((f, idx) => `
-                    <div style="position:relative; flex-shrink:0; width:132px; border:1px solid var(--border); border-radius:6px; overflow:hidden; background:var(--bg-card);">
-                        <img src="${esc(f.data_url)}" alt="Frame ${idx + 1}" style="width:132px; height:74px; object-fit:cover; display:block;">
+                const lastIdx = state.frames.length - 1;
+                strip.innerHTML = state.frames.map((f, idx) => {
+                    const isLatest = idx === lastIdx;
+                    const tag = f.source === 'photo'
+                        ? '📷 Foto'
+                        : (f.source === 'paste' || f.source === 'drop' || f.source === 'upload'
+                            ? '🖼️ Bild'
+                            : formatMmSs(f.timestamp_ms));
+                    return `
+                    <div class="sl-frame-card ${isLatest ? 'is-latest' : ''}" style="position:relative; flex-shrink:0; width:136px; border:${isLatest ? '2px solid var(--accent)' : '1px solid var(--border)'}; border-radius:6px; overflow:hidden; background:var(--bg-card);">
+                        ${isLatest ? '<span class="sl-latest-badge">NEU</span>' : ''}
+                        <img src="${esc(f.data_url)}" alt="Frame ${idx + 1}" style="width:136px; height:76px; object-fit:cover; display:block;">
                         <div style="display:flex; justify-content:space-between; align-items:center; padding:2px 5px; font-size:0.65rem; font-family:monospace; color:var(--text-secondary);">
-                            <span>#${idx + 1} · ${formatMmSs(f.timestamp_ms)}</span>
-                            <button type="button" style="background:none; border:none; color:#f87171; cursor:pointer; font-size:0.72rem; padding:0 2px;" data-frame-idx="${idx}" data-on-click="window.HermesScreenLearn.removeFrame(Number(this.dataset.frameIdx))" title="Keyframe entfernen">✕</button>
+                            <span>#${idx + 1} · ${tag}</span>
+                            <button type="button" style="background:none; border:none; color:#f87171; cursor:pointer; font-size:0.72rem; padding:0 2px;" data-frame-idx="${idx}" data-on-click="window.HermesScreenLearn.removeFrame(Number(this.dataset.frameIdx))" title="Bild entfernen">✕</button>
                         </div>
                     </div>
-                `).join('');
+                `;
+                }).join('');
+                if (o.scrollToLatest) {
+                    const scrollEnd = () => {
+                        if (typeof strip.scrollWidth === 'number') strip.scrollLeft = strip.scrollWidth;
+                    };
+                    scrollEnd();
+                    if (typeof requestAnimationFrame === 'function') {
+                        requestAnimationFrame(scrollEnd);
+                    }
+                } else if (o.preserveScroll) {
+                    strip.scrollLeft = prevScrollLeft;
+                }
             }
         }
     }
 
-    function sampleCurrentVideoFrame(forceCapture) {
+    function appendFrameEntry(entry) {
+        if (state.frames.length >= MAX_FRAMES) return false;
+        state.frames.push(entry);
+        state.framesVersion += 1;
+        updateUiState({ scrollToLatest: true });
+        return true;
+    }
+
+    function sampleCurrentVideoFrame(forceCapture, opts) {
+        const allowBlank = Boolean(opts && opts.allowBlank);
         if (!state.recording || !state.videoEl || state.frames.length >= MAX_FRAMES) {
             if (state.frames.length >= MAX_FRAMES && state.recording) {
-                notice(`ℹ️ Maximum von ${MAX_FRAMES} Keyframes erreicht — Aufnahme wird beendet.`);
+                notice(`ℹ️ Maximum von ${MAX_FRAMES} Bildern erreicht — Aufnahme wird beendet.`);
                 stopRecording();
             }
             return false;
@@ -265,9 +419,9 @@
         const vid = state.videoEl;
         const vw = vid.videoWidth || 0;
         const vh = vid.videoHeight || 0;
-        if (vw < 16 || vh < 16) return false;
+        if ((typeof vid.readyState === 'number' && vid.readyState < 2) || vw < 16 || vh < 16) return false;
 
-        // 1. Schneller 64x36 Pixel-Diff-Vergleich (vermeidet doppelte Standbilder)
+        // 1. Schneller 64x36 Pixel-Diff-Vergleich + Leerframe-Filter (DWM blau/schwarz)
         const diffCanvas = document.createElement('canvas');
         diffCanvas.width = DIFF_WIDTH;
         diffCanvas.height = DIFF_HEIGHT;
@@ -275,6 +429,9 @@
         if (!diffCtx) return false;
         diffCtx.drawImage(vid, 0, 0, DIFF_WIDTH, DIFF_HEIGHT);
         const curRgba = diffCtx.getImageData(0, 0, DIFF_WIDTH, DIFF_HEIGHT).data;
+        if (!allowBlank && isUniformBlankFrame(curRgba)) {
+            return false;
+        }
 
         const now = Date.now();
         const elapsedSinceLast = now - state.lastCapturedAt;
@@ -283,8 +440,9 @@
             return false;
         }
 
-        // 2. Skalierter JPEG-Keyframe für das Vision-Modell (max. 1280px Breite)
-        const scale = vw > MAX_CAPTURE_WIDTH ? (MAX_CAPTURE_WIDTH / vw) : 1;
+        // 2. Skalierter JPEG-Keyframe für das Vision-Modell (1280px, ab 20 Bildern 1024px)
+        const targetW = currentTargetCaptureWidth();
+        const scale = vw > targetW ? (targetW / vw) : 1;
         const cw = Math.max(16, Math.round(vw * scale));
         const ch = Math.max(16, Math.round(vh * scale));
         const outCanvas = document.createElement('canvas');
@@ -298,12 +456,12 @@
 
         state.lastDiffRgba = new Uint8ClampedArray(curRgba);
         state.lastCapturedAt = now;
-        state.frames.push({
+        appendFrameEntry({
             data_url: dataUrl,
-            timestamp_ms: Math.max(0, now - state.startedAt),
+            timestamp_ms: nextMonotonicTimestampMs(now),
             note: forceCapture ? 'Manuell markierter Schritt' : null,
+            source: 'record',
         });
-        updateUiState();
         return true;
     }
 
@@ -400,6 +558,9 @@
             state.videoEl = vid;
 
             state.recording = true;
+            state.timelineOffsetMs = state.frames.length > 0
+                ? ((Number(state.frames[state.frames.length - 1].timestamp_ms) || 0) + 1000)
+                : 0;
             state.startedAt = Date.now();
             state.lastCapturedAt = 0;
             state.lastDiffRgba = null;
@@ -413,11 +574,12 @@
 
             const intervalEl = document.getElementById('sl-interval');
             const intervalMs = Math.max(1000, Math.min(5000, parseInt(intervalEl ? intervalEl.value : '2000', 10) || 2000));
-            // Ersten Keyframe kurz nach Start sichern (Timer wird bei Stop sauber abgebrochen)
-            state.initCaptureTimer = setTimeout(() => {
-                state.initCaptureTimer = null;
-                if (state.recording && myGen === state.sessionGen) sampleCurrentVideoFrame(true);
-            }, 350);
+            // Auf echte decodierte Video-Frames warten (verhindert DWM-blaues Leerframe + 00:00-Reset)
+            waitForDecodedVideoFrame(vid, 2, 1500).then(() => {
+                if (state.recording && myGen === state.sessionGen) {
+                    sampleCurrentVideoFrame(true, { allowBlank: false });
+                }
+            });
             state.sampleTimer = setInterval(() => sampleCurrentVideoFrame(false), intervalMs);
             // Audit LOW-03: Sekündlicher Timer aktualisiert NUR die Status-Zeitanzeige (kein Base64-innerHTML-Rebuild).
             state.tickTimer = setInterval(updateTimerDisplay, 1000);
@@ -496,21 +658,264 @@
     }
 
     function captureManualFrame() {
-        if (sampleCurrentVideoFrame(true)) {
-            notice(`📸 Keyframe #${state.frames.length} gemerkt.`);
+        if (sampleCurrentVideoFrame(true, { allowBlank: true })) {
+            notice(`📸 Frame #${state.frames.length} gemerkt.`);
         }
+    }
+
+    async function captureSinglePhoto() {
+        if (state.capturingPhoto || state.starting) return false;
+        ensureModal();
+        if (state.frames.length >= MAX_FRAMES) {
+            notice(`ℹ️ Maximum von ${MAX_FRAMES} Bildern erreicht.`);
+            return false;
+        }
+        if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
+            notice('⚠️ Bildschirmfoto (getDisplayMedia) wird von dieser WebView-Umgebung nicht unterstützt.');
+            return false;
+        }
+        state.capturingPhoto = true;
+        updateUiState();
+        let stream = null;
+        let vid = null;
+        try {
+            stream = await navigator.mediaDevices.getDisplayMedia({
+                video: { frameRate: { ideal: 5 } },
+                audio: false,
+            });
+            vid = document.createElement('video');
+            vid.muted = true;
+            vid.playsInline = true;
+            vid.srcObject = stream;
+            await vid.play();
+            await waitForDecodedVideoFrame(vid, 2, 1500);
+            const vw = vid.videoWidth || 0;
+            const vh = vid.videoHeight || 0;
+            if (vw < 16 || vh < 16) {
+                notice('⚠️ Kein gültiges Bildschirmbild empfangen.');
+                return false;
+            }
+            const targetW = currentTargetCaptureWidth();
+            const scale = vw > targetW ? (targetW / vw) : 1;
+            const cw = Math.max(16, Math.round(vw * scale));
+            const ch = Math.max(16, Math.round(vh * scale));
+            const outCanvas = document.createElement('canvas');
+            outCanvas.width = cw;
+            outCanvas.height = ch;
+            const outCtx = outCanvas.getContext('2d');
+            if (!outCtx) return false;
+            outCtx.drawImage(vid, 0, 0, cw, ch);
+            const dataUrl = outCanvas.toDataURL('image/jpeg', 0.78);
+            if (!dataUrl || !dataUrl.startsWith('data:image/')) return false;
+            appendFrameEntry({
+                data_url: dataUrl,
+                timestamp_ms: nextMonotonicTimestampMs(),
+                note: 'Einzelfoto-Screenshot',
+                source: 'photo',
+            });
+            notice(`📷 Foto #${state.frames.length} aufgenommen.`);
+            return true;
+        } catch (e) {
+            if (e && e.name === 'NotAllowedError') {
+                notice('ℹ️ Foto-Aufnahme abgebrochen.');
+            } else {
+                notice(`⚠️ Foto fehlgeschlagen: ${(e && e.message) || e}`);
+            }
+            return false;
+        } finally {
+            if (vid) {
+                try { vid.pause(); vid.srcObject = null; } catch {}
+            }
+            if (stream) {
+                stream.getTracks().forEach(t => { try { t.stop(); } catch {} });
+            }
+            state.capturingPhoto = false;
+            updateUiState();
+        }
+    }
+
+    function capturePhotoOrSnap() {
+        if (state.recording) {
+            captureManualFrame();
+            return;
+        }
+        captureSinglePhoto();
+    }
+
+    function triggerFileUpload() {
+        ensureModal();
+        const inp = document.getElementById('sl-file-input');
+        if (inp) {
+            inp.value = '';
+            inp.click();
+        }
+    }
+
+    const MAX_UPLOAD_FILE_BYTES = 20 * 1024 * 1024;
+    const MAX_FRAME_DATA_URL_CHARS = 2 * 1024 * 1024;
+    const MAX_TOTAL_FRAMES_BYTES = 24 * 1024 * 1024;
+
+    function currentFramesTotalBytes() {
+        return state.frames.reduce((acc, f) => acc + String((f && f.data_url) || '').length, 0);
+    }
+
+    async function normalizeImageFileToDataUrl(file) {
+        if (file && typeof file.size === 'number' && file.size > MAX_UPLOAD_FILE_BYTES) {
+            throw new Error('Bilddatei überschreitet 20 MiB');
+        }
+        const rawDataUrl = await new Promise((resolve, reject) => {
+            const fr = new FileReader();
+            fr.onload = () => resolve(String(fr.result || ''));
+            fr.onerror = () => reject(new Error('Bilddatei konnte nicht gelesen werden'));
+            fr.readAsDataURL(file);
+        });
+        if (/^data:image\/svg\+xml/i.test(rawDataUrl)) {
+            throw new Error('SVG-Dateien werden aus Sicherheitsgründen nicht unterstützt');
+        }
+        // In Headless/Node-Umgebungen ohne Image-Decoder unverändert durchreichen, falls bereits JPEG/PNG/WebP
+        if (typeof Image !== 'function') {
+            if (/^data:image\/(?:jpeg|png|webp);base64,/i.test(rawDataUrl)) return rawDataUrl;
+            throw new Error('Bildformat nicht unterstützt');
+        }
+        return await new Promise((resolve, reject) => {
+            const img = new Image();
+            img.onload = () => {
+                try {
+                    const iw = img.naturalWidth || img.width || 0;
+                    const ih = img.naturalHeight || img.height || 0;
+                    if (iw < 4 || ih < 4) {
+                        reject(new Error('Ungültige Bildabmessungen'));
+                        return;
+                    }
+                    const targetW = currentTargetCaptureWidth();
+                    const scale = iw > targetW ? (targetW / iw) : 1;
+                    const cw = Math.max(4, Math.round(iw * scale));
+                    const ch = Math.max(4, Math.round(ih * scale));
+                    const canvas = document.createElement('canvas');
+                    canvas.width = cw;
+                    canvas.height = ch;
+                    const ctx = canvas.getContext('2d');
+                    if (!ctx) {
+                        if (/^data:image\/(?:jpeg|png|webp);base64,/i.test(rawDataUrl)) {
+                            resolve(rawDataUrl);
+                        } else {
+                            reject(new Error('Canvas nicht verfügbar'));
+                        }
+                        return;
+                    }
+                    ctx.drawImage(img, 0, 0, cw, ch);
+                    const out = canvas.toDataURL('image/jpeg', 0.78);
+                    resolve(out && /^data:image\/(?:jpeg|png|webp);base64,/i.test(out) ? out : rawDataUrl);
+                } catch (err) {
+                    reject(err);
+                }
+            };
+            img.onerror = () => reject(new Error('Bild konnte nicht dekodiert werden'));
+            img.src = rawDataUrl;
+        });
+    }
+
+    async function ingestImageFiles(fileList, sourceLabel) {
+        ensureModal();
+        const all = Array.from(fileList || []).filter(Boolean);
+        const images = all.filter(f => {
+            const type = String(f.type || '').toLowerCase();
+            const name = String(f.name || '').toLowerCase();
+            if (type === 'image/svg+xml' || /\.svg$/i.test(name)) return false;
+            return type.startsWith('image/') || /\.(?:png|jpe?g|webp|bmp|gif)$/i.test(name);
+        });
+        if (images.length === 0) {
+            notice('ℹ️ Bitte Bilddateien (PNG, JPG, WebP) einfügen.');
+            return 0;
+        }
+        const remaining = MAX_FRAMES - state.frames.length;
+        if (remaining <= 0) {
+            notice(`ℹ️ Maximum von ${MAX_FRAMES} Bildern erreicht.`);
+            return 0;
+        }
+        const batch = images.slice(0, remaining);
+        const srcTag = sourceLabel || 'upload';
+        let added = 0;
+        let budgetHit = false;
+        for (const file of batch) {
+            try {
+                const dataUrl = await normalizeImageFileToDataUrl(file);
+                if (dataUrl.length > MAX_FRAME_DATA_URL_CHARS) continue;
+                if (currentFramesTotalBytes() + dataUrl.length > MAX_TOTAL_FRAMES_BYTES) {
+                    budgetHit = true;
+                    break;
+                }
+                if (appendFrameEntry({
+                    data_url: dataUrl,
+                    timestamp_ms: nextMonotonicTimestampMs(),
+                    note: file.name ? `Screenshot: ${file.name}` : 'Eingefügter Screenshot',
+                    source: srcTag,
+                })) {
+                    added += 1;
+                }
+            } catch (_) {
+                /* einzelnes korruptes/zu großes Bild überspringen */
+            }
+        }
+        if (added > 0) {
+            const clipped = budgetHit
+                ? ' (24-MiB-Gesamtbudget erreicht)'
+                : (images.length > batch.length ? ` (Limit ${MAX_FRAMES} erreicht)` : '');
+            notice(`🖼️ ${added} Screenshot(s) hinzugefügt${clipped}.`);
+        } else if (budgetHit) {
+            notice('⚠️ Gesamtbudget (24 MiB) erreicht — entferne einzelne Bilder vor dem Hinzufügen.');
+        } else {
+            notice('⚠️ Eingefügte Bilder konnten nicht verarbeitet werden.');
+        }
+        return added;
+    }
+
+    function onFilesSelected(ev) {
+        const files = ev && ev.target && ev.target.files ? ev.target.files : [];
+        if (files.length > 0) ingestImageFiles(files, 'upload');
+        if (ev && ev.target) ev.target.value = '';
+    }
+
+    function onDragOver(ev) {
+        if (ev) {
+            ev.preventDefault();
+            if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy';
+        }
+        const strip = document.getElementById('sl-frames-strip');
+        if (strip) strip.classList.add('sl-drop-active');
+    }
+
+    function onDragLeave(ev) {
+        const strip = document.getElementById('sl-frames-strip');
+        if (strip && (!ev || !ev.relatedTarget || !strip.contains(ev.relatedTarget))) {
+            strip.classList.remove('sl-drop-active');
+        }
+    }
+
+    function onDropFiles(ev) {
+        if (ev) {
+            ev.preventDefault();
+            ev.stopPropagation();
+        }
+        const strip = document.getElementById('sl-frames-strip');
+        if (strip) strip.classList.remove('sl-drop-active');
+        const files = ev && ev.dataTransfer && ev.dataTransfer.files ? ev.dataTransfer.files : [];
+        if (files.length > 0) ingestImageFiles(files, 'drop');
     }
 
     function removeFrame(idx) {
         if (idx >= 0 && idx < state.frames.length) {
             state.frames.splice(idx, 1);
-            updateUiState();
+            state.framesVersion += 1;
+            updateUiState({ preserveScroll: true });
         }
     }
 
     function clearFrames() {
         if (state.recording) return;
         state.frames = [];
+        state.framesVersion += 1;
+        state.timelineOffsetMs = 0;
         state.lastDiffRgba = null;
         state.draftContent = '';
         state.draftName = '';
@@ -523,7 +928,7 @@
             findingsEl.style.display = 'none';
             findingsEl.innerHTML = '';
         }
-        updateUiState();
+        updateUiState({ forceStrip: true });
     }
 
     async function analyzeRecording() {
@@ -697,17 +1102,29 @@
     }
 
     global.HermesScreenLearn = {
+        MAX_FRAMES,
+        isOpen,
         openModal,
         closeModal,
         startRecording,
         stopRecording,
         captureManualFrame,
+        captureSinglePhoto,
+        capturePhotoOrSnap,
+        triggerFileUpload,
+        onFilesSelected,
+        onDragOver,
+        onDragLeave,
+        onDropFiles,
+        ingestImageFiles,
         removeFrame,
         clearFrames,
         analyzeRecording,
         onDraftEdited,
         saveLearnedSkill,
         computeFrameDiffMad,
+        isUniformBlankFrame,
+        updateUiState,
         _state: state,
     };
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -21,11 +21,138 @@ Aufruf:
 import argparse, collections, datetime, json, os, re, sys
 
 def area_of(sf):
-    """Top-2-Level-Bereich: Source/<Proj> | Custom/<Kunde> | <root>."""
+    """Top-Level-Bereich: Source/Client/<Proj> (V17) | Source/<Proj> | Custom/<Kunde> | src/<Proj> (V12.7) | <root>."""
     if not sf: return '?'
-    p = str(sf).replace('\\','/').split('/')
-    if len(p) >= 2 and p[0] in ('Source','Custom'): return f"{p[0]}/{p[1]}"
+    norm = re.sub(r'^(?:\./)+', '', str(sf).replace('\\', '/')).lstrip('/')
+    p = norm.split('/') if norm else ['?']
+    if len(p) >= 3 and p[0] == 'Source' and p[1] in ('Client', 'Server'):
+        return f"{p[0]}/{p[1]}/{p[2]}"
+    if len(p) >= 2 and p[0] in ('Source', 'Custom', 'src'):
+        return f"{p[0]}/{p[1]}"
     return p[0]
+
+
+def _iter_json_array(filepath, target_key, chunk_size=4 * 1024 * 1024):
+    """Streamt ein Top-Level-JSON-Array (`nodes` oder `links`, exakt auf Tiefe 1) ohne OOM."""
+    decoder = json.JSONDecoder()
+    needle = f'"{target_key}"'
+    with open(filepath, 'r', encoding='utf-8-sig') as f:
+        buf = ''
+        pos = 0
+        depth = 0
+        in_str = False
+        esc = False
+        found = False
+        eof = False
+        while not found:
+            if pos >= len(buf):
+                if eof:
+                    return
+                more = f.read(chunk_size)
+                if not more:
+                    eof = True
+                    return
+                buf = more
+                pos = 0
+            ch = buf[pos]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == '\\':
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+                pos += 1
+                continue
+            if ch == '"':
+                # Prüfe Top-Level-Key exakt auf Tiefe 1 (innerhalb des Root-Objekts `{...}`)
+                if depth == 1:
+                    while pos + len(needle) + 64 > len(buf) and not eof:
+                        more = f.read(65536)
+                        if not more:
+                            eof = True
+                            break
+                        buf += more
+                    if buf.startswith(needle, pos):
+                        after = pos + len(needle)
+                        rest = buf[after:].lstrip()
+                        if rest.startswith(':'):
+                            rest2 = rest[1:].lstrip()
+                            if rest2.startswith('['):
+                                bracket_idx = buf.find('[', after)
+                                buf = buf[bracket_idx + 1:]
+                                found = True
+                                break
+                in_str = True
+                pos += 1
+                continue
+            if ch in '{[':
+                depth += 1
+            elif ch in '}]':
+                depth = max(0, depth - 1)
+            pos += 1
+        idx = 0
+        while True:
+            while idx < len(buf) and buf[idx] in ' \t\r\n,':
+                idx += 1
+            if idx >= len(buf):
+                if eof:
+                    return
+                more = f.read(chunk_size)
+                if not more:
+                    eof = True
+                    return
+                buf = more
+                idx = 0
+                continue
+            if buf[idx] == ']':
+                return
+            try:
+                obj, end_idx = decoder.raw_decode(buf, idx)
+                yield obj
+                idx = end_idx
+                if idx > chunk_size:
+                    buf = buf[idx:]
+                    idx = 0
+            except json.JSONDecodeError:
+                if eof:
+                    raise
+                more = f.read(chunk_size)
+                if not more:
+                    eof = True
+                else:
+                    buf = buf[idx:] + more
+                    idx = 0
+
+
+def _load_graph_streaming(filepath):
+    """Lädt nur die für Reports nötigen Felder aus `graph.json` (senkt Peak-RAM bei 1-GB-Graphen um ~10x)."""
+    import html as _html
+    nodes = []
+    for n in _iter_json_array(filepath, 'nodes'):
+        if not isinstance(n, dict) or 'id' not in n:
+            continue
+        lbl = n.get('label') or ''
+        if '&' in lbl or ';' in lbl:
+            lbl = _html.unescape(lbl).replace(';', '_')
+        nodes.append({
+            'id': n['id'],
+            'label': lbl,
+            'source_file': n.get('source_file'),
+            '_callable_class': bool(n.get('_callable_class')),
+            '_callable': bool(n.get('_callable')),
+        })
+    links = []
+    for e in _iter_json_array(filepath, 'links'):
+        if not isinstance(e, dict) or 'source' not in e or 'target' not in e:
+            continue
+        links.append({
+            'source': e['source'],
+            'target': e['target'],
+            'relation': e.get('relation', '?'),
+        })
+    return nodes, links
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -38,16 +165,8 @@ def main():
     ap.add_argument('--note', default='')
     a = ap.parse_args()
 
-    print(f"[1/5] Lade Graph: {a.graph}")
-    with open(a.graph,'r',encoding='utf-8') as f: g = json.load(f)
-    nodes, links = g['nodes'], g['links']
-    # Sanitize: graphify speichert Generics als HTML-Entities (busX&lt;T&gt;) — die Semikolons
-    # der Entities wuerden semikolon-getrennte CSVs zerstoeren. Einmal beim Laden beheben.
-    import html as _html
-    for n in nodes:
-        l = n.get('label') or ''
-        if '&' in l or ';' in l:
-            n['label'] = _html.unescape(l).replace(';','_')
+    print(f"[1/5] Lade Graph (streaming): {a.graph}")
+    nodes, links = _load_graph_streaming(a.graph)
     byid = {n['id']: n for n in nodes}
     print(f"      Nodes={len(nodes)} Kanten={len(links)}")
 
@@ -175,7 +294,7 @@ def main():
 
     rows = [f"{r};{sk};{sl};{tk};{tl};{c}" for (r,sk,sl,tk,tl),c in agg.most_common()]
     w(os.path.join(TEIL,'Katalog_Kanten_aggregiert.csv'),
-      "relation;art_quelle;quelle;art_ziel;ziel;anzahl   (K=Klasse, M=Methode)\n" + "\n".join(rows) + "\n")
+      "relation;art_quelle;quelle;art_ziel;ziel;anzahl\n" + "\n".join(rows) + "\n")
 
     # ================= Forkmuster_Vererbung.md =================
     L=[]; A=L.append

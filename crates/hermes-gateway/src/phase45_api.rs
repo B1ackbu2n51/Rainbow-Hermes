@@ -1701,8 +1701,37 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
         }));
     }
 
+    // Audit M-8: Case-insensitiver Schutz gegen </details>-Ausbruch + dynamische Fence-Länge + HTML/MD-Escaping.
+    static RE_CLOSE_DETAILS: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)</\s*details\s*>").unwrap());
+    let esc_details = |s: &str| -> String {
+        RE_CLOSE_DETAILS.replace_all(s, "&lt;/details&gt;").into_owned()
+    };
+    let esc_inline_meta = |s: &str| -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace(['\r', '\n'], " ")
+            .replace(['[', ']', '`'], "_")
+    };
+    let dynamic_backtick_fence = |body: &str| -> String {
+        let mut max_run = 2usize;
+        let mut cur = 0usize;
+        for b in body.bytes() {
+            if b == b'`' {
+                cur += 1;
+                if cur > max_run {
+                    max_run = cur;
+                }
+            } else {
+                cur = 0;
+            }
+        }
+        "`".repeat(max_run + 1)
+    };
     let mut md = String::new();
     md.push_str(&format!("# {}\n\n", title));
+    md.push_str(&format!("- **Rainbow Hermes:** `v{}`\n", env!("CARGO_PKG_VERSION")));
     md.push_str(&format!("- **Session-ID:** `{}`\n", id));
     if let Some(ref pid) = parent_session_id {
         md.push_str(&format!("- **Parent-Session:** `{}`\n", pid));
@@ -1721,6 +1750,24 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
         match m.role {
             hermes_types::Role::User => {
                 md.push_str(&format!("## 👤 Nutzer · *{}*\n\n", ts));
+                if let Some(atts) = &m.attachments
+                    && !atts.is_empty()
+                {
+                    let stubs: Vec<String> = atts
+                        .iter()
+                        .map(|a| {
+                            let aname = esc_inline_meta(&maybe_redact(a.name.as_deref().unwrap_or("Anhang")));
+                            let amime = esc_inline_meta(a.mime.as_deref().unwrap_or("unbekannt"));
+                            let asize = a
+                                .size
+                                .map(|b| format!(", {} KiB", b.div_ceil(1024)))
+                                .unwrap_or_default();
+                            format!("[📎 Anhang: {} ({}{})]", aname, amime, asize)
+                        })
+                        .collect();
+                    md.push_str(&stubs.join(" · "));
+                    md.push_str("\n\n");
+                }
                 if let Some(c) = &m.content {
                     md.push_str(&maybe_redact(c.trim()));
                     md.push_str("\n\n");
@@ -1732,7 +1779,7 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
                     && let Some(r) = m.reasoning.as_deref().filter(|s| !s.trim().is_empty())
                 {
                     md.push_str("<details>\n<summary>🧠 Denkprozess / CoT</summary>\n\n");
-                    md.push_str(&maybe_redact(r.trim()));
+                    md.push_str(&esc_details(&maybe_redact(r.trim())));
                     md.push_str("\n\n</details>\n\n");
                 }
                 if let Some(c) = m.content.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -1750,10 +1797,29 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
                     && let Some(tcs) = &m.tool_calls
                     && !tcs.is_empty()
                 {
-                    md.push_str("**Aufgerufene Werkzeuge:** ");
-                    let names: Vec<&str> = tcs.iter().map(|tc| tc.function.name.as_str()).collect();
-                    md.push_str(&names.join(", "));
-                    md.push_str("\n\n");
+                    md.push_str("**Aufgerufene Werkzeuge:**\n");
+                    for tc in tcs {
+                        let safe_tool = esc_inline_meta(&tc.function.name);
+                        let raw_args = tc.function.arguments.trim();
+                        let red_args = maybe_redact(raw_args);
+                        let compact: String = red_args
+                            .replace(['\r', '\n'], " ")
+                            .chars()
+                            .take(180)
+                            .collect();
+                        let suffix = if red_args.chars().count() > 180 { "…" } else { "" };
+                        if compact.is_empty() || compact == "{}" {
+                            md.push_str(&format!("- `{}`\n", safe_tool));
+                        } else {
+                            md.push_str(&format!(
+                                "- `{}` — `{}{}`\n",
+                                safe_tool,
+                                compact.replace('`', "'"),
+                                suffix
+                            ));
+                        }
+                    }
+                    md.push('\n');
                 }
                 if let Some(mt) = meta {
                     let mut badges = Vec::new();
@@ -1776,10 +1842,11 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
                 if !opts.include_tools {
                     continue;
                 }
-                let tname = m.name.as_deref().unwrap_or("tool");
-                let redacted_out = maybe_redact(m.content.as_deref().unwrap_or("").trim());
+                let tname = esc_inline_meta(m.name.as_deref().unwrap_or("tool"));
+                let redacted_out = esc_details(&maybe_redact(m.content.as_deref().unwrap_or("").trim()));
+                let fence = dynamic_backtick_fence(&redacted_out);
                 md.push_str(&format!(
-                    "<details>\n<summary>🛠️ Tool-Ergebnis: {}</summary>\n\n```text\n{}\n```\n\n</details>\n\n",
+                    "<details>\n<summary>🛠️ Tool-Ergebnis: {}</summary>\n\n{fence}text\n{}\n{fence}\n\n</details>\n\n",
                     tname, redacted_out
                 ));
             }

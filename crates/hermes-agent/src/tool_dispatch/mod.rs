@@ -297,6 +297,75 @@ fn resolve_relative_host_against_project(
     trimmed.to_string()
 }
 
+/// v0.6.0 (Paket B): Dekodiert Rohbytes für `fs_read` (UTF-8 → UTF-16LE/BE BOM → Binärprüfung →
+/// Windows-1252-Fallback), damit Legacy-Code-Dateien (z. B. CP1252 `.cs`/`.sql`/`.ini`/`.xml`)
+/// sauber lesbar bleiben statt mit einem rohen UTF-8-Fehler abzubrechen.
+pub(crate) fn decode_text_bytes_with_fallback(raw: &[u8]) -> Result<(String, Option<&'static str>), String> {
+    // Audit M-4: UTF-32LE BOM (`FF FE 00 00`) vor UTF-16LE (`FF FE`) abfangen.
+    if raw.len() >= 4 && raw[0] == 0xFF && raw[1] == 0xFE && raw[2] == 0x00 && raw[3] == 0x00 {
+        return Err(format!(
+            "UTF-32LE- oder Binärdatei erkannt ({} Bytes) — nicht als UTF-8/UTF-16-Klartext lesbar.",
+            raw.len()
+        ));
+    }
+    if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+        let units: Vec<u16> = raw[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        return Ok((
+            String::from_utf16_lossy(&units),
+            Some("UTF-16LE-Datei automatisch nach UTF-8 dekodiert"),
+        ));
+    }
+    if raw.len() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
+        let units: Vec<u16> = raw[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_be_bytes(c))
+            .collect();
+        return Ok((
+            String::from_utf16_lossy(&units),
+            Some("UTF-16BE-Datei automatisch nach UTF-8 dekodiert"),
+        ));
+    }
+    let sample_len = raw.len().min(8192);
+    if raw[..sample_len].contains(&0) {
+        return Err(format!(
+            "Binärdatei erkannt ({} Bytes) — nicht als Klartext lesbar.",
+            raw.len()
+        ));
+    }
+    if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        if let Ok(s) = std::str::from_utf8(&raw[3..]) {
+            return Ok((s.to_string(), None));
+        }
+    } else if let Ok(s) = std::str::from_utf8(raw) {
+        return Ok((s.to_string(), None));
+    }
+    const CP1252_80_9F: [char; 32] = [
+        '€', '\u{FFFD}', '‚', 'ƒ', '„', '…', '†', '‡',
+        'ˆ', '‰', 'Š', '‹', 'Œ', '\u{FFFD}', 'Ž', '\u{FFFD}',
+        '\u{FFFD}', '‘', '’', '“', '”', '•', '–', '—',
+        '˜', '™', 'š', '›', 'œ', '\u{FFFD}', 'ž', 'Ÿ',
+    ];
+    let mut out = String::with_capacity(raw.len() + raw.len() / 8);
+    for &b in raw {
+        if (0x80..=0x9F).contains(&b) {
+            out.push(CP1252_80_9F[(b - 0x80) as usize]);
+        } else {
+            out.push(b as char);
+        }
+    }
+    Ok((
+        out,
+        Some("Datei war kein gültiges UTF-8 — automatisch als Windows-1252 dekodiert"),
+    ))
+}
+
 fn resolve_relative_against_project(
     raw_path: &str,
     guardrails: &hermes_tools::GuardrailConfig,
@@ -316,6 +385,8 @@ fn resolve_relative_against_project_mode(
     if let Ok(Some(virt_path)) = guardrails.resolve_virtual_path(trimmed, is_write) {
         return virt_path.to_string_lossy().into_owned();
     }
+    let normalized = hermes_tools::GuardrailConfig::normalize_host_path_input(trimmed);
+    let trimmed = normalized.as_str();
     let is_rel = !std::path::Path::new(trimmed).is_absolute()
         && !trimmed.starts_with('/')
         && !trimmed.starts_with('\\')
@@ -329,13 +400,13 @@ fn resolve_relative_against_project_mode(
             .to_string_lossy()
             .into_owned();
     }
-    trimmed.to_string()
+    normalized
 }
 
 /// Prüft, ob `candidate_ancestor_sid` ein authentischer Eltern-/Root-Vorläufer von `child_sid` ist
 /// (entweder über den In-Memory-Delegationsbaum oder die persistierte `sessions.parent_session_id`-Kette).
 /// Verhindert jedes Spoofing eines fremden Session-Live-PC-Leases über beliebige Config-Keys.
-fn is_authentic_ancestor_session(
+pub(crate) fn is_authentic_ancestor_session(
     db: &StateDb,
     child_sid: &str,
     candidate_ancestor_sid: &str,
@@ -556,7 +627,7 @@ async fn execute_tool_guarded_inner(
         None => caller_mode,
     };
     let has_live_ui_hook = !is_external_protocol_only
-        && live_db_mode.is_some()
+        && (!cfg!(test) || live_db_mode.is_some())
         && clarify_lock(&AGENT_EVENT_HOOK).is_some();
     let raw_effective_yolo = all_configs
         .get("security.yolo_mode")
@@ -593,6 +664,8 @@ async fn execute_tool_guarded_inner(
             | "search_files"
             | "git_status"
             | "process_manage"
+            | "folder_memory"
+            | "markdown_doc_write"
     );
     let live_host_state = if is_local_host_tool && !is_external_boundary {
         hermes_state::sync_scope_profile_db(Arc::clone(db), || {
@@ -832,8 +905,10 @@ async fn execute_tool_guarded_inner(
         {
             g.sandbox_mode = "unrestricted".to_string();
             g.sandbox_workspace_readonly = false;
+            g.workspace_lease_only = false;
         } else if live_lease_workspace_open {
             g.sandbox_workspace_readonly = false;
+            g.workspace_lease_only = true;
         }
         g
     };
@@ -1101,7 +1176,11 @@ async fn execute_tool_guarded_inner(
                     return (name.to_string(), e);
                 }
             };
-            if let Err(e) = validate_windows_unsafe_path(&resolved_write_target) {
+            let normalized_write_target =
+                hermes_tools::GuardrailConfig::normalize_host_path_input(&resolved_write_target);
+            if let Err(e) = validate_windows_unsafe_path(&resolved_write_target)
+                .and_then(|_| validate_windows_unsafe_path(&normalized_write_target))
+            {
                 audit_guardrail_block(db, session_id, name, "dangerous", &e);
                 return (name.to_string(), e);
             }
@@ -1133,7 +1212,11 @@ async fn execute_tool_guarded_inner(
             } else {
                 check_target.to_string()
             };
-            if let Err(e) = validate_windows_unsafe_path(&resolved_check_target) {
+            let normalized_check_target =
+                hermes_tools::GuardrailConfig::normalize_host_path_input(&resolved_check_target);
+            if let Err(e) = validate_windows_unsafe_path(&resolved_check_target)
+                .and_then(|_| validate_windows_unsafe_path(&normalized_check_target))
+            {
                 audit_guardrail_block(db, session_id, name, "dangerous", &e);
                 return (name.to_string(), e);
             }
@@ -2203,8 +2286,36 @@ async fn execute_tool_guarded_inner(
                     ),
                 };
             }
-            match std::fs::read_to_string(&resolved_path) {
-                Ok(content) => {
+            let read_res: Result<(String, Option<&'static str>, bool), String> = (|| {
+                use std::io::Read;
+                const MAX_FS_READ_RAW_BYTES: u64 = 16 * 1024 * 1024;
+                let f = hermes_tools::file_ops::open_file_read_no_symlink(
+                    std::path::Path::new(&resolved_path),
+                )
+                .map_err(|e| format!("Fehler beim Lesen: {e}"))?;
+                let mut raw = Vec::new();
+                f.take(MAX_FS_READ_RAW_BYTES + 1)
+                    .read_to_end(&mut raw)
+                    .map_err(|e| format!("Fehler beim Lesen: {e}"))?;
+                let truncated_raw = raw.len() as u64 > MAX_FS_READ_RAW_BYTES;
+                if truncated_raw {
+                    raw.truncate(MAX_FS_READ_RAW_BYTES as usize);
+                    // Audit M-4: Ein am 16-MiB-Schnitt halbierter UTF-8-Codepoint darf nicht die
+                    // gesamte UTF-8-Datei in den CP1252-Fallback kippen!
+                    let check_slice = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+                    if let Err(e) = std::str::from_utf8(check_slice)
+                        && e.error_len().is_none()
+                        && e.valid_up_to() >= check_slice.len().saturating_sub(3)
+                    {
+                        let bom_len = raw.len() - check_slice.len();
+                        raw.truncate(bom_len + e.valid_up_to());
+                    }
+                }
+                let (text, enc_note) = decode_text_bytes_with_fallback(&raw)?;
+                Ok((text, enc_note, truncated_raw))
+            })();
+            match read_res {
+                Ok((content, enc_note, truncated_raw)) => {
                     if std::path::Path::new(&resolved_path)
                         .file_name()
                         .and_then(|s| s.to_str())
@@ -2224,7 +2335,16 @@ async fn execute_tool_guarded_inner(
                             "timestamp": chrono::Utc::now().to_rfc3339()
                         }));
                     }
-                    // Phase 1: optionale Pagination (offset/limit) — Default-Verhalten bleibt unverändert
+                    let enc_prefix = enc_note
+                        .map(|note| format!("[Hinweis: {note}]\n"))
+                        .unwrap_or_default();
+                    let raw_trunc_suffix = if truncated_raw {
+                        "\n… [Datei > 16 MiB — roh abgeschnitten; nutze offset/limit oder search_files]"
+                    } else {
+                        ""
+                    };
+                    // Audit M-3: Pagination zählt reine Dateizeilen (ohne vorgesetzte Hinweiszeile!),
+                    // sodass Zeilennummern bei CP1252/UTF-16 exakt 1-basiert stimmen.
                     if args.get("offset").is_some() || args.get("limit").is_some() {
                         let lines: Vec<&str> = content.lines().collect();
                         let total = lines.len();
@@ -2242,13 +2362,13 @@ async fn execute_tool_guarded_inner(
                             (
                                 format!("fs_read: {}", path),
                                 format!(
-                                    "Offset {} liegt jenseits des Dateiendes (insgesamt {} Zeilen).",
+                                    "{enc_prefix}Offset {} liegt jenseits des Dateiendes (insgesamt {} Zeilen).{raw_trunc_suffix}",
                                     offset, total
                                 ),
                             )
                         } else {
                             let end = (offset - 1 + limit).min(total);
-                            let mut out = String::new();
+                            let mut out = String::from(&enc_prefix);
                             for (i, line) in lines[offset - 1..end].iter().enumerate() {
                                 out.push_str(&format!("{}|{}\n", offset + i, line));
                             }
@@ -2261,6 +2381,7 @@ async fn execute_tool_guarded_inner(
                             } else {
                                 out.push_str(&format!("[insgesamt {} Zeilen]", total));
                             }
+                            out.push_str(raw_trunc_suffix);
                             let char_bounded = if out.chars().count() > file_read_max_chars {
                                 let head: String = out.chars().take(file_read_max_chars).collect();
                                 format!("{}\n… [auf file_read_max_chars={} gekürzt]", head, file_read_max_chars)
@@ -2274,11 +2395,16 @@ async fn execute_tool_guarded_inner(
                         }
                     } else {
                         // M-07 + file_read_max_chars: konfiguriertes Zeichen-/Byte-Limit
-                        let char_bounded = if content.chars().count() > file_read_max_chars {
-                            let head: String = content.chars().take(file_read_max_chars).collect();
+                        let full = if enc_prefix.is_empty() && raw_trunc_suffix.is_empty() {
+                            content
+                        } else {
+                            format!("{enc_prefix}{content}{raw_trunc_suffix}")
+                        };
+                        let char_bounded = if full.chars().count() > file_read_max_chars {
+                            let head: String = full.chars().take(file_read_max_chars).collect();
                             format!("{}\n… [auf file_read_max_chars={} gekürzt]", head, file_read_max_chars)
                         } else {
-                            content
+                            full
                         };
                         let clipped =
                             ToolExecutor::clip_tool_output(&char_bounded, effective_max_bytes);
@@ -2287,7 +2413,7 @@ async fn execute_tool_guarded_inner(
                 }
                 Err(e) => (
                     format!("fs_read: {}", path),
-                    format!("Fehler beim Lesen: {}", e),
+                    e,
                 ),
             }
         }
@@ -2328,7 +2454,9 @@ async fn execute_tool_guarded_inner(
             if let Some(parent) = std::path::Path::new(&resolved_path).parent()
                 && !parent.as_os_str().is_empty()
             {
-                if std::fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink()) {
+                if std::fs::symlink_metadata(parent).is_ok_and(|m| {
+                    hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(parent, &m)
+                }) {
                     let msg = format!(
                         "Schreibzugriff auf Symlink-Elternverzeichnis blockiert: {}",
                         path
@@ -2336,13 +2464,48 @@ async fn execute_tool_guarded_inner(
                     audit_guardrail_block(db, session_id, name, "dangerous", &msg);
                     return (format!("fs_write: {}", path), msg);
                 }
-                if !parent.exists() {
-                    let _ = std::fs::create_dir_all(parent);
+                if !parent.exists()
+                    && let Err(e) = std::fs::create_dir_all(parent)
+                {
+                    return (
+                        format!("fs_write: {}", path),
+                        format!(
+                            "Fehler beim Anlegen des Zielverzeichnisses '{}': {}",
+                            parent.display(),
+                            e
+                        ),
+                    );
                 }
             }
+            let target_p = std::path::Path::new(&resolved_path);
+            let write_bytes: std::borrow::Cow<'_, [u8]> = {
+                let is_ps1 = target_p
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("ps1"));
+                let existing_has_bom = hermes_tools::file_ops::open_file_read_no_symlink(target_p)
+                    .ok()
+                    .is_some_and(|mut f| {
+                        use std::io::Read;
+                        let mut head = [0u8; 3];
+                        f.read_exact(&mut head).is_ok() && head == [0xEF, 0xBB, 0xBF]
+                    });
+                let needs_ps1_bom = cfg!(windows)
+                    && is_ps1
+                    && !content.starts_with('\u{FEFF}')
+                    && (!content.is_ascii() || existing_has_bom);
+                if needs_ps1_bom {
+                    let mut buf = Vec::with_capacity(content.len() + 3);
+                    buf.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+                    buf.extend_from_slice(content.as_bytes());
+                    std::borrow::Cow::Owned(buf)
+                } else {
+                    std::borrow::Cow::Borrowed(content.as_bytes())
+                }
+            };
             match hermes_tools::file_ops::write_file_no_symlink(
-                std::path::Path::new(&resolved_path),
-                content.as_bytes(),
+                target_p,
+                write_bytes.as_ref(),
                 false,
             ) {
                 Ok(_) => (
@@ -2350,7 +2513,7 @@ async fn execute_tool_guarded_inner(
                     format!(
                         "Datei '{}' erfolgreich geschrieben ({} Bytes)",
                         path,
-                        content.len()
+                        write_bytes.len()
                     ),
                 ),
                 Err(e) => (
@@ -3364,6 +3527,106 @@ async fn execute_tool_guarded_inner(
                         match std::fs::remove_file(&dest) {
                             Ok(()) => json!({ "ok": true, "name": safe_name, "removed": rel_file }),
                             Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                        }
+                    }
+                }
+                "rename" => {
+                    let raw_new = args["new_name"].as_str().unwrap_or("").trim();
+                    let raw_new_invalid = raw_new.is_empty()
+                        || raw_new.len() > 64
+                        || raw_new.contains(['/', '\\', ':', '\0', '\r', '\n'])
+                        || raw_new.contains("..")
+                        || raw_new.chars().any(|c| c.is_control())
+                        || !raw_new.chars().any(|c| c.is_alphanumeric());
+                    let safe_new: String = raw_new
+                        .chars()
+                        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                        .collect();
+                    let src_md = skill_dir.join("SKILL.md");
+                    if raw_new_invalid
+                        || safe_new.is_empty()
+                        || !safe_new.chars().any(|c| c.is_alphanumeric())
+                        || hermes_tools::GuardrailConfig::is_windows_reserved_device_segment(&safe_new)
+                    {
+                        json!({ "ok": false, "error": "Parameter 'new_name' fehlt oder ist ungültig." })
+                    } else if safe_new.eq_ignore_ascii_case(&safe_name) {
+                        json!({ "ok": false, "error": "Neuer Name ist identisch zum bisherigen Skill-Namen." })
+                    } else if !skill_dir.exists() {
+                        json!({ "ok": false, "error": format!("Skill '{}' nicht gefunden.", safe_name) })
+                    } else if has_symlink_on_path(skill_symlink_root, &skill_dir)
+                        || (src_md.exists() && has_symlink_on_path(skill_symlink_root, &src_md))
+                    {
+                        json!({ "ok": false, "error": "Symlink im Skill-Verzeichnis oder SKILL.md abgelehnt." })
+                    } else {
+                        let target_dir = skill_dir
+                            .parent()
+                            .unwrap_or(skill_symlink_root)
+                            .join(&safe_new);
+                        if has_symlink_on_path(skill_symlink_root, &target_dir) {
+                            json!({ "ok": false, "error": "Symlink im Ziel-Skill-Verzeichnis abgelehnt." })
+                        } else if target_dir.exists() {
+                            json!({ "ok": false, "error": format!("Ziel-Skill '{}' existiert bereits.", safe_new) })
+                        } else {
+                            match std::fs::rename(&skill_dir, &target_dir) {
+                                Ok(()) => {
+                                    let md_path = target_dir.join("SKILL.md");
+                                    let mut fm_err: Option<String> = None;
+                                    if std::fs::symlink_metadata(&md_path).is_ok() {
+                                        if has_symlink_on_path(skill_symlink_root, &md_path) {
+                                            fm_err = Some("SKILL.md im Ziel ist ein Symlink — Frontmatter nicht aktualisiert.".to_string());
+                                        } else {
+                                            use std::io::Read;
+                                            match hermes_tools::file_ops::open_file_read_no_symlink(&md_path)
+                                                .and_then(|mut f| {
+                                                    let mut buf = String::new();
+                                                    f.read_to_string(&mut buf)?;
+                                                    Ok(buf)
+                                                }) {
+                                                Ok(cur_md) => {
+                                                    let updated_md = crate::skills_runtime::replace_skill_frontmatter_name(
+                                                        &cur_md,
+                                                        &safe_new,
+                                                    );
+                                                    if let Err(e) = hermes_tools::file_ops::write_file_no_symlink(
+                                                        &md_path,
+                                                        updated_md.as_bytes(),
+                                                        false,
+                                                    ) {
+                                                        fm_err = Some(format!("Frontmatter-Update fehlgeschlagen: {e}"));
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    fm_err = Some(format!("SKILL.md konnte nicht gelesen werden: {e}"));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    emit_agent_event(json!({
+                                        "type": "skills_changed",
+                                        "name": safe_new,
+                                        "old_name": safe_name,
+                                        "action": "rename",
+                                        "timestamp": chrono::Utc::now().to_rfc3339()
+                                    }));
+                                    if let Some(err_msg) = fm_err {
+                                        json!({
+                                            "ok": false,
+                                            "old_name": safe_name,
+                                            "name": safe_new,
+                                            "path": target_dir.display().to_string(),
+                                            "error": err_msg
+                                        })
+                                    } else {
+                                        json!({
+                                            "ok": true,
+                                            "old_name": safe_name,
+                                            "name": safe_new,
+                                            "path": target_dir.display().to_string()
+                                        })
+                                    }
+                                }
+                                Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                            }
                         }
                     }
                 }
@@ -5475,7 +5738,7 @@ pub(crate) fn resolve_markdown_doc_write_root(
         }
         let p = std::path::PathBuf::from(trimmed);
         let meta = std::fs::symlink_metadata(&p).ok()?;
-        if hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&meta) || !meta.is_dir() {
+        if hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(&p, &meta) || !meta.is_dir() {
             return None;
         }
         let probe = p.join("FOLDER_MEMORY.md");
@@ -5529,7 +5792,8 @@ pub(crate) fn resolve_markdown_doc_write_root(
         if !trimmed.is_empty() && validate_windows_unsafe_path(trimmed).is_ok() {
             let sb_path = std::path::PathBuf::from(trimmed);
             if let Ok(m) = std::fs::symlink_metadata(&sb_path)
-                && (hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&m) || !m.is_dir())
+                && (hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(&sb_path, &m)
+                    || !m.is_dir())
             {
                 return Err("Sandbox-Wurzelverzeichnis ist ungültig oder ein Symlink/Junction.".to_string());
             }
@@ -5567,7 +5831,7 @@ fn validate_markdown_target_under_root(
     allow_missing_sandbox_root: bool,
 ) -> Result<std::path::PathBuf, String> {
     if let Ok(root_meta) = std::fs::symlink_metadata(root) {
-        if hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&root_meta)
+        if hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(root, &root_meta)
             || !root_meta.is_dir()
         {
             return Err("Ziel-Wurzelordner ist ungültig oder ein Symlink/Junction.".to_string());
@@ -5579,7 +5843,7 @@ fn validate_markdown_target_under_root(
     for seg in rel_segments {
         dest.push(seg);
         if let Ok(m) = std::fs::symlink_metadata(&dest)
-            && hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&m)
+            && hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(&dest, &m)
         {
             return Err("Symlink/Junction im Zielpfad blockiert.".to_string());
         }
@@ -5936,7 +6200,8 @@ fn run_folder_memory(
                 continue;
             }
             if let Ok(rm) = std::fs::symlink_metadata(root_dir)
-                && (hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&rm) || !rm.is_dir())
+                && (hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(root_dir, &rm)
+                    || !rm.is_dir())
             {
                 continue;
             }
@@ -6098,7 +6363,7 @@ pub(crate) fn resolve_skill_symlink_root<'a>(
 /// fail-closed `true` zurück.
 pub(crate) fn has_symlink_on_skill_path(root: &std::path::Path, target: &std::path::Path) -> bool {
     if std::fs::symlink_metadata(root)
-        .map(|m| hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&m))
+        .map(|m| hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(root, &m))
         .unwrap_or(false)
     {
         return true;
@@ -6108,7 +6373,7 @@ pub(crate) fn has_symlink_on_skill_path(root: &std::path::Path, target: &std::pa
         for comp in rel.components() {
             cur.push(comp.as_os_str());
             if std::fs::symlink_metadata(&cur)
-                .map(|m| hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&m))
+                .map(|m| hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(&cur, &m))
                 .unwrap_or(false)
             {
                 return true;
@@ -6122,7 +6387,7 @@ pub(crate) fn has_symlink_on_skill_path(root: &std::path::Path, target: &std::pa
     };
     for anc in target.ancestors() {
         if let Ok(meta) = std::fs::symlink_metadata(anc) {
-            if hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&meta) {
+            if hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(anc, &meta) {
                 return true;
             }
             if let Ok(canon_anc) = std::fs::canonicalize(anc)
@@ -6184,6 +6449,36 @@ mod skill_symlink_tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v060_decode_text_bytes_cp1252_utf16_and_binary() {
+        // UTF-8 & UTF-8 BOM
+        let (s1, n1) = decode_text_bytes_with_fallback("Größe: 10 €".as_bytes()).unwrap();
+        assert_eq!(s1, "Größe: 10 €");
+        assert!(n1.is_none());
+        let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+        with_bom.extend_from_slice(b"hello");
+        let (s2, n2) = decode_text_bytes_with_fallback(&with_bom).unwrap();
+        assert_eq!(s2, "hello");
+        assert!(n2.is_none());
+
+        // Windows-1252 (0x80='€', 0xE4='ä', 0xF6='ö', 0xFC='ü', 0xDF='ß')
+        let cp1252 = [b'1', b'0', b' ', 0x80, b' ', 0xE4, 0xF6, 0xFC, 0xDF];
+        let (s3, n3) = decode_text_bytes_with_fallback(&cp1252).unwrap();
+        assert_eq!(s3, "10 € äöüß");
+        assert!(n3.is_some());
+
+        // UTF-16LE BOM
+        let utf16le = [0xFF, 0xFE, b'O', 0x00, b'K', 0x00];
+        let (s4, n4) = decode_text_bytes_with_fallback(&utf16le).unwrap();
+        assert_eq!(s4, "OK");
+        assert!(n4.is_some());
+
+        // Binary rejected cleanly
+        let bin = [0x50, 0x4B, 0x03, 0x04, 0x00, 0x14, 0x00];
+        let err = decode_text_bytes_with_fallback(&bin).unwrap_err();
+        assert!(err.contains("Binärdatei"), "{err}");
     }
 }
 

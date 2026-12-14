@@ -15,8 +15,16 @@ use tokio::time::Duration;
 /// Default-Timeout pro Code-Ausführung (Sekunden).
 pub const CODE_TIMEOUT_SECS: u64 = 300;
 
-/// Eingebettetes Python-Bridge-Skript (liest JSON-Zeilen von stdin, antwortet mit JSON-Zeilen).
-const BRIDGE_SCRIPT: &str = r#"import sys, json, io, contextlib, traceback, linecache
+/// Standard-Framing-Präfix (Fallback für direkte `parse_response`-Tests); zur Laufzeit erhält
+/// jeder Kernel-Prozess ein zufälliges Nonce-Präfix via `HERMES_KERNEL_FRAME_PREFIX` (Audit M-6).
+const KERNEL_FRAME_PREFIX: &str = "\x1eHERMES_KERNEL_JSON:";
+
+/// Obergrenze für ungeflushten Kernel-stdout-Buffer (16 MiB — verhindert unbegrenztes RAM-Wachstum).
+const MAX_KERNEL_STDOUT_BUF_BYTES: usize = 16 * 1024 * 1024;
+
+/// Eingebettetes Python-Bridge-Skript (liest JSON-Zeilen von stdin, antwortet über isolierten
+/// non-inheritable IPC-Deskriptor mit per-Kernel-Nonce-gerahmten JSON-Zeilen).
+const BRIDGE_SCRIPT: &str = r#"import sys, os, json, io, contextlib, traceback, linecache, tempfile
 
 for _stream in (sys.stdin, sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
@@ -24,6 +32,22 @@ for _stream in (sys.stdin, sys.stdout, sys.stderr):
             _stream.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             pass
+
+_FRAME_PREFIX = os.environ.pop("HERMES_KERNEL_FRAME_PREFIX", "\x1eHERMES_KERNEL_JSON:")
+_ipc_out = sys.stdout
+try:
+    _ipc_fd = os.dup(1)
+    try:
+        os.set_inheritable(_ipc_fd, False)
+    except Exception:
+        pass
+    _ipc_out = os.fdopen(_ipc_fd, "w", encoding="utf-8", errors="replace", buffering=1)
+except Exception:
+    _ipc_out = sys.stdout
+
+def _emit_ipc(payload):
+    _ipc_out.write(_FRAME_PREFIX + json.dumps(payload, ensure_ascii=False) + "\n")
+    _ipc_out.flush()
 
 g = {}
 _cell_id = 0
@@ -34,10 +58,12 @@ for line in sys.stdin:
     try:
         req = json.loads(line)
     except Exception as e:
-        print(json.dumps({"error": "bad request: %s" % e}), flush=True)
+        _emit_ipc({"error": "bad request: %s" % e})
         continue
     out, err = io.StringIO(), io.StringIO()
     error = None
+    _fd1_cap = None
+    _saved_fd1 = None
     try:
         if not isinstance(req, dict):
             raise TypeError("bad request: expected JSON object")
@@ -50,6 +76,25 @@ for line in sys.stdin:
         linecache.cache[_fname] = (len(code), None, _lines, _fname)
         if _cell_id > 32:
             linecache.cache.pop("<kernel:%d>" % (_cell_id - 32), None)
+        if _ipc_out is not sys.stdout:
+            try:
+                sys.stdout.flush()
+                _saved_fd1 = os.dup(1)
+                _fd1_cap = tempfile.TemporaryFile(mode="w+b")
+                os.dup2(_fd1_cap.fileno(), 1)
+            except Exception:
+                if _saved_fd1 is not None:
+                    try:
+                        os.close(_saved_fd1)
+                    except Exception:
+                        pass
+                    _saved_fd1 = None
+                if _fd1_cap is not None:
+                    try:
+                        _fd1_cap.close()
+                    except Exception:
+                        pass
+                    _fd1_cap = None
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             exec(compile(code, _fname, "exec"), g)
     except SystemExit:
@@ -61,7 +106,31 @@ for line in sys.stdin:
         else:
             inner_tb = tb.tb_next if (tb is not None and tb.tb_next is not None) else tb
         error = "".join(traceback.format_exception(exc_type, exc_val, inner_tb))
-    print(json.dumps({"stdout": out.getvalue(), "stderr": err.getvalue(), "error": error}, ensure_ascii=False), flush=True)
+    finally:
+        if _saved_fd1 is not None:
+            try:
+                os.dup2(_saved_fd1, 1)
+            except Exception:
+                pass
+            try:
+                os.close(_saved_fd1)
+            except Exception:
+                pass
+        if _fd1_cap is not None:
+            try:
+                _fd1_cap.seek(0)
+                _raw_fd1 = _fd1_cap.read(262144)
+                if _raw_fd1:
+                    _extra = _raw_fd1.decode("utf-8", errors="replace")
+                    if _extra:
+                        out.write(_extra)
+            except Exception:
+                pass
+            try:
+                _fd1_cap.close()
+            except Exception:
+                pass
+    _emit_ipc({"stdout": out.getvalue(), "stderr": err.getvalue(), "error": error})
 "#;
 
 /// v0.5.11 (Audit Round 2 Minor #1): Vollständiger Sicherheits-Fingerprint der aktiven
@@ -133,6 +202,8 @@ struct KernelState {
     stdout: tokio::process::ChildStdout,
     /// Rest-Bytes zwischen JSON-Zeilen (Antwort kann in mehreren Chunks ankommen).
     stdout_buf: Vec<u8>,
+    /// Audit M-6: Zufälliges Per-Kernel-Framing-Nonce-Präfix (wird im Python-Bridge sofort aus `os.environ` entfernt).
+    frame_prefix: String,
     /// v0.5.11 (Audit M5 + Round 2 Minor #1): Vollständiger Sandbox-Fingerprint des laufenden Kernels.
     fingerprint: KernelLimitsFingerprint,
     #[cfg(not(windows))]
@@ -244,12 +315,14 @@ fn start_kernel_with_limits(
     python: &str,
     limits: &crate::sandbox::SandboxLimits,
 ) -> anyhow::Result<KernelState> {
+    let frame_prefix = format!("\x1eHERMES_KERNEL_{}:", uuid::Uuid::new_v4().simple());
     #[cfg(windows)]
     {
         // RH43-03: Zero-Race `CREATE_SUSPENDED` → `ChildJobGuard::try_new` → `assign_handle` → `ResumeThread`.
         let mut env_overrides = vec![
             ("PYTHONUTF8".to_string(), "1".to_string()),
             ("PYTHONIOENCODING".to_string(), "utf-8".to_string()),
+            ("HERMES_KERNEL_FRAME_PREFIX".to_string(), frame_prefix.clone()),
         ];
         let att_host = crate::sandbox::resolve_safe_attachment_mount_dir(
             limits.session_attachments_dir.as_deref(),
@@ -325,6 +398,7 @@ fn start_kernel_with_limits(
             stdin: tokio::fs::File::from_std(stdin_std),
             stdout: tokio::fs::File::from_std(stdout_std),
             stdout_buf: Vec::new(),
+            frame_prefix,
             fingerprint: KernelLimitsFingerprint::from_limits(
                 limits,
                 att_host.map(std::path::PathBuf::from),
@@ -361,6 +435,7 @@ fn start_kernel_with_limits(
         );
         cmd.env("PYTHONUTF8", "1")
             .env("PYTHONIOENCODING", "utf-8")
+            .env("HERMES_KERNEL_FRAME_PREFIX", &frame_prefix)
             .env_remove("HERMES_ATTACHMENTS_DIR")
             .env_remove("HERMES_SANDBOX_DIR")
             .env_remove("HERMES_PARENT_SANDBOX_DIR")
@@ -422,6 +497,7 @@ fn start_kernel_with_limits(
             stdin,
             stdout,
             stdout_buf: Vec::new(),
+            frame_prefix,
             fingerprint: KernelLimitsFingerprint::from_limits(
                 limits,
                 att_host.map(std::path::PathBuf::from),
@@ -517,7 +593,9 @@ pub async fn reset_kernel_for_session(session_id: &str) {
     *guard = None;
 }
 
-/// Liest genau eine JSON-Antwort-Zeile aus dem Kernel-stdout (mit Timeout).
+/// Liest genau eine gerahmte JSON-Antwort-Zeile aus dem Kernel-stdout (mit Timeout).
+/// Verirrte Nicht-JSON-Zeilen (z. B. C-Extension-Ausgaben) werden sicher in `stdout` übernommen,
+/// statt den JSON-RPC-Stream abzubrechen (v0.6.0).
 async fn read_response_line(
     state: &mut KernelState,
     timeout_secs: u64,
@@ -525,17 +603,41 @@ async fn read_response_line(
     use tokio::io::AsyncReadExt;
 
     tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+        let mut stray_stdout = String::new();
         loop {
             if let Some(pos) = state.stdout_buf.iter().position(|&b| b == b'\n') {
                 let mut line_bytes: Vec<u8> = state.stdout_buf.drain(..=pos).collect();
                 line_bytes.pop(); // '\n' entfernen
+                if line_bytes.last() == Some(&b'\r') {
+                    line_bytes.pop();
+                }
                 let line = String::from_utf8_lossy(&line_bytes).to_string();
-                return parse_response(&line);
+                if let Some(framed) = line.strip_prefix(state.frame_prefix.as_str()) {
+                    let (mut out, err, exc) = parse_response(framed)?;
+                    if !stray_stdout.is_empty() {
+                        if !out.is_empty() {
+                            stray_stdout.push_str(&out);
+                        }
+                        out = stray_stdout;
+                    }
+                    return Ok((out, err, exc));
+                }
+                if stray_stdout.len() < 262_144 {
+                    stray_stdout.push_str(&line);
+                    stray_stdout.push('\n');
+                }
+                continue;
             }
             let mut chunk = [0u8; 4096];
             let n = state.stdout.read(&mut chunk).await?;
             if n == 0 {
                 return Err(anyhow::anyhow!("Kernel-stdout EOF (Prozess beendet)"));
+            }
+            if state.stdout_buf.len().saturating_add(n) > MAX_KERNEL_STDOUT_BUF_BYTES {
+                return Err(anyhow::anyhow!(
+                    "Kernel-stdout-Buffer überschreitet {} MiB — Kernel wird zurückgesetzt",
+                    MAX_KERNEL_STDOUT_BUF_BYTES / (1024 * 1024)
+                ));
             }
             state.stdout_buf.extend_from_slice(&chunk[..n]);
         }
@@ -545,13 +647,22 @@ async fn read_response_line(
 }
 
 fn parse_response(line: &str) -> anyhow::Result<(String, String, Option<String>)> {
-    let v: serde_json::Value = serde_json::from_str(line.trim()).map_err(|e| {
+    let cleaned = line.trim().strip_prefix(KERNEL_FRAME_PREFIX).unwrap_or(line.trim());
+    let v: serde_json::Value = serde_json::from_str(cleaned).map_err(|e| {
         anyhow::anyhow!(
             "Ungültige Kernel-Antwort ({}): {}",
             e,
             line.chars().take(200).collect::<String>()
         )
     })?;
+    if !v.is_object()
+        || (v.get("stdout").is_none() && v.get("stderr").is_none() && v.get("error").is_none())
+    {
+        return Err(anyhow::anyhow!(
+            "Ungültige Kernel-Antwort (fehlendes Antwort-Objekt): {}",
+            line.chars().take(200).collect::<String>()
+        ));
+    }
     Ok((
         v["stdout"].as_str().unwrap_or("").to_string(),
         v["stderr"].as_str().unwrap_or("").to_string(),
@@ -866,6 +977,35 @@ assert "für" in msg and "🌡️" in msg and "l/m²" in msg
             "multi-cell traceback must preserve both Cell 1 and Cell 2 source lines: {err_c2}"
         );
 
+        reset_kernel_for_session(&sid).await;
+    }
+
+    #[tokio::test]
+    async fn v060_kernel_fd1_and_subprocess_do_not_corrupt_json_rpc() {
+        if crate::find_python().is_none() {
+            return;
+        }
+        let sid = format!("v060-fd1-{}", uuid::Uuid::new_v4());
+        let code = r#"import os, subprocess, sys
+os.write(1, b"RAW_OS_FD1_LINE\n")
+subprocess.run([sys.executable, "-c", "print('SUBPROC_INHERITED_OUT')"], check=True)
+print("NORMAL_PY_STDOUT")
+"#;
+        let (stdout, _stderr, err) = execute_code_for_session(&sid, code, true)
+            .await
+            .expect("kernel JSON-RPC must stay intact even when code writes directly to OS fd 1");
+        assert!(err.is_none(), "unexpected python error: {err:?}");
+        assert!(stdout.contains("NORMAL_PY_STDOUT"), "stdout missing python output: {stdout:?}");
+        assert!(
+            stdout.contains("RAW_OS_FD1_LINE") || stdout.contains("SUBPROC_INHERITED_OUT"),
+            "stdout should capture fd1/subprocess output cleanly: {stdout:?}"
+        );
+        // Follow-up cell confirms the persistent kernel stayed alive and responsive
+        let (out2, _, err2) = execute_code_for_session(&sid, "print(6 * 7)", false)
+            .await
+            .expect("follow-up cell must succeed without kernel restart");
+        assert!(err2.is_none());
+        assert!(out2.contains("42"));
         reset_kernel_for_session(&sid).await;
     }
 }

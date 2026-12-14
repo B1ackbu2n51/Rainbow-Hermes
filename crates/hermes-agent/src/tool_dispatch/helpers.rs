@@ -459,6 +459,7 @@ pub fn classify_permission_block(tool_name: &str, out: &str) -> Option<Permissio
         return Some(PermissionBlockKind::HostToolInLinuxSandbox);
     }
     if lower.contains("auf projekt-/arbeitsverzeichnis im sandbox-modus blockiert")
+        || lower.contains("projektverzeichnis ist derzeit nicht schreibbar")
         || lower.contains("auf immer-mount-ordner (/shared) blockiert")
         || lower.contains("auf immer-mount (/shared) blockiert")
     {

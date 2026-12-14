@@ -163,19 +163,19 @@ impl ArtifactsManager {
         let hash8 = format!("{:08x}", h & 0xffff_ffff);
         let base_dir = Self::primary_artifacts_dir();
         if let Ok(bm) = fs::symlink_metadata(&base_dir)
-            && (hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&bm) || !bm.is_dir())
+            && (hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(&base_dir, &bm) || !bm.is_dir())
         {
             return Err("Artefakte-Basisverzeichnis ist ein Symlink/Junction.".to_string());
         }
         let export_dir = base_dir.join("sandbox-exports");
         if let Ok(em) = fs::symlink_metadata(&export_dir)
-            && (hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&em) || !em.is_dir())
+            && (hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(&export_dir, &em) || !em.is_dir())
         {
             return Err("sandbox-exports ist ein Symlink/Junction.".to_string());
         }
         fs::create_dir_all(&export_dir).map_err(|e| e.to_string())?;
         let em_after = fs::symlink_metadata(&export_dir).map_err(|e| e.to_string())?;
-        if hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&em_after)
+        if hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(&export_dir, &em_after)
             || !em_after.is_dir()
         {
             return Err("sandbox-exports ist kein reguläres Verzeichnis.".to_string());

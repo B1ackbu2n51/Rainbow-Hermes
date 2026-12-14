@@ -455,7 +455,7 @@ impl SessionRuntimeStateSnapshot {
         }
         let root = std::path::Path::new(cwd);
         if let Ok(rm) = std::fs::symlink_metadata(root)
-            && (hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&rm) || !rm.is_dir())
+            && (hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(root, &rm) || !rm.is_dir())
         {
             return false;
         }
@@ -471,7 +471,7 @@ impl SessionRuntimeStateSnapshot {
             let Ok(m) = std::fs::symlink_metadata(&cand) else {
                 continue;
             };
-            if hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&m) || !m.is_file() {
+            if hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(&cand, &m) || !m.is_file() {
                 continue;
             }
             let cand_real = hermes_tools::GuardrailConfig::canonical_or_normalized(&cand_s);
@@ -1400,11 +1400,23 @@ impl AgentLoop {
             && !mcp_explicitly_disabled
             && hermes_tools::toolsets::is_toolset_toggle_enabled(&configs, "mcp")
         {
+            // v0.6.0 (Paket B/A): Verhindert Split-Brain zwischen nativem `fs_*` (mit Session-CWD,
+            // Guardrails, OneDrive & Live-Lease) und `mcp__filesystem__*` (separate Node-Allowlist).
+            let native_fs_active = allowed_tools.contains("fs_read");
+            let allow_redundant_mcp_fs = configs
+                .get("mcp.allow_redundant_filesystem")
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
             for mcp_tool in list_bridged_mcp_tools().await {
-                if let Some(name) = mcp_tool["function"]["name"].as_str()
-                    && allowed_tools.insert(name.to_string())
-                {
-                    tools.push(mcp_tool);
+                if let Some(name) = mcp_tool["function"]["name"].as_str() {
+                    if native_fs_active
+                        && !allow_redundant_mcp_fs
+                        && name.starts_with("mcp__filesystem__")
+                    {
+                        continue;
+                    }
+                    if allowed_tools.insert(name.to_string()) {
+                        tools.push(mcp_tool);
+                    }
                 }
             }
         }
@@ -1558,7 +1570,43 @@ impl AgentLoop {
             .get("agent.freeze_session_system_prompt")
             .map(|v| v != "false" && v != "0")
             .unwrap_or(true);
-        let current_lease_status = approval::live_lease_status(session_id);
+        let current_lease_status = {
+            let db_cur_lease = self.db.current();
+            hermes_state::sync_scope_profile_db(Arc::clone(&db_cur_lease), || {
+                let own = approval::live_lease_status(session_id);
+                if own.lease_active {
+                    own
+                } else if !is_external_session
+                    && let Some(parent_sid) = configs
+                        .get("security.inherit_parent_live_lease_session")
+                        .map(String::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    && !is_external_protocol_or_platform_session(parent_sid)
+                    && crate::tool_dispatch::is_authentic_ancestor_session(
+                        &db_cur_lease,
+                        session_id,
+                        parent_sid,
+                    )
+                {
+                    let parent_st = approval::live_lease_status(parent_sid);
+                    if parent_st.lease_active {
+                        approval::LiveLeaseStatus {
+                            session_id: session_id.to_string(),
+                            lease_active: true,
+                            remaining_secs: parent_st.remaining_secs,
+                            allow_live_requests: false,
+                            lease_scope: parent_st.lease_scope,
+                            ..own
+                        }
+                    } else {
+                        own
+                    }
+                } else {
+                    own
+                }
+            })
+        };
         let current_runtime_snapshot = SessionRuntimeStateSnapshot::from_runtime(
             &configs,
             session_cwd_override.as_deref(),
@@ -2188,19 +2236,41 @@ impl AgentLoop {
             allow_git: !mentions_blocked_by_policy
                 && hermes_tools::toolsets::is_toolset_toggle_enabled(&configs, "git"),
         };
-        let mention_base_dir = configs
-            .get("terminal.cwd")
-            .map(String::as_str)
+        let mention_base_dir = session_cwd_override
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                configs
+                    .get("terminal.cwd")
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")));
+        let mention_guardrails = {
+            let mut mg = guardrails.clone();
+            if !is_external_session && current_lease_status.lease_active {
+                if current_lease_status.lease_scope == approval::LeaseScope::FullHost.as_str() {
+                    mg.sandbox_mode = "unrestricted".to_string();
+                    mg.sandbox_workspace_readonly = false;
+                    mg.workspace_lease_only = false;
+                } else if current_lease_status.lease_scope
+                    == approval::LeaseScope::Workspace.as_str()
+                {
+                    mg.sandbox_workspace_readonly = false;
+                    mg.workspace_lease_only = true;
+                }
+            }
+            mg
+        };
         if (mention_opts.allow_files || mention_opts.allow_git)
             && let Some((mention_block, mention_labels)) =
                 context_mentions::resolve_mentions_async(
                     effective_prompt,
                     &mention_base_dir,
-                    &guardrails,
+                    &mention_guardrails,
                     mention_opts,
                 )
                 .await
@@ -2445,8 +2515,9 @@ impl AgentLoop {
         let mut consecutive_exec_code_syntax_errors: usize = 0;
         let mut loop_guard =
             crate::loop_guard::LoopGuard::new(stagnation_enabled, max_recovery_attempts);
-        let mut seen_turn_tool_outputs: std::collections::HashMap<(String, u64), usize> =
+        let mut seen_turn_tool_outputs: std::collections::HashMap<(String, u64, u64), usize> =
             std::collections::HashMap::new();
+        let mut consecutive_zero_hit_searches: usize = 0;
         let hash_tool_output = |raw: &str| -> u64 {
             use std::hash::{DefaultHasher, Hash, Hasher};
             let mut h = DefaultHasher::new();
@@ -3116,10 +3187,11 @@ impl AgentLoop {
                         break 'retry_rounds;
                     }
                 }
-                if only_non_retryable
-                    || round >= api_max_retries
-                    || turn_handle.cancel.load(std::sync::atomic::Ordering::SeqCst)
-                {
+                if turn_handle.cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    aborted = true;
+                    break;
+                }
+                if only_non_retryable || round >= api_max_retries {
                     break;
                 }
                 let delay_ms = (400 * (round as u64 + 1)).min(2500);
@@ -3137,6 +3209,12 @@ impl AgentLoop {
 
             if interrupted_by_steer {
                 continue;
+            }
+            // v0.6.0 (Paket A): Nutzer-Abbruch während Retry/Inference sofort verlassen —
+            // niemals in `Err(err)` laufen und eine falsche "Inferenz-Server antwortet nicht"-Meldung zeigen!
+            if aborted || turn_handle.cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                aborted = true;
+                break;
             }
 
             match call_result {
@@ -3544,17 +3622,36 @@ impl AgentLoop {
                                                 let single_sig = format!("{func_name}:{args_str}");
                                                 if crate::loop_guard::is_mutating_call_batch(&single_sig) {
                                                     seen_turn_tool_outputs.clear();
-                                                } else if output.trim().len() >= 120 {
-                                                    let ohash = hash_tool_output(&output);
-                                                    step_output_sigs.push(format!("{func_name}:{ohash:016x}"));
-                                                    let key = (func_name.clone(), ohash);
-                                                    if let Some(&prev_step) = seen_turn_tool_outputs.get(&key) {
-                                                        let orig_bytes = output.len();
-                                                        output = format!(
-                                                            "[TOOL-DUPLIKAT: Ausgabe von '{func_name}' ist 100 % identisch zu Schritt #{prev_step} ({orig_bytes} Bytes gekürzt). Das Ergebnis liegt bereits im Verlauf vor — wiederhole diesen Aufruf nicht, sondern fahre mit dem nächsten Schritt fort.]"
-                                                        );
-                                                    } else {
-                                                        seen_turn_tool_outputs.insert(key, step);
+                                                    consecutive_zero_hit_searches = 0;
+                                                } else {
+                                                    if func_name == "search_files" {
+                                                        let out_low = output.to_ascii_lowercase();
+                                                        if out_low.starts_with("keine treffer")
+                                                            || out_low.starts_with("keine dateien gefunden")
+                                                        {
+                                                            consecutive_zero_hit_searches += 1;
+                                                            if consecutive_zero_hit_searches >= 4 {
+                                                                output.push_str(
+                                                                    "\n\n[Hinweis: 4× hintereinander 0 Suchtreffer — prüfe Schreibweise/OCR-Tippfehler, Dateinamen-Filter oder liste das Zielverzeichnis direkt mit `fs_list`.]"
+                                                                );
+                                                            }
+                                                        } else {
+                                                            consecutive_zero_hit_searches = 0;
+                                                        }
+                                                    }
+                                                    if output.trim().len() >= 120 {
+                                                        let ahash = hash_tool_output(&args_str);
+                                                        let ohash = hash_tool_output(&output);
+                                                        step_output_sigs.push(format!("{func_name}:{ahash:016x}:{ohash:016x}"));
+                                                        let key = (func_name.clone(), ahash, ohash);
+                                                        if let Some(&prev_step) = seen_turn_tool_outputs.get(&key) {
+                                                            let orig_bytes = output.len();
+                                                            output = format!(
+                                                                "[TOOL-DUPLIKAT: Ausgabe von '{func_name}' ist 100 % identisch zu Schritt #{prev_step} ({orig_bytes} Bytes gekürzt). Das Ergebnis liegt bereits im Verlauf vor — wiederhole diesen Aufruf nicht, sondern fahre mit dem nächsten Schritt fort.]"
+                                                            );
+                                                        } else {
+                                                            seen_turn_tool_outputs.insert(key, step);
+                                                        }
                                                     }
                                                 }
                                             }
@@ -3761,17 +3858,36 @@ impl AgentLoop {
                                     let single_sig = format!("{func_name}:{args_str}");
                                     if crate::loop_guard::is_mutating_call_batch(&single_sig) {
                                         seen_turn_tool_outputs.clear();
-                                    } else if output.trim().len() >= 120 {
-                                        let ohash = hash_tool_output(&output);
-                                        step_output_sigs.push(format!("{func_name}:{ohash:016x}"));
-                                        let key = (func_name.to_string(), ohash);
-                                        if let Some(&prev_step) = seen_turn_tool_outputs.get(&key) {
-                                            let orig_bytes = output.len();
-                                            output = format!(
-                                                "[TOOL-DUPLIKAT: Ausgabe von '{func_name}' ist 100 % identisch zu Schritt #{prev_step} ({orig_bytes} Bytes gekürzt). Das Ergebnis liegt bereits im Verlauf vor — wiederhole diesen Aufruf nicht, sondern fahre mit dem nächsten Schritt fort.]"
-                                            );
-                                        } else {
-                                            seen_turn_tool_outputs.insert(key, step);
+                                        consecutive_zero_hit_searches = 0;
+                                    } else {
+                                        if func_name == "search_files" {
+                                            let out_low = output.to_ascii_lowercase();
+                                            if out_low.starts_with("keine treffer")
+                                                || out_low.starts_with("keine dateien gefunden")
+                                            {
+                                                consecutive_zero_hit_searches += 1;
+                                                if consecutive_zero_hit_searches >= 4 {
+                                                    output.push_str(
+                                                        "\n\n[Hinweis: 4× hintereinander 0 Suchtreffer — prüfe Schreibweise/OCR-Tippfehler, Dateinamen-Filter oder liste das Zielverzeichnis direkt mit `fs_list`.]"
+                                                    );
+                                                }
+                                            } else {
+                                                consecutive_zero_hit_searches = 0;
+                                            }
+                                        }
+                                        if output.trim().len() >= 120 {
+                                            let ahash = hash_tool_output(&args_str);
+                                            let ohash = hash_tool_output(&output);
+                                            step_output_sigs.push(format!("{func_name}:{ahash:016x}:{ohash:016x}"));
+                                            let key = (func_name.to_string(), ahash, ohash);
+                                            if let Some(&prev_step) = seen_turn_tool_outputs.get(&key) {
+                                                let orig_bytes = output.len();
+                                                output = format!(
+                                                    "[TOOL-DUPLIKAT: Ausgabe von '{func_name}' ist 100 % identisch zu Schritt #{prev_step} ({orig_bytes} Bytes gekürzt). Das Ergebnis liegt bereits im Verlauf vor — wiederhole diesen Aufruf nicht, sondern fahre mit dem nächsten Schritt fort.]"
+                                                );
+                                            } else {
+                                                seen_turn_tool_outputs.insert(key, step);
+                                            }
                                         }
                                     }
                                 }
@@ -4030,7 +4146,31 @@ impl AgentLoop {
                                     && !is_subagent_session
                                     && live_lease_allowed
                                     && block_kind == PermissionBlockKind::WorkspaceReadOnly;
-                                let can_offer_live_lease = can_unlock_live_1shot && live_lease_allowed;
+                                let is_blocked_path_hard_deny = {
+                                    let br_low = blocked_reason.to_ascii_lowercase();
+                                    br_low.contains("blocked_paths")
+                                        || br_low.contains("pfad ist gesperrt")
+                                        || br_low.contains("oder ist gesperrt")
+                                        || br_low.contains("symlink")
+                                        || br_low.contains("junction")
+                                        || br_low.contains("device-namespace")
+                                        || br_low.contains("unc-pfad")
+                                        || br_low.contains("unc-/device-pfad")
+                                };
+                                // Audit H-3: `folder_memory` & `markdown_doc_write` nehmen keine beliebigen
+                                // Host-Pfade entgegen (ihr RO-Fall ist `WorkspaceReadOnly` -> Stufe 1) und
+                                // dürfen bei harten Sicherheits-Blocks niemals Stufe-2 Live-PC anbieten.
+                                let can_offer_fs_host_lease = !is_external_session
+                                    && !is_subagent_session
+                                    && live_lease_allowed
+                                    && block_kind == PermissionBlockKind::PathOrWorkspace
+                                    && !is_blocked_path_hard_deny
+                                    && matches!(
+                                        blocked_tool.as_str(),
+                                        "fs_read" | "fs_write" | "patch" | "fs_list" | "search_files"
+                                    );
+                                let can_offer_live_lease = (can_unlock_live_1shot && live_lease_allowed)
+                                    || can_offer_fs_host_lease;
                                 emit_agent_event(json!({
                                     "type": "permission_feedback_triggered",
                                     "session_id": session_id,
@@ -4235,7 +4375,7 @@ impl AgentLoop {
                                         api_messages.push(json!({
                                             "role": "user",
                                             "content": format!(
-                                                "[BERECHTIGUNGS-FEEDBACK: Der Nutzer hat direkt Stufe 2 (Vollen Live-PC-Lease, {lease_mins} Min., nur dieser Chat) gestartet. Wiederhole den benötigten Schritt jetzt direkt sauber mit `terminal_exec` — blocked_paths, Destruktiv-Schutz und Audit-Log bleiben aktiv.]"
+                                                "[BERECHTIGUNGS-FEEDBACK: Der Nutzer hat direkt Stufe 2 (Vollen Live-PC-Lease, {lease_mins} Min., nur dieser Chat) gestartet. Wiederhole den benötigten Schritt jetzt direkt sauber mit `{blocked_tool}` — blocked_paths, Destruktiv-Schutz und Audit-Log bleiben aktiv.]"
                                             )
                                         }));
                                     } else if outcome == "submitted" && picked == ask_grant_opt {
@@ -4430,15 +4570,20 @@ impl AgentLoop {
                     }
                 }
                 Err(err) => {
-                    // Phase 2.2: Alle Kandidaten der Fallback-Kette fehlgeschlagen → informative Diagnose
+                    // Phase 2.2 + v0.6.0: Alle Kandidaten der Fallback-Kette fehlgeschlagen → informative Diagnose (nie leeres `letzter Fehler: `)
+                    let diag_err = if err.trim().is_empty() {
+                        "Verbindung/Stream abgebrochen oder Zeitüberschreitung ohne Antwortdetail"
+                    } else {
+                        err.trim()
+                    };
                     final_response = format!(
                         "Inferenz-Server antwortet nicht ({} Kandidat(en) geprüft, letzter Fehler: {})\n\nPrüfe, ob LM Studio oder Ollama aktiv ist, oder konfiguriere einen externen Schlüssel in Einstellungen > Anbieter.",
                         candidates.len(),
-                        err
+                        diag_err
                     );
                     accumulated_reasoning =
                         {
-                            let msg = format!("Alle Inferenz-Kandidaten fehlgeschlagen: {}", err);
+                            let msg = format!("Alle Inferenz-Kandidaten fehlgeschlagen: {}", diag_err);
                             last_step_reasoning = msg.clone();
                             msg
                         };

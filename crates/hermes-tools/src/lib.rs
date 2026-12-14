@@ -435,7 +435,7 @@ impl ToolExecutor {
     pub fn build_powershell_utf8_script(cmd: &str) -> String {
         let normalized = Self::normalize_windows_powershell_cmd(cmd);
         format!(
-            "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; $env:PYTHONUTF8 = '1'; $env:PYTHONIOENCODING = 'utf-8'; $PSDefaultParameterValues['Get-Content:Encoding'] = 'utf8'; $PSDefaultParameterValues['Set-Content:Encoding'] = 'utf8'; $PSDefaultParameterValues['Select-String:Encoding'] = 'utf8'; $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'\n{}",
+            "$__u8 = [System.Text.UTF8Encoding]::new($false); try {{ [Console]::InputEncoding = $__u8; [Console]::OutputEncoding = $__u8 }} catch {{}}; $OutputEncoding = $__u8; $env:PYTHONUTF8 = '1'; $env:PYTHONIOENCODING = 'utf-8'; $PSDefaultParameterValues['Get-Content:Encoding'] = 'utf8'; $PSDefaultParameterValues['Set-Content:Encoding'] = 'utf8'; $PSDefaultParameterValues['Select-String:Encoding'] = 'utf8'; $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'\n{}",
             normalized
         )
     }
@@ -515,6 +515,8 @@ impl ToolExecutor {
                 let args = vec![
                     "-NoProfile".to_string(),
                     "-NonInteractive".to_string(),
+                    "-ExecutionPolicy".to_string(),
+                    "Bypass".to_string(),
                     "-Command".to_string(),
                     ps_script,
                 ];
@@ -622,10 +624,10 @@ impl ToolExecutor {
                 ));
             }
 
-            let stdout_lossy = String::from_utf8_lossy(&run.stdout);
-            let stdout = stdout_lossy.trim_start_matches('\u{FEFF}');
-            let stderr_lossy = String::from_utf8_lossy(&run.stderr);
-            let stderr = stderr_lossy.trim_start_matches('\u{FEFF}');
+            let stdout_decoded = decode_windows_console_bytes(&run.stdout);
+            let stdout = stdout_decoded.trim_start_matches('\u{FEFF}');
+            let stderr_decoded = decode_windows_console_bytes(&run.stderr);
+            let stderr = stderr_decoded.trim_start_matches('\u{FEFF}');
             let combined = if stderr.is_empty() {
                 stdout.to_string()
             } else if stdout.is_empty() {
@@ -840,6 +842,8 @@ impl ToolExecutor {
     }
 
     /// Beschneidet Tool-Ausgaben auf `max_bytes` mit 40% Head / 60% Tail Aufteilung
+    /// und rastet an Zeilenumbrüchen ein (v0.6.0), damit keine XML-/Code-Zeilen mitten im Tag
+    /// zerschnitten werden.
     pub fn clip_tool_output(output: &str, max_bytes: usize) -> String {
         let bytes = output.as_bytes();
         if bytes.len() <= max_bytes {
@@ -850,13 +854,21 @@ impl ToolExecutor {
         let tail_len = (max_bytes as f64 * TAIL_RATIO) as usize;
 
         // Sicherheitsprüfungen für valide UTF-8 Grenzen
-        let head_str = match std::str::from_utf8(&bytes[..head_len]) {
+        let raw_head = match std::str::from_utf8(&bytes[..head_len]) {
             Ok(s) => s,
             Err(e) => std::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or_default(),
         };
+        let head_str = if raw_head.len() > 256
+            && let Some(nl_idx) = raw_head.rfind('\n')
+            && nl_idx >= raw_head.len() / 2
+        {
+            &raw_head[..nl_idx]
+        } else {
+            raw_head
+        };
 
         let tail_start = bytes.len() - tail_len;
-        let tail_str = match std::str::from_utf8(&bytes[tail_start..]) {
+        let raw_tail = match std::str::from_utf8(&bytes[tail_start..]) {
             Ok(s) => s,
             Err(_) => {
                 let mut valid_start = tail_start;
@@ -866,34 +878,92 @@ impl ToolExecutor {
                 std::str::from_utf8(&bytes[valid_start..]).unwrap_or_default()
             }
         };
+        let tail_str = if raw_tail.len() > 256
+            && let Some(nl_idx) = raw_tail.find('\n')
+            && nl_idx <= raw_tail.len() / 2
+        {
+            &raw_tail[nl_idx + 1..]
+        } else {
+            raw_tail
+        };
 
-        let snipped = bytes.len() - (head_str.len() + tail_str.len());
+        let snipped = bytes.len().saturating_sub(head_str.len() + tail_str.len());
         format!(
             "{}\n\n[... Snipped {} bytes to protect context budget ...]\n\n{}",
             head_str, snipped, tail_str
         )
     }
 
-    /// Repariert Syntax-Fehler durch doppelt maskierte Newlines (\n) bei lokalen Qwen Modellen (Code Kernel Patch)
+    /// Repariert Syntax-Fehler durch doppelt maskierte Newlines (`\n`) bei lokalen Modellen,
+    /// OHNE echte mehrzeilige Dateien, Python-String-Literale (`'\n'`, `'\r\n'`) oder Windows-Pfade
+    /// (`C:\new_folder\notes.txt`) zu korrumpieren (v0.6.0).
     pub fn recover_escaped_newlines(code: &str) -> String {
         let esc_nl = "\\n";
-        if !code.contains(esc_nl) {
+        // Enthält der Text bereits echte Zeilenumbrüche, sind `\n`-Sequenzen im Inhalt gewollte Literale/Pfade!
+        if code.contains('\n') || !code.contains(esc_nl) {
             return code.to_string();
         }
-
-        // 1. Spezifischer Fix für Klammern gefolgt von literalem \n
-        let mut fixed = code
-            .replace(")\\n", ")\n")
-            .replace("]\\n", "]\n")
-            .replace("}\\n", "}\n");
-
-        // 2. Globaler Fallback falls Zeilenumbrüche noch maskiert sind
-        if fixed == code || fixed.contains(esc_nl) {
-            fixed = fixed.replace(esc_nl, "\n");
+        // Audit M-5: Gültiges einzeiliges JSON (z. B. `{"tpl":"a\nb\nc\nd"}`) niemals beschädigen!
+        let trimmed = code.trim();
+        if (trimmed.starts_with('{') || trimmed.starts_with('['))
+            && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+        {
+            return code.to_string();
         }
-
-        fixed
+        // Einzelnes `\n` in einzeiligem Text (z. B. Windows-Pfad `C:\new\file.txt` oder `print("a\nb")`) nie anfassen.
+        if code.matches(esc_nl).count() < 2 {
+            return code.to_string();
+        }
+        // Windows-Laufwerkspfade wie `C:\new_folder\notes.txt` schützen (einzelner Laufwerksbuchstabe + `:\n` + Buchstabe).
+        let bytes = code.as_bytes();
+        let has_windows_drive_slash_n = bytes.windows(4).enumerate().any(|(i, w)| {
+            w[0].is_ascii_alphabetic()
+                && w[1] == b':'
+                && w[2] == b'\\'
+                && w[3] == b'n'
+                && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+                && bytes.get(i + 4).is_some_and(|b| b.is_ascii_alphabetic())
+        });
+        if has_windows_drive_slash_n || code.contains("\\\\n") {
+            return code.to_string();
+        }
+        // Nur reparieren, wenn es klar nach einem einzeilig escapeden Code-/Text-Blob aussieht
+        // (mehrere `\n` nach typischen Zeilenenden oder längeres Skript ohne echte Newlines).
+        let looks_like_escaped_blob = code.contains(")\\n")
+            || code.contains("]\\n")
+            || code.contains("}\\n")
+            || code.contains(";\\n")
+            || code.contains(":\\n")
+            || code.matches(esc_nl).count() >= 4;
+        if !looks_like_escaped_blob {
+            return code.to_string();
+        }
+        code.replace("\\r\\n", "\n").replace(esc_nl, "\n")
     }
+}
+
+/// v0.6.0 (Paket A): Dekodiert Windows-Konsolen-Ausgaben (bevorzugt UTF-8; bei ungültigem UTF-8
+/// von Legacy-CLI-Tools automatischer Windows-1252-Fallback statt ``-Mojibake).
+#[cfg(windows)]
+fn decode_windows_console_bytes(raw: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(raw) {
+        return s.to_string();
+    }
+    const CP1252_80_9F: [char; 32] = [
+        '€', '\u{FFFD}', '‚', 'ƒ', '„', '…', '†', '‡',
+        'ˆ', '‰', 'Š', '‹', 'Œ', '\u{FFFD}', 'Ž', '\u{FFFD}',
+        '\u{FFFD}', '‘', '’', '“', '”', '•', '–', '—',
+        '˜', '™', 'š', '›', 'œ', '\u{FFFD}', 'ž', 'Ÿ',
+    ];
+    let mut out = String::with_capacity(raw.len() + raw.len() / 8);
+    for &b in raw {
+        if (0x80..=0x9F).contains(&b) {
+            out.push(CP1252_80_9F[(b - 0x80) as usize]);
+        } else {
+            out.push(b as char);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -914,6 +984,48 @@ mod tests {
         let fixed = ToolExecutor::recover_escaped_newlines(broken);
         assert!(!fixed.contains("\\n"));
         assert!(fixed.contains('\n'));
+    }
+
+    #[test]
+    fn v060_recover_escaped_newlines_preserves_multiline_and_windows_paths() {
+        // Real multi-line Python code with literal '\n' and '\r\n' MUST NOT be corrupted
+        let py = "def clean(s):\n    return s.replace('\\r\\n', '\\n')\n";
+        assert_eq!(ToolExecutor::recover_escaped_newlines(py), py);
+
+        // Single-line Windows path containing `\new_folder\notes.txt` MUST NOT be corrupted
+        let win_path = r"C:\new_folder\notes.txt";
+        assert_eq!(ToolExecutor::recover_escaped_newlines(win_path), win_path);
+
+        // Single-line literal `print("a\nb")` with only one `\n` MUST NOT be corrupted
+        let single_lit = r#"print("hello\nworld")"#;
+        assert_eq!(ToolExecutor::recover_escaped_newlines(single_lit), single_lit);
+
+        // Audit M-5: Valid single-line JSON with many `\n` escapes MUST NOT be corrupted into invalid JSON
+        let minified_json = r#"{"template":"line1\nline2\nline3\nline4\nline5"}"#;
+        assert_eq!(ToolExecutor::recover_escaped_newlines(minified_json), minified_json);
+    }
+
+    #[test]
+    fn v060_clip_tool_output_snaps_to_line_boundaries() {
+        let mut xml = String::new();
+        for i in 0..400 {
+            xml.push_str(&format!("<Column Id=\"col_{i:04}\" Name=\"field_{i}\" Type=\"System.String\" />\n"));
+        }
+        let clipped = ToolExecutor::clip_tool_output(&xml, 4000);
+        let (head, rest) = clipped.split_once("\n\n[... Snipped ").expect("must snip");
+        let (_, tail) = rest.split_once(" ...]\n\n").expect("must have tail");
+        assert!(head.ends_with("/>"), "head must end at a full XML line, got tail: {:?}", &head[head.len().saturating_sub(40)..]);
+        assert!(tail.starts_with("<Column "), "tail must start at a full XML line, got head: {:?}", &tail[..tail.len().min(40)]);
+    }
+
+    #[test]
+    fn v060_live_host_execution_decouples_sandbox_memory_cap() {
+        let mut cfg = std::collections::HashMap::new();
+        cfg.insert("permissions.sandbox_max_memory_mb".to_string(), "2048".to_string());
+        let sandboxed = sandbox::SandboxLimits::from_configs(&cfg);
+        assert_eq!(sandboxed.max_memory_mb, Some(2048), "isolated sandbox must keep 2048 MiB cap");
+        let live = sandboxed.with_live_host_execution();
+        assert_eq!(live.max_memory_mb, None, "live_host execution must lift isolated sandbox RAM cap");
     }
 
     #[test]

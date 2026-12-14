@@ -54,7 +54,7 @@ pub fn walkdir_skills(base: &std::path::Path) -> Vec<(String, String, String)> {
                 let Ok(meta) = std::fs::symlink_metadata(&path) else {
                     continue;
                 };
-                if hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&meta) {
+                if hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(&path, &meta) {
                     continue;
                 }
 
@@ -62,7 +62,7 @@ pub fn walkdir_skills(base: &std::path::Path) -> Vec<(String, String, String)> {
                     let skill_md = path.join("SKILL.md");
                     if skill_md.is_file()
                         && std::fs::symlink_metadata(&skill_md)
-                            .map(|m| !hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&m))
+                            .map(|m| !hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(&skill_md, &m))
                             .unwrap_or(false)
                     {
                         let mut desc = format!("Skill: {}", name);
@@ -426,7 +426,7 @@ impl GatewayServer {
         let mut reached_root = false;
         for anc in target_dir.ancestors() {
             if let Ok(meta) = std::fs::symlink_metadata(anc) {
-                if hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&meta) {
+                if hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(anc, &meta) {
                     return Json(json!({
                         "ok": false,
                         "error": "Skill-Zielverzeichnis, Gruppenordner oder Wurzel darf kein Symlink/Junction sein."
@@ -443,7 +443,7 @@ impl GatewayServer {
         // Fallback-Prüfung, falls die Ziel-Wurzel selbst erst neu angelegt wird.
         if !reached_root
             && std::fs::symlink_metadata(&primary_root)
-                .map(|m| hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&m))
+                .map(|m| hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(&primary_root, &m))
                 .unwrap_or(false)
         {
             return Json(json!({
@@ -456,7 +456,7 @@ impl GatewayServer {
         }
         let skill_md = target_dir.join("SKILL.md");
         if std::fs::symlink_metadata(&skill_md)
-            .map(|m| hermes_tools::GuardrailConfig::is_symlink_or_reparse_meta(&m))
+            .map(|m| hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(&skill_md, &m))
             .unwrap_or(false)
         {
             return Json(json!({

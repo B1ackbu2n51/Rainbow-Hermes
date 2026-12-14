@@ -774,6 +774,9 @@
             }
         }
 
+        let __lastComposerSendSig = '';
+        let __lastComposerSendAt = 0;
+
         async function sendChatMessage(overrideText, opts) {
             const inp = document.getElementById("chat-input");
             const isFromQueue = !!(opts && opts.fromQueue);
@@ -788,6 +791,16 @@
                 ? (Array.isArray(opts && opts.attachments) ? opts.attachments : [])
                 : (isFromSplit ? [] : [...pendingAttachments]);
             if (!text && attachmentsForSend.length === 0) return;
+
+            if (!isFromQueue && !isFromSplit) {
+                const nowMs = Date.now();
+                const sendSig = `${text}|${attachmentsForSend.length}`;
+                if (sendSig === __lastComposerSendSig && (nowMs - __lastComposerSendAt) < 700) {
+                    return;
+                }
+                __lastComposerSendSig = sendSig;
+                __lastComposerSendAt = nowMs;
+            }
 
             const activeTab = chatTabs[activeChatTabIndex] || (createNewChatTab(), chatTabs[activeChatTabIndex]);
             const requestedSid = opts && opts.targetSessionId ? opts.targetSessionId : null;
@@ -3171,7 +3184,11 @@
             const shotSpec = (window.__configCache && window.__configCache['keybind.screenshot']) || 'Ctrl+Shift+S';
             if (matchesShortcutSpec(e, shotSpec)) {
                 e.preventDefault();
-                captureScreenToComposer();
+                if (window.HermesScreenLearn && typeof window.HermesScreenLearn.isOpen === 'function' && window.HermesScreenLearn.isOpen()) {
+                    window.HermesScreenLearn.capturePhotoOrSnap();
+                } else {
+                    captureScreenToComposer();
+                }
                 return;
             }
             if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {

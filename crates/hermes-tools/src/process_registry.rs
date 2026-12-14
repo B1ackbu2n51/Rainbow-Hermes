@@ -238,6 +238,8 @@ impl ProcessRegistry {
                     vec![
                         "-NoProfile".to_string(),
                         "-NonInteractive".to_string(),
+                        "-ExecutionPolicy".to_string(),
+                        "Bypass".to_string(),
                         "-Command".to_string(),
                         ps_script,
                     ],

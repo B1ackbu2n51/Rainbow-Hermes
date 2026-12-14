@@ -1028,6 +1028,7 @@ async fn sse_pump(
                             "session_id": session_id,
                             "reasoning": turn.reasoning.clone(),
                             "tool_calls_count": turn.tool_calls.len(),
+                            "aborted": turn.aborted,
                             "prompt_tokens": turn.prompt_tokens,
                             "completion_tokens": turn.completion_tokens,
                             "total_tokens": turn_total_tokens,

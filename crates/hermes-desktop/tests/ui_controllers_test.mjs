@@ -5505,12 +5505,13 @@ await (async () => {
     assert.equal(slRequests[slRequests.length - 1].url.endsWith('/api/skills/save'), true);
     assert.equal(slRequests[slRequests.length - 1].body.name, 'erp-invoice-flow');
 
-    // 3d. Audit NEW-HIGH-02: Hitting MAX_FRAMES (16) while recording stops cleanly with ZERO stack overflow & stops display tracks!
+    // 3d. Audit NEW-HIGH-02 + v0.6.0 Paket C: Hitting MAX_FRAMES (40) while recording stops cleanly with ZERO stack overflow & stops display tracks!
+    assert.equal(SL.MAX_FRAMES, 40, 'v0.6.0 must raise MAX_FRAMES to 40');
     let trackStopped = false;
     SL._state.recording = true;
     SL._state.videoEl = { videoWidth: 1280, videoHeight: 720, pause() {}, srcObject: null };
     SL._state.displayStream = { getTracks: () => [{ stop: () => { trackStopped = true; } }] };
-    SL._state.frames = Array.from({ length: 16 }, (_, i) => ({
+    SL._state.frames = Array.from({ length: 40 }, (_, i) => ({
         data_url: 'data:image/jpeg;base64,/9j/4AAQ',
         timestamp_ms: i * 1000,
         note: null,
@@ -5522,6 +5523,98 @@ await (async () => {
     SL.clearFrames();
     assert.equal(SL._state.draftGuardVerdict, '');
     assert.equal(SL._state.draftGuardFindings.length, 0);
+    assert.equal(SL._state.timelineOffsetMs, 0, 'clearFrames must reset monotonic timelineOffsetMs');
+
+    // 3e. v0.6.0 Paket C: Blank uniform DWM frame detection
+    const blankBlue = new Uint8ClampedArray(64 * 4);
+    for (let i = 0; i < 64; i++) {
+        blankBlue[i * 4] = 0;
+        blankBlue[i * 4 + 1] = 102;
+        blankBlue[i * 4 + 2] = 178;
+        blankBlue[i * 4 + 3] = 255;
+    }
+    assert.equal(SL.isUniformBlankFrame(blankBlue), true, 'solid single-color DWM frame must be rejected as blank');
+    const variedFrame = new Uint8ClampedArray(64 * 4);
+    for (let i = 0; i < 64; i++) {
+        variedFrame[i * 4] = (i * 19) % 256;
+        variedFrame[i * 4 + 1] = (i * 37) % 256;
+        variedFrame[i * 4 + 2] = (i * 53) % 256;
+        variedFrame[i * 4 + 3] = 255;
+    }
+    assert.equal(SL.isUniformBlankFrame(variedFrame), false, 'real UI screenshot must NOT be rejected as blank');
+
+    // 3f. v0.6.0 Paket C: Strip auto-scroll keeps latest frame visible + shows NEU badge + VLM hint at >20 frames
+    const stripEl = slDom.get('sl-frames-strip');
+    stripEl.scrollWidth = 1480;
+    stripEl.scrollLeft = 0;
+    SL._state.frames = Array.from({ length: 22 }, (_, i) => ({
+        data_url: 'data:image/jpeg;base64,/9j/4AAQ',
+        timestamp_ms: i * 3000,
+        note: null,
+    }));
+    SL._state.framesVersion = (SL._state.framesVersion || 0) + 1;
+    SL.updateUiState({ scrollToLatest: true });
+    assert.equal(stripEl.scrollLeft, 1480, 'new frame must auto-scroll strip to rightmost edge');
+    assert.ok(stripEl.innerHTML.includes('NEU'), 'latest keyframe card must display NEU badge');
+    assert.ok(stripEl.innerHTML.includes('is-latest'), 'latest keyframe card must carry latest highlight class');
+    const vlmHint = slDom.get('sl-vlm-hint');
+    assert.equal(vlmHint.style.display, 'inline', 'VLM hint must become visible above 20 frames');
+
+    // Removing an older frame must preserve current scroll position instead of jumping
+    stripEl.scrollLeft = 320;
+    SL.removeFrame(0);
+    assert.equal(stripEl.scrollLeft, 320, 'removeFrame must preserve scrollLeft');
+    assert.equal(SL._state.frames.length, 21);
+
+    // 3g. v0.6.0 Paket C: Image import (File / Paste / Drop) respects MAX_FRAMES cap & monotonic timestamps
+    SL.clearFrames();
+    const origFileReader = slCtx.sandbox.FileReader;
+    const origImage = slCtx.sandbox.Image;
+    slCtx.sandbox.FileReader = class MockFileReader {
+        readAsDataURL() {
+            this.result = 'data:image/png;base64,iVBORw0KGgo=';
+            setTimeout(() => { if (this.onload) this.onload(); }, 0);
+        }
+    };
+    slCtx.sandbox.Image = class MockImage {
+        set src(_v) {
+            this.naturalWidth = 800;
+            this.naturalHeight = 600;
+            setTimeout(() => { if (this.onload) this.onload(); }, 0);
+        }
+    };
+    slCtx.sandbox.document.createElement = (tag) => {
+        const el = createFakeElement(tag);
+        if (tag === 'canvas') {
+            el.getContext = () => ({ drawImage() {} });
+            el.toDataURL = () => 'data:image/jpeg;base64,/9j/4AAQImported';
+        }
+        return el;
+    };
+    const added = await SL.ingestImageFiles(
+        [
+            { name: 'step1.png', type: 'image/png', size: 1024 },
+            { name: 'readme.txt', type: 'text/plain', size: 128 },
+            { name: 'xss.svg', type: 'image/svg+xml', size: 512 },
+            { name: 'huge.png', type: 'image/png', size: 25 * 1024 * 1024 },
+            { name: 'step2.jpg', type: 'image/jpeg', size: 2048 },
+        ],
+        'Test-Upload',
+    );
+    assert.equal(added, 2, 'ingestImageFiles must import only valid raster images (rejecting SVG, non-images & >20 MiB)');
+    assert.equal(SL._state.frames.length, 2);
+    assert.ok(SL._state.frames[1].timestamp_ms > SL._state.frames[0].timestamp_ms, 'imported images must have strictly monotonic timestamps');
+    assert.ok(SL._state.frames[0].note.includes('step1.png'), 'imported image note must include filename');
+
+    // 3h. v0.6.0 Paket C: Photo button & single photo helper exist on public API
+    assert.equal(typeof SL.capturePhotoOrSnap, 'function', 'capturePhotoOrSnap must be exported');
+    assert.equal(typeof SL.captureSinglePhoto, 'function', 'captureSinglePhoto must be exported');
+    assert.equal(typeof SL.ingestImageFiles, 'function', 'ingestImageFiles must be exported');
+    assert.equal(typeof SL.triggerFileUpload, 'function', 'triggerFileUpload must be exported');
+    slCtx.sandbox.FileReader = origFileReader;
+    slCtx.sandbox.Image = origImage;
+    slCtx.sandbox.document.createElement = (tag) => createFakeElement(tag);
+    SL.clearFrames();
 
     // 4) Feature 4: Bidirectional Langflow Bridge UI controller (redaction, allowlist, XSS escaping, component copy)
     const lfRequests = [];

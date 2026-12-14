@@ -345,12 +345,16 @@ impl AgentLoop {
                         "properties": {
                             "action": {
                                 "type": "string",
-                                "enum": ["create", "create_group", "edit", "patch", "write_file", "remove_file", "delete", "scan"],
-                                "description": "Auszuführende Skill-Aktion (`create_group` legt Gruppen-Skill samt Sub-Skills in einem Schritt an)"
+                                "enum": ["create", "create_group", "edit", "patch", "write_file", "remove_file", "rename", "delete", "scan"],
+                                "description": "Auszuführende Skill-Aktion (`create_group` legt Gruppen-Skill samt Sub-Skills an; `rename` benennt einen bestehenden Skill inkl. Frontmatter sicher um)"
                             },
                             "name": {
                                 "type": "string",
                                 "description": "Name des Skills bzw. der Skill-Gruppe (z. B. 'design-system')"
+                            },
+                            "new_name": {
+                                "type": "string",
+                                "description": "Neuer Skill-Name (nur für action='rename')"
                             },
                             "content": {
                                 "type": "string",
