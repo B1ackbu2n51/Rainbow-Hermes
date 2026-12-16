@@ -234,19 +234,38 @@ impl LoopGuard {
             self.recent_call_sigs.drain(..drain);
         }
 
+        // v0.6.1 + Audit M-2: Striktes JSON-Parsing für einzelne `delegate_task`-Calls (verhindert
+        // Bypass über `|mutating_tool`-Batches, verschachtelte `meta.action`-Felder und
+        // Whitespace-Differenzen wie `{"action": "wait"}`).
+        let single_delegate_action: Option<String> = call_sig
+            .strip_prefix("delegate_task:")
+            .and_then(|raw_args| serde_json::from_str::<serde_json::Value>(raw_args).ok())
+            .and_then(|v| {
+                v.as_object()?
+                    .get("action")?
+                    .as_str()
+                    .map(|s| s.trim().to_ascii_lowercase())
+            });
+        let is_delegate_wait_only = single_delegate_action.as_deref() == Some("wait");
+        let is_delegate_status_only = single_delegate_action.as_deref() == Some("status");
+        let identical_call_threshold = if is_delegate_wait_only { 7 } else { 2 };
+        let non_consec_threshold = if is_delegate_wait_only { 7 } else { 3 };
+
         let detected = if self.consecutive_error_repeats >= 2 {
             Some((
                 LoopKind::IdenticalError,
                 self.consecutive_error_repeats,
                 self.last_error_sig.clone().unwrap_or_default(),
             ))
-        } else if self.identical_call_repeats >= 2 {
+        } else if self.identical_call_repeats >= identical_call_threshold {
             Some((
                 LoopKind::IdenticalToolCall,
                 self.identical_call_repeats,
                 call_sig.to_string(),
             ))
-        } else if let Some(period) = detect_oscillation_period(&self.recent_call_sigs) {
+        } else if !is_delegate_wait_only
+            && let Some(period) = detect_oscillation_period(&self.recent_call_sigs)
+        {
             Some((LoopKind::OscillationCycle(period), 2, call_sig.to_string()))
         } else if let Some((count, target_key)) = repeated_target_hit {
             Some((LoopKind::RepeatedTargetFailure, count, target_key))
@@ -256,15 +275,19 @@ impl LoopGuard {
                 self.consecutive_any_errors,
                 self.last_error_sig.clone().unwrap_or_default(),
             ))
-        } else if let Some((count, ro_key)) = redundant_readonly_hit {
+        } else if !is_delegate_wait_only
+            && let Some((count, ro_key)) = redundant_readonly_hit
+        {
             Some((LoopKind::RedundantReadOnlyProbe, count, ro_key))
-        } else if non_consec_count >= 3 {
+        } else if non_consec_count >= non_consec_threshold {
             Some((
                 LoopKind::IdenticalToolCall,
                 non_consec_count,
                 call_sig.to_string(),
             ))
-        } else if let Some((count, osig)) = identical_output_hit {
+        } else if !is_delegate_wait_only
+            && let Some((count, osig)) = identical_output_hit
+        {
             Some((LoopKind::IdenticalToolOutput, count, osig))
         } else {
             None
@@ -279,7 +302,13 @@ impl LoopGuard {
             let attempt = self.recovery_attempts;
             let max_attempts = self.max_recovery_attempts;
             self.reset_window();
-            let message = build_steer_message(kind, attempt, max_attempts, repeats);
+            let message = if is_delegate_status_only && kind == LoopKind::IdenticalToolCall {
+                format!(
+                    "[SYSTEM-UMLENKUNG (Loop-Schutz {attempt}/{max_attempts}): Du hast `delegate_task(action=\"status\")` {repeats}× hintereinander ohne Wartezeit gepollt. Nutze stattdessen `delegate_task(action=\"wait\", id=\"...\", wait_seconds=120)`, um effizient auf den Abschluss des Subagenten zu warten.]"
+                )
+            } else {
+                build_steer_message(kind, attempt, max_attempts, repeats)
+            };
             LoopAction::Steer {
                 kind,
                 attempt,

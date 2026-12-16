@@ -1010,7 +1010,11 @@ fn windows_sandbox_env_creates_isolated_dirs_in_project_mode() {
     #[cfg(windows)]
     {
         let root = res.expect("must return .hermes-sandbox root on Windows project mode");
-        assert_eq!(root, tmp.path().join(".hermes-sandbox"));
+        assert!(
+            !tmp.path().join(".hermes-sandbox").exists(),
+            ".hermes-sandbox must NEVER pollute project_dir"
+        );
+        assert!(root.ends_with(".hermes-sandbox"), "unexpected root: {}", root.display());
         assert!(root.join("tmp").is_dir());
         assert!(root.join("home").is_dir());
         assert!(root.join("appdata").is_dir());
@@ -1138,7 +1142,10 @@ async fn execute_sandboxed_command_project_mode_runs_powershell_with_isolated_te
             "TEMP must point into .hermes-sandbox: {}",
             res.output
         );
-        assert!(tmp.path().join(".hermes-sandbox").join("tmp").is_dir());
+        assert!(
+            !tmp.path().join(".hermes-sandbox").exists(),
+            ".hermes-sandbox must NOT be created inside project_dir"
+        );
     }
 }
 

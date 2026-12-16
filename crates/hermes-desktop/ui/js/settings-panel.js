@@ -31,7 +31,7 @@
                         { key: 'delegation.model', label: 'Subagent-Modell', hint: 'Modell für delegierte Unteragenten.', type: 'text', def: 'qwen3.5-9b-evil' },
                         { key: 'delegation.provider', label: 'Subagent-Anbieter', hint: 'Anbieter für Unteragenten.', type: 'select', options: ['local', 'anthropic', 'openai', 'custom_endpoint'], def: 'local' },
                         { key: 'delegation.max_iterations', label: 'Max. Schritte pro Subagent', hint: 'Maximale Schritte eines Unteragenten.', type: 'number', def: '25' },
-                        { key: 'delegation.max_concurrent_children', label: 'Parallele Subagenten', hint: 'Maximal gleichzeitig aktive Subagenten.', type: 'number', def: '3' },
+                        { key: 'delegation.max_concurrent_children', label: 'Parallele Subagenten', hint: 'Standard 1 (seriell) schont den lokalen GPU-KV-Cache; nur bei viel VRAM/Cloud erhöhen.', type: 'number', def: '1' },
                         { key: 'delegation.child_timeout_seconds', label: 'Subagent-Timeout (s)', hint: 'Timeout pro Subagent in Sekunden.', type: 'number', def: '300' }
                     ]},
                     { id: 'local-gguf', title: 'Benutzerdefinierte Endpunkte & Lokale Server', easy: true, customRenderer: 'localModelsManagerPanel' }

@@ -358,6 +358,65 @@ pub fn enrich_console_process_path() {
 
 // ─────────────── Session-Registry (prozessweit) ───────────────
 
+/// Entfernt ANSI CSI-/OSC-Escape-Sequenzen und normalisiert `\r\n`/Carriage-Returns für `read_terminal`.
+fn strip_ansi_for_terminal_read(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\x1b' {
+            if i + 1 < chars.len() && chars[i + 1] == '[' {
+                // CSI sequence: ESC [ ... <final byte 0x40..=0x7E>
+                i += 2;
+                while i < chars.len() {
+                    let c = chars[i];
+                    i += 1;
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+                continue;
+            } else if i + 1 < chars.len() && chars[i + 1] == ']' {
+                // OSC sequence: ESC ] ... (BEL or ESC \)
+                i += 2;
+                while i < chars.len() {
+                    if chars[i] == '\x07' {
+                        i += 1;
+                        break;
+                    }
+                    if chars[i] == '\x1b' && i + 1 < chars.len() && chars[i + 1] == '\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            } else {
+                i += 2.min(chars.len() - i);
+                continue;
+            }
+        }
+        if ch == '\r' {
+            if i + 1 < chars.len() && chars[i + 1] == '\n' {
+                i += 1;
+                continue;
+            }
+            // Bare CR: keep newline break so progress lines don't concatenate unreadable blobs
+            out.push('\n');
+            i += 1;
+            continue;
+        }
+        if ch.is_control() && ch != '\n' && ch != '\t' {
+            i += 1;
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
 /// Prozessweite Registry aller PTY-Sessions — überlebt WS-Trennungen & SPA-Reloads.
 #[derive(Default)]
 pub struct PtyRegistry {
@@ -406,6 +465,30 @@ impl PtyRegistry {
         let mut out: Vec<Value> = map.values().map(|s| s.describe()).collect();
         out.sort_by(|a, b| a["created_at"].as_f64().unwrap_or(0.0).partial_cmp(&b["created_at"].as_f64().unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal));
         out
+    }
+
+    /// v0.6.1: Liest ANSI-bereinigte Zeilen aus dem Replay-Puffer der zuletzt aktiven offenen
+    /// In-App-PTY-Session (Fallback für `read_terminal`, falls die SPA noch keinen Snapshot pushte).
+    pub fn read_latest_session_lines(&self) -> Option<Vec<String>> {
+        let latest = {
+            let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            map.values()
+                .max_by(|a, b| {
+                    a.created_at
+                        .partial_cmp(&b.created_at)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .cloned()?
+        };
+        let raw = latest
+            .replay
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let text = hermes_tools::ToolExecutor::decode_windows_console_bytes(&raw);
+        let cleaned = strip_ansi_for_terminal_read(&text);
+        let lines: Vec<String> = cleaned.lines().map(str::to_string).collect();
+        Some(lines)
     }
 
     /// Alle Sessions beenden (Shutdown-Hygiene). Beendet Prozesse sofort und räumt

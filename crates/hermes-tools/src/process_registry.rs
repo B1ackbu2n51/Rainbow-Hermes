@@ -570,7 +570,7 @@ impl ProcessRegistry {
             job.child = None;
         }
         let info = job.info.clone();
-        let new_output = String::from_utf8_lossy(&job.output[job.read_pos..]).to_string();
+        let new_output = crate::ToolExecutor::decode_windows_console_bytes(&job.output[job.read_pos..]);
         job.read_pos = job.output.len();
         Some((info, new_output))
     }
@@ -686,10 +686,10 @@ impl ProcessRegistry {
         }
     }
 
-    /// Kompletter Output-Buffer des Jobs (lossy UTF-8).
+    /// Kompletter Output-Buffer des Jobs (UTF-8 / Windows-CP850/CP1252 dekodiert).
     pub fn log(&self, id: &str) -> Option<String> {
         let jobs = self.jobs.lock();
-        Some(String::from_utf8_lossy(&jobs.get(id)?.output).to_string())
+        Some(crate::ToolExecutor::decode_windows_console_bytes(&jobs.get(id)?.output))
     }
 
     /// Entfernt einen Job aus der Registry (z. B. nach Abschluss + Abruf).

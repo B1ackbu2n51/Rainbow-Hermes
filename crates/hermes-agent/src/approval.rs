@@ -346,7 +346,6 @@ pub fn classify_risk(
         | "browser_cdp"
         | "browser_dialog"
         | "browser_vault"
-        | "delegate_task"
         | "desktop_project"
         | "manage_connections"
         | "discord"
@@ -417,6 +416,18 @@ pub fn classify_risk(
         name if name.starts_with("mcp__") => RiskLevel::Mutating,
         // Code-Ausführung kann das Dateisystem ändern
         "execute_code" => RiskLevel::Mutating,
+        // Subagent-Delegation: reines Status-/Wait-/Result-Lesen ist Safe, Spawn/Stop ist Mutating
+        "delegate_task" => {
+            let action = args["action"]
+                .as_str()
+                .unwrap_or("spawn")
+                .trim()
+                .to_ascii_lowercase();
+            match action.as_str() {
+                "status" | "wait" | "list" | "result" => RiskLevel::Safe,
+                _ => RiskLevel::Mutating,
+            }
+        }
         // Prozess-Steuerung (kill/close verändert Zustand)
         "process_manage" => {
             let action = args["action"].as_str().unwrap_or("list");

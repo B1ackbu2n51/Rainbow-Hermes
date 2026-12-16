@@ -64,8 +64,9 @@ pub use context_engine::{
 pub use projects::{Project, ProjectFolder, ProjectStore, run_desktop_project};
 // WP-1.2: session_search (upstream tools/session_search_tool.py).
 pub use file_ops::{
-    SearchOptions, detect_code_token_degeneration, patch_file, patch_file_with_guardrails,
-    search_files, search_files_with_guardrails,
+    SearchExtOptions, SearchOptions, detect_code_token_degeneration, patch_file,
+    patch_file_with_guardrails, search_files, search_files_with_guardrails,
+    search_files_with_guardrails_ext,
 };
 pub use mcp_and_browser::{BrowserController, McpClient, McpTool};
 pub use memory::{DEFAULT_MEMORY_CHAR_LIMIT, memory_schema, resolve_global_memory_path, run_memory_tool};
@@ -435,7 +436,7 @@ impl ToolExecutor {
     pub fn build_powershell_utf8_script(cmd: &str) -> String {
         let normalized = Self::normalize_windows_powershell_cmd(cmd);
         format!(
-            "$__u8 = [System.Text.UTF8Encoding]::new($false); try {{ [Console]::InputEncoding = $__u8; [Console]::OutputEncoding = $__u8 }} catch {{}}; $OutputEncoding = $__u8; $env:PYTHONUTF8 = '1'; $env:PYTHONIOENCODING = 'utf-8'; $PSDefaultParameterValues['Get-Content:Encoding'] = 'utf8'; $PSDefaultParameterValues['Set-Content:Encoding'] = 'utf8'; $PSDefaultParameterValues['Select-String:Encoding'] = 'utf8'; $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'\n{}",
+            "$__u8 = [System.Text.UTF8Encoding]::new($false); try {{ $null = chcp.com 65001 2>$null; [Console]::InputEncoding = $__u8; [Console]::OutputEncoding = $__u8 }} catch {{}}; $OutputEncoding = $__u8; $env:PYTHONUTF8 = '1'; $env:PYTHONIOENCODING = 'utf-8'; $PSDefaultParameterValues['Get-Content:Encoding'] = 'utf8'; $PSDefaultParameterValues['Set-Content:Encoding'] = 'utf8'; $PSDefaultParameterValues['Select-String:Encoding'] = 'utf8'; $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'\n{}",
             normalized
         )
     }
@@ -940,24 +941,68 @@ impl ToolExecutor {
         }
         code.replace("\\r\\n", "\n").replace(esc_nl, "\n")
     }
+    /// v0.6.1: Dekodiert Windows-Konsolen-Ausgaben (UTF-8 zuerst; bei ungültigem UTF-8 von
+    /// Legacy-CLI-Tools wie MSBuild/cmd/PowerShell 5.1 Erkennung von OEM CP850 vs. Windows-1252).
+    pub fn decode_windows_console_bytes(raw: &[u8]) -> String {
+        decode_windows_console_bytes(raw)
+    }
 }
 
-/// v0.6.0 (Paket A): Dekodiert Windows-Konsolen-Ausgaben (bevorzugt UTF-8; bei ungültigem UTF-8
-/// von Legacy-CLI-Tools automatischer Windows-1252-Fallback statt ``-Mojibake).
-#[cfg(windows)]
-fn decode_windows_console_bytes(raw: &[u8]) -> String {
+/// v0.6.1: Dekodiert Windows-Konsolen-Ausgaben (bevorzugt UTF-8; bei ungültigem UTF-8
+/// Erkennung von OEM CP850 (`ü`/`ä`/`ö`/`Ä`/`Ö`/`Ü`/`ß` in MSBuild/cmd/PS5.1) mit Windows-1252-Fallback).
+pub(crate) fn decode_windows_console_bytes(raw: &[u8]) -> String {
     if let Ok(s) = std::str::from_utf8(raw) {
         return s.to_string();
     }
+    // OEM CP850 Tabelle für 0x80..=0xFF (westeuropäische Windows-Konsole).
+    const CP850_80_FF: [char; 128] = [
+        'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å',
+        'É', 'æ', 'Æ', 'ô', 'ö', 'ò', 'û', 'ù', 'ÿ', 'Ö', 'Ü', 'ø', '£', 'Ø', '×', 'ƒ',
+        'á', 'í', 'ó', 'ú', 'ñ', 'Ñ', 'ª', 'º', '¿', '®', '¬', '½', '¼', '¡', '«', '»',
+        '░', '▒', '▓', '│', '┤', 'Á', 'Â', 'À', '©', '╣', '║', '╗', '╝', '¢', '¥', '┐',
+        '└', '┴', '┬', '├', '─', '┼', 'ã', 'Ã', '╚', '╔', '╩', '╦', '╠', '═', '╬', '¤',
+        'ð', 'Ð', 'Ê', 'Ë', 'È', 'ı', 'Í', 'Î', 'Ï', '┘', '┌', '█', '▄', '¦', 'Ì', '▀',
+        'Ó', 'ß', 'Ô', 'Ò', 'õ', 'Õ', 'µ', 'þ', 'Þ', 'Ú', 'Û', 'Ù', 'ý', 'Ý', '¯', '´',
+        '\u{00AD}', '±', '‗', '¾', '¶', '§', '÷', '¸', '°', '¨', '·', '¹', '³', '²', '■', '\u{00A0}',
+    ];
     const CP1252_80_9F: [char; 32] = [
         '€', '\u{FFFD}', '‚', 'ƒ', '„', '…', '†', '‡',
         'ˆ', '‰', 'Š', '‹', 'Œ', '\u{FFFD}', 'Ž', '\u{FFFD}',
         '\u{FFFD}', '‘', '’', '“', '”', '•', '–', '—',
         '˜', '™', 'š', '›', 'œ', '\u{FFFD}', 'ž', 'Ÿ',
     ];
+    // Heuristik CP850 vs. CP1252:
+    // In CP850 liegen häufige deutsche Umlaute im Bereich 0x81 (`ü`), 0x84 (`ä`), 0x8E (`Ä`),
+    // 0x94 (`ö`), 0x99 (`Ö`), 0x9A (`Ü`) sowie 0xE1 (`ß`, in CP1252 `á`).
+    // In CP1252 sind 0x81 und 0x8D/0x8F/0x90/0x9D komplett undefiniert, während 0xE4/0xF6/0xFC/0xDF
+    // (`ä`/`ö`/`ü`/`ß`) typische CP1252-Umlaute sind.
+    // Audit M-4: Vorab einmalig prüfen statt O(N^2) `raw.contains(&0x93)` in der Schleife!
+    let has_0x93 = raw.contains(&0x93);
+    let mut cp850_score: i32 = 0;
+    let mut cp1252_score: i32 = 0;
+    for (idx, &b) in raw.iter().enumerate() {
+        let prev_alpha = idx > 0 && raw[idx - 1].is_ascii_alphabetic();
+        let next_alpha = idx + 1 < raw.len() && raw[idx + 1].is_ascii_alphabetic();
+        let inside_word = prev_alpha || next_alpha;
+        match b {
+            0x81 => cp850_score += 4, // undefiniert in CP1252, `ü` in CP850
+            0x84 | 0x8E | 0x99 | 0x9A if inside_word => cp850_score += 3, // ä, Ä, Ö, Ü in CP850
+            0x94 if inside_word && !has_0x93 => cp850_score += 3, // `ö` in CP850 statt `”`
+            0xE1 if inside_word => cp850_score += 2, // `ß` in CP850
+            0x82 if inside_word => cp850_score += 2, // `é` in CP850
+            0xE4 | 0xF6 | 0xFC | 0xDF | 0xC4 | 0xD6 | 0xDC => cp1252_score += 3, // CP1252-Umlaute
+            0x80 | 0x85 | 0x91 | 0x92 | 0x93 | 0x96 | 0x97 => cp1252_score += 2, // CP1252-Typografie
+            _ => {}
+        }
+    }
+    let use_cp850 = cp850_score > cp1252_score;
     let mut out = String::with_capacity(raw.len() + raw.len() / 8);
     for &b in raw {
-        if (0x80..=0x9F).contains(&b) {
+        if b < 0x80 {
+            out.push(b as char);
+        } else if use_cp850 {
+            out.push(CP850_80_FF[(b - 0x80) as usize]);
+        } else if (0x80..=0x9F).contains(&b) {
             out.push(CP1252_80_9F[(b - 0x80) as usize]);
         } else {
             out.push(b as char);

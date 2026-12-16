@@ -5734,3 +5734,332 @@ async fn v0518_runtime_delta_snapshot_and_markdown_docs_folder_memory() -> Resul
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+#[tokio::test]
+async fn v061_fs_read_numbered_crlf_homoglyph_loopguard_repair_lease_and_skill_preloader() -> Result<()> {
+    let tmp = std::env::temp_dir().join(format!("hermes_v061_agent_{}", uuid::Uuid::new_v4()));
+    let proj_dir = tmp.join("proj");
+    let sb_dir = tmp.join("sb");
+    std::fs::create_dir_all(&proj_dir)?;
+    std::fs::create_dir_all(&sb_dir)?;
+    let db = Arc::new(StateDb::open_in_memory()?);
+    db.set_config("permissions.sandbox_mode", "project")?;
+    db.set_config("permissions.sandbox_workspace_readonly", "false")?;
+    db.set_config("terminal.cwd", &proj_dir.to_string_lossy())?;
+    let configs = db.get_all_configs()?;
+    let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs)
+        .with_session_sandbox_dir(sb_dir.to_str());
+    let allowed: std::collections::HashSet<String> = [
+        "fs_read",
+        "fs_write",
+        "markdown_doc_write",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
+    // 1. fs_read ALWAYS emits 1-based line numbers + `[insgesamt N Zeilen]` and defaults to 400 lines
+    let big_file = proj_dir.join("many.txt");
+    let big_content: String = (1..=450).map(|i| format!("row_{i}\n")).collect();
+    std::fs::write(&big_file, &big_content)?;
+    let (_, read_out) = execute_tool_guarded(
+        "fs_read",
+        &serde_json::json!({ "path": big_file.to_string_lossy() }).to_string(),
+        &allowed,
+        64_000,
+        "auto",
+        &db,
+        "s-v061",
+        true,
+        30,
+        &guardrails,
+    )
+    .await;
+    assert!(read_out.contains("1|row_1"), "expected 1-based numbered line 1: {read_out}");
+    assert!(read_out.contains("400|row_400"), "default limit should be 400 lines: {read_out}");
+    assert!(!read_out.contains("401|row_401"), "line 401 should not be emitted by default: {read_out}");
+    assert!(read_out.contains("insgesamt 450 Zeilen"), "expected total line footer: {read_out}");
+    assert!(read_out.contains("offset=401"), "expected next offset hint: {read_out}");
+
+    // 2. fs_write preserves existing CRLF + UTF-8 BOM on overwrite
+    let crlf_file = proj_dir.join("win.cs");
+    std::fs::write(&crlf_file, "\u{feff}lineA\r\nlineB\r\n")?;
+    let (_, w_out) = execute_tool_guarded(
+        "fs_write",
+        &serde_json::json!({ "path": crlf_file.to_string_lossy(), "content": "newA\nnewB\n" }).to_string(),
+        &allowed,
+        64_000,
+        "auto",
+        &db,
+        "s-v061",
+        true,
+        30,
+        &guardrails,
+    )
+    .await;
+    assert!(w_out.contains("gespeichert") || w_out.contains("geschrieben") || !w_out.contains("Fehler"), "{w_out}");
+    let raw_bytes = std::fs::read(&crlf_file)?;
+    assert!(raw_bytes.starts_with(&[0xEF, 0xBB, 0xBF]), "UTF-8 BOM must be preserved");
+    let raw_str = String::from_utf8(raw_bytes[3..].to_vec())?;
+    assert_eq!(raw_str, "newA\r\nnewB\r\n", "CRLF endings must be preserved");
+
+    // 3. Cyrillic homoglyph protected config filenames blocked & markdown_doc_write target_dir + slug transliteration
+    let sub_target = proj_dir.join("sub_docs");
+    std::fs::create_dir_all(&sub_target)?;
+    for homoglyph in ["\u{0410}GENTS.md", ".cl\u{0430}ude/settings.json"] {
+        let (_, blocked) = execute_tool_guarded(
+            "markdown_doc_write",
+            &serde_json::json!({
+                "path": homoglyph,
+                "content": "injected"
+            })
+            .to_string(),
+            &allowed,
+            64_000,
+            "auto",
+            &db,
+            "s-v061",
+            true,
+            30,
+            &guardrails,
+        )
+        .await;
+        let bv: serde_json::Value = serde_json::from_str(&blocked)?;
+        assert_eq!(bv["ok"], false, "Cyrillic homoglyph {homoglyph} must be blocked: {blocked}");
+    }
+    let (_, md_ok) = execute_tool_guarded(
+        "markdown_doc_write",
+        &serde_json::json!({
+            "kind": "analysis",
+            "title": "Acm\u{0435}\u{0441} Prüfung",
+            "target_dir": sub_target.to_string_lossy(),
+            "content": "Testinhalt"
+        })
+        .to_string(),
+        &allowed,
+        64_000,
+        "auto",
+        &db,
+        "s-v061",
+        true,
+        30,
+        &guardrails,
+    )
+    .await;
+    let mv: serde_json::Value = serde_json::from_str(&md_ok)?;
+    assert_eq!(mv["ok"], true, "markdown_doc_write with target_dir failed: {md_ok}");
+    let rel_p = mv["rel_path"].as_str().unwrap_or("");
+    assert!(rel_p.contains("acmec"), "homoglyph slug should normalize Acmес -> acmec: {rel_p}");
+    assert!(mv["resolved_root"].as_str().unwrap_or("").contains("sub_docs"), "{md_ok}");
+
+    // 4. LoopGuard exempts up to 6 consecutive delegate_task(action="wait") (incl. JSON whitespace)
+    //    and rejects mixed mutating batches (Audit M-2) + steers repeated status -> wait
+    let mut lg = crate::loop_guard::LoopGuard::new(true, 3);
+    let wait_sig = r#"delegate_task:{"action": "wait", "id": "sub-1", "wait_seconds": 120}"#;
+    for step in 1..=6 {
+        let act = lg.record_step_with_outputs(wait_sig, None, &[]);
+        assert_eq!(act, crate::loop_guard::LoopAction::Continue, "wait #{step} must be exempt");
+    }
+    let mut lg_mixed = crate::loop_guard::LoopGuard::new(true, 3);
+    let mixed_sig = r#"delegate_task:{"action":"wait","id":"sub-1"}|fs_write:{"path":"a.txt"}"#;
+    assert_eq!(lg_mixed.record_step_with_outputs(mixed_sig, None, &[]), crate::loop_guard::LoopAction::Continue);
+    assert!(
+        matches!(lg_mixed.record_step_with_outputs(mixed_sig, None, &[]), crate::loop_guard::LoopAction::Steer { .. }),
+        "Audit M-2: multi-tool batch starting with wait MUST NOT get wait exemption"
+    );
+    let mut lg_status = crate::loop_guard::LoopGuard::new(true, 3);
+    let status_sig = r#"delegate_task:{"action": "status", "id": "sub-1"}"#;
+    assert_eq!(lg_status.record_step_with_outputs(status_sig, None, &[]), crate::loop_guard::LoopAction::Continue);
+    match lg_status.record_step_with_outputs(status_sig, None, &[]) {
+        crate::loop_guard::LoopAction::Steer { message, .. } => {
+            assert!(message.contains("wait_seconds"), "status steer should advise wait_seconds=120: {message}");
+        }
+        other => panic!("expected Steer on 2nd repeated delegate_task status, got: {other:?}"),
+    }
+
+    // Audit H-2 & L-3: protected `.claude` target_dir and fullwidth/palochka homoglyphs blocked
+    let claude_dir = proj_dir.join(".claude");
+    std::fs::create_dir_all(&claude_dir)?;
+    let (_, td_blocked) = execute_tool_guarded(
+        "markdown_doc_write",
+        &serde_json::json!({
+            "kind": "note",
+            "title": "Escape",
+            "target_dir": claude_dir.to_string_lossy(),
+            "content": "should fail"
+        })
+        .to_string(),
+        &allowed,
+        64_000,
+        "auto",
+        &db,
+        "s-v061",
+        true,
+        30,
+        &guardrails,
+    )
+    .await;
+    let td_v: serde_json::Value = serde_json::from_str(&td_blocked)?;
+    assert_eq!(td_v["ok"], false, "Audit H-2: .claude target_dir must be blocked: {td_blocked}");
+    for extra_homoglyph in ["\u{FF21}GENTS.md", "C\u{04C0}AUDE.md", "\u{FF0E}claude/notes.md"] {
+        let (_, b_out) = execute_tool_guarded(
+            "markdown_doc_write",
+            &serde_json::json!({ "path": extra_homoglyph, "content": "nope" }).to_string(),
+            &allowed,
+            64_000,
+            "auto",
+            &db,
+            "s-v061",
+            true,
+            30,
+            &guardrails,
+        )
+        .await;
+        let bv: serde_json::Value = serde_json::from_str(&b_out)?;
+        assert_eq!(bv["ok"], false, "Audit L-3: {extra_homoglyph} must be blocked: {b_out}");
+    }
+
+    // Audit H-1 + L-1: delegate_task normalizes action case/whitespace and fails fast on unknown action/id
+    let mut del_allowed = allowed.clone();
+    del_allowed.insert("delegate_task".to_string());
+    let (_, bad_act) = execute_tool_guarded(
+        "delegate_task",
+        &serde_json::json!({ "action": "bogus_action", "goal": "nope" }).to_string(),
+        &del_allowed,
+        64_000,
+        "auto",
+        &db,
+        "s-v061",
+        true,
+        30,
+        &guardrails,
+    )
+    .await;
+    assert!(bad_act.contains("Unbekannte delegate_task-Aktion"), "Audit H-1 fail-closed: {bad_act}");
+    let (_, upper_status) = execute_tool_guarded(
+        "delegate_task",
+        &serde_json::json!({ "action": " Status ", "id": "nonexistent_id", "goal": "do not spawn" }).to_string(),
+        &del_allowed,
+        64_000,
+        "auto",
+        &db,
+        "s-v061",
+        true,
+        30,
+        &guardrails,
+    )
+    .await;
+    assert!(upper_status.contains("Delegation unbekannt"), "Audit H-1/L-1 normalized status must not spawn: {upper_status}");
+
+    // 5. repair_dangling_tool_calls_in_api_messages: empty id, hoist across OOB user, dedup, drop stray orphan
+    let mut msgs = vec![
+        serde_json::json!({ "role": "tool", "tool_call_id": "stray_0", "content": "orphan" }),
+        serde_json::json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                { "id": "", "type": "function", "function": { "name": "fs_read", "arguments": "{}" } },
+                { "id": "tc_ok", "type": "function", "function": { "name": "fs_list", "arguments": "{}" } }
+            ]
+        }),
+        serde_json::json!({ "role": "user", "content": "[LIVE-HINWEIS] kurz warten" }),
+        serde_json::json!({ "role": "tool", "tool_call_id": "tc_ok", "content": "dir list" }),
+        serde_json::json!({ "role": "tool", "tool_call_id": "tc_ok", "content": "duplicate" }),
+    ];
+    let synth = crate::turn_loop::repair_dangling_tool_calls_in_api_messages(&mut msgs);
+    assert_eq!(synth, 1, "missing reply for repaired empty id must be synthesized");
+    assert_eq!(msgs[0]["role"], "assistant", "leading stray orphan tool must be dropped");
+    assert_eq!(msgs[1]["role"], "tool", "matching tool reply must be hoisted directly after assistant");
+    assert_eq!(msgs[1]["tool_call_id"], "tc_ok");
+    assert_eq!(msgs[2]["role"], "tool", "synthesized interrupted reply must follow");
+    assert_eq!(msgs[3]["role"], "user", "interleaved user OOB message must follow tool block");
+    assert_eq!(msgs.len(), 4, "duplicate tc_ok and stray orphan must be dropped: {msgs:?}");
+
+    // 6. SessionRuntimeStateSnapshot::format_delta_with_lease_meta includes duration+cwd and fork deactivation
+    let lease_on = crate::approval::LiveLeaseStatus {
+        session_id: "s-v061".into(),
+        lease_active: true,
+        remaining_secs: 1800,
+        allow_live_requests: false,
+        lease_cwd: Some(r"C:\work\demo".into()),
+        lease_scope: "full_host".into(),
+    };
+    let lease_off = crate::approval::LiveLeaseStatus {
+        session_id: "s-v061".into(),
+        lease_active: false,
+        remaining_secs: 0,
+        allow_live_requests: false,
+        lease_cwd: None,
+        lease_scope: "none".into(),
+    };
+    let snap_on = crate::turn_loop::SessionRuntimeStateSnapshot::from_runtime(&configs, None, &lease_on);
+    let snap_off = crate::turn_loop::SessionRuntimeStateSnapshot::from_runtime(&configs, None, &lease_off);
+    let act_delta = crate::turn_loop::SessionRuntimeStateSnapshot::format_delta_with_lease_meta(
+        Some(&snap_off),
+        &snap_on,
+        None,
+        Some(1800),
+        false,
+    )
+    .expect("lease activation must emit delta");
+    assert!(act_delta.contains("ca. 30 Min."), "{act_delta}");
+    assert!(act_delta.contains(r"C:\work\demo"), "{act_delta}");
+    let fork_deact = crate::turn_loop::SessionRuntimeStateSnapshot::format_delta_with_lease_meta(
+        None,
+        &snap_off,
+        None,
+        None,
+        true,
+    )
+    .expect("fork/branch after historical active lease must emit deactivation notice");
+    assert!(fork_deact.contains("Kein aktiver Live-Lease"), "{fork_deact}");
+
+    // 7. Skill preloader gates `struktur-analyse` without `graphify-out` & matches hyphenated `e-invoice`
+    let sk_dir = tmp.join("skills");
+    std::fs::create_dir_all(sk_dir.join("struktur-analyse"))?;
+    std::fs::create_dir_all(sk_dir.join("timeline-15-e-invoice-merge"))?;
+    let sa_path = sk_dir.join("struktur-analyse/SKILL.md");
+    let einv_path = sk_dir.join("timeline-15-e-invoice-merge/SKILL.md");
+    std::fs::write(
+        &sa_path,
+        "---\nname: struktur-analyse\ntags: [graph, architektur, analyse]\ndescription: Graphify Analyse\n---\n# Struktur\n",
+    )?;
+    std::fs::write(
+        &einv_path,
+        "---\nname: timeline-15-e-invoice-merge\ntags: [timeline, v15, einvoice, merge]\ndescription: E-Rechnung Merge\n---\n# E-Invoice\n",
+    )?;
+    let active_skills = vec![
+        ("struktur-analyse".to_string(), Some("Graphify Analyse".to_string()), Some(sa_path)),
+        ("timeline-15-e-invoice-merge".to_string(), Some("E-Rechnung Merge".to_string()), Some(einv_path)),
+    ];
+    let empty_loaded = std::collections::HashSet::new();
+    let plan_no_graph = crate::skills_runtime::select_and_preload_skills_for_turn(
+        "Analysiere bitte die Architektur der e-invoice Merge Vorlage für tl-15",
+        Some(&proj_dir.to_string_lossy()),
+        &active_skills,
+        &empty_loaded,
+        3,
+    );
+    assert!(
+        plan_no_graph.preloaded.iter().any(|(m, _)| m.name == "timeline-15-e-invoice-merge"),
+        "hyphenated e-invoice + tl-15 must preload timeline-15-e-invoice-merge: {:?}",
+        plan_no_graph.preloaded.iter().map(|(m, _)| &m.name).collect::<Vec<_>>()
+    );
+    assert!(
+        !plan_no_graph.preloaded.iter().any(|(m, _)| m.name == "struktur-analyse"),
+        "struktur-analyse must be gated when graphify-out does not exist"
+    );
+
+    // 8. Delegation inline summary keeps 16k chars inline and emits pagination hint above 16k
+    let exact_16k = "x".repeat(crate::delegation::DELEGATION_INLINE_SUMMARY_MAX_CHARS);
+    assert_eq!(
+        crate::delegation::format_inline_delegation_summary("job-1", &exact_16k).len(),
+        crate::delegation::DELEGATION_INLINE_SUMMARY_MAX_CHARS
+    );
+    let over_16k = "y".repeat(crate::delegation::DELEGATION_INLINE_SUMMARY_MAX_CHARS + 500);
+    let clipped = crate::delegation::format_inline_delegation_summary("job-2", &over_16k);
+    assert!(clipped.contains(r#"action="result", id="job-2""#), "{clipped}");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}

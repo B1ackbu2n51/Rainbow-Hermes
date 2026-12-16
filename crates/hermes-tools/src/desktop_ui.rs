@@ -1122,7 +1122,7 @@ pub fn drive_preview_schema() -> Value {
 pub fn read_terminal_schema() -> Value {
     json!({
         "name": "read_terminal",
-        "description": "Read the in-app terminal pane beside this chat. No args = visible screen + total_lines; page scrollback with start_line (0 = oldest) + count. JSON: {total_lines, start, end, viewport_rows, cursor_row, text}.",
+        "description": "Read the in-app terminal pane beside this chat. NUR aufrufen, wenn der Nutzer ausdrücklich auf ein geöffnetes In-App-Terminal verweist (NICHT zum Ausführen eigener Befehle oder ohne Anlass — dafür immer terminal_exec nutzen!). No args = visible screen + total_lines; page scrollback with start_line (0 = oldest) + count.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -1183,7 +1183,7 @@ pub fn annotate_preview_schema() -> Value {
 pub fn read_window_below_schema() -> Value {
     json!({
         "name": "read_window_below",
-        "description": "Identify the app window behind the Hermes desktop window (what the user is in). JSON: {window: {app, title, bounds, id}, frontmost, platform}. title may be empty when the OS withholds it (noted in `note`); where windows cannot be enumerated at all, {error, platform} says what would fix it — relay that instead of retrying. Metadata only; never captures pixels.",
+        "description": "Identify the app window behind the Hermes desktop window. NUR aufrufen, wenn der Nutzer ausdrücklich nach dem aktiven Fenster hinter Hermes fragt (NICHT ohne Anlass während Code-/Datei-Analysen aufrufen!). Metadata only; never captures pixels.",
         "parameters": {"type": "object", "properties": {}}
     })
 }

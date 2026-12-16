@@ -751,11 +751,14 @@ pub fn plan_in_turn_api_compaction_with_observed(
     if observed <= threshold && estimated <= threshold {
         return None;
     }
-    let head_end = if api_messages.get(1).and_then(|m| m["role"].as_str()) == Some("user") {
+    let mut head_end = if api_messages.get(1).and_then(|m| m["role"].as_str()) == Some("user") {
         2
     } else {
         1
     };
+    while head_end < api_messages.len() && api_messages[head_end]["role"].as_str() == Some("tool") {
+        head_end += 1;
+    }
 
     let mut tail_start = api_messages.len();
     let mut budget = cfg.tail_budget_tokens as usize;

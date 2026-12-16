@@ -214,6 +214,7 @@ pub struct GatewayDesktopBridge {
     state: Arc<GatewayDesktopState>,
     tx: broadcast::Sender<String>,
     db: Option<hermes_state::SwappedDb>,
+    pty_registry: Option<Arc<crate::pty_api::PtyRegistry>>,
 }
 
 impl GatewayDesktopBridge {
@@ -346,13 +347,22 @@ impl GatewayDesktopBridge {
     }
 
     pub fn install(state: Arc<GatewayDesktopState>, tx: broadcast::Sender<String>) {
-        Self::install_with_db(state, tx, None);
+        Self::install_with_db_and_pty(state, tx, None, None);
     }
 
     pub fn install_with_db(
         state: Arc<GatewayDesktopState>,
         tx: broadcast::Sender<String>,
         db: Option<hermes_state::SwappedDb>,
+    ) {
+        Self::install_with_db_and_pty(state, tx, db, None);
+    }
+
+    pub fn install_with_db_and_pty(
+        state: Arc<GatewayDesktopState>,
+        tx: broadcast::Sender<String>,
+        db: Option<hermes_state::SwappedDb>,
+        pty_registry: Option<Arc<crate::pty_api::PtyRegistry>>,
     ) {
         *DESKTOP_EVENT_TX
             .write()
@@ -440,7 +450,12 @@ impl GatewayDesktopBridge {
             },
         )));
 
-        let bridge = Arc::new(Self { state, tx, db });
+        let bridge = Arc::new(Self {
+            state,
+            tx,
+            db,
+            pty_registry,
+        });
         hermes_tools::desktop_ui::set_desktop_ui_bridge(Some(bridge));
     }
 
@@ -488,14 +503,22 @@ impl hermes_tools::desktop_ui::DesktopUiBridge for GatewayDesktopBridge {
 
     fn read_terminal_pane(&self, start: i64, count: i64) -> Result<Option<String>, String> {
         let snap = self.state.get_snapshot();
-        if snap.terminal_lines.is_empty() {
+        let lines = if !snap.terminal_lines.is_empty() {
+            snap.terminal_lines
+        } else if let Some(pty_lines) = self
+            .pty_registry
+            .as_ref()
+            .and_then(|reg| reg.read_latest_session_lines())
+        {
+            pty_lines
+        } else {
             return Ok(None);
-        }
-        let text = Self::slice_lines(&snap.terminal_lines, start, count);
+        };
+        let text = Self::slice_lines(&lines, start, count);
         Ok(Some(
             json!({
                 "ok": true,
-                "total_lines": snap.terminal_lines.len(),
+                "total_lines": lines.len(),
                 "start": start.max(0),
                 "text": text,
             })
@@ -649,6 +672,7 @@ mod tests {
             state: Arc::clone(&state),
             tx,
             db: None,
+            pty_registry: None,
         };
 
         state.update_snapshot(PreviewSnapshotPatch {

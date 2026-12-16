@@ -14,15 +14,126 @@ impl Drop for DelegationRunningGuard {
     }
 }
 
+/// Maximale inline zurückgegebene Zeichenzahl in `result_summary` (v0.6.1: 4k -> 16k +
+/// expliziter Kürzungshinweis & `delegate_task(action="result", offset, limit)`).
+pub const DELEGATION_INLINE_SUMMARY_MAX_CHARS: usize = 16_000;
+
 /// Eine Delegation, die von einem Subagenten im Hintergrund ausgeführt wird.
 pub(crate) struct DelegationJob {
     pub(crate) id: String,
     pub(crate) parent_session_id: String,
     pub(crate) child_session_id: String,
+    pub(crate) role: String,
     pub(crate) prompt: String,
     pub(crate) timeout_secs: u64,
     pub(crate) overrides: HashMap<String, String>,
     pub(crate) profile_db: Option<Arc<StateDb>>,
+}
+
+/// Begrenzter In-Memory-Cache für ungekürzte Subagent-Antworten (64 Einträge FIFO, Fallback ist Child-Session-DB).
+static DELEGATION_FULL_RESULTS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::VecDeque<(String, String)>>,
+> = std::sync::OnceLock::new();
+
+pub(crate) fn cache_delegation_full_result(delegation_id: &str, full_response: &str) {
+    let store = DELEGATION_FULL_RESULTS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(64)));
+    if let Ok(mut guard) = store.lock() {
+        guard.retain(|(k, _)| k != delegation_id);
+        if guard.len() >= 64 {
+            guard.pop_front();
+        }
+        guard.push_back((delegation_id.to_string(), full_response.to_string()));
+    }
+}
+
+pub(crate) fn get_cached_delegation_full_result(delegation_id: &str) -> Option<String> {
+    let store = DELEGATION_FULL_RESULTS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(64)));
+    store
+        .lock()
+        .ok()
+        .and_then(|g| g.iter().rev().find(|(k, _)| k == delegation_id).map(|(_, v)| v.clone()))
+}
+
+pub(crate) fn format_inline_delegation_summary(job_id: &str, response: &str) -> String {
+    let total_chars = response.chars().count();
+    if total_chars <= DELEGATION_INLINE_SUMMARY_MAX_CHARS {
+        return response.to_string();
+    }
+    let head: String = response
+        .chars()
+        .take(DELEGATION_INLINE_SUMMARY_MAX_CHARS)
+        .collect();
+    format!(
+        "{head}\n\n[… gekürzt bei {max}/{total_chars} Zeichen — nutze delegate_task(action=\"result\", id=\"{job_id}\", offset={max}, limit={max}) für den Rest]",
+        max = DELEGATION_INLINE_SUMMARY_MAX_CHARS
+    )
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CompletedDelegationNotice {
+    pub(crate) id: String,
+    pub(crate) role: String,
+    pub(crate) status: String,
+}
+
+static COMPLETED_DELEGATION_NOTICES: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<String, Vec<CompletedDelegationNotice>>>,
+> = std::sync::OnceLock::new();
+
+fn completed_notices_map()
+-> &'static std::sync::Mutex<HashMap<String, Vec<CompletedDelegationNotice>>> {
+    COMPLETED_DELEGATION_NOTICES.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn push_completed_delegation_notice(
+    parent_session_id: &str,
+    id: &str,
+    role: &str,
+    status: &str,
+) {
+    if let Ok(mut guard) = completed_notices_map().lock() {
+        let list = guard.entry(parent_session_id.to_string()).or_default();
+        if !list.iter().any(|n| n.id == id) {
+            list.push(CompletedDelegationNotice {
+                id: id.to_string(),
+                role: role.to_string(),
+                status: status.to_string(),
+            });
+        }
+    }
+}
+
+pub(crate) fn clear_completed_delegation_notice(parent_session_id: &str, delegation_id: &str) {
+    if let Ok(mut guard) = completed_notices_map().lock()
+        && let Some(list) = guard.get_mut(parent_session_id)
+    {
+        list.retain(|n| n.id != delegation_id);
+        if list.is_empty() {
+            guard.remove(parent_session_id);
+        }
+    }
+}
+
+pub(crate) fn take_completed_delegation_notices(
+    parent_session_id: &str,
+) -> Vec<CompletedDelegationNotice> {
+    completed_notices_map()
+        .lock()
+        .ok()
+        .and_then(|mut g| g.remove(parent_session_id))
+        .unwrap_or_default()
+}
+
+pub fn is_tracked_delegation_id(session_id: &str, delegation_id: &str) -> bool {
+    session_delegations_map()
+        .lock()
+        .ok()
+        .is_some_and(|g| {
+            g.get(session_id)
+                .is_some_and(|list| list.iter().any(|x| x == delegation_id))
+        })
 }
 
 /// Warteschlange für Delegation-Jobs (Supervisor wird genau einmal gestartet).
@@ -177,20 +288,28 @@ async fn run_delegation_job(db: SwappedDb, job: DelegationJob) {
     .await;
 
     let (status, summary, error) = match result {
-        Ok(Ok(out)) if out.aborted => (
-            "stopped",
-            if out.response.trim().is_empty() {
-                None
-            } else {
-                Some(out.response.chars().take(4000).collect::<String>())
-            },
-            Some("Subagent wurde gestoppt".to_string()),
-        ),
-        Ok(Ok(out)) => (
-            "completed",
-            Some(out.response.chars().take(4000).collect::<String>()),
-            None,
-        ),
+        Ok(Ok(out)) if out.aborted => {
+            if !out.response.trim().is_empty() {
+                cache_delegation_full_result(&job.id, &out.response);
+            }
+            (
+                "stopped",
+                if out.response.trim().is_empty() {
+                    None
+                } else {
+                    Some(format_inline_delegation_summary(&job.id, &out.response))
+                },
+                Some("Subagent wurde gestoppt".to_string()),
+            )
+        }
+        Ok(Ok(out)) => {
+            cache_delegation_full_result(&job.id, &out.response);
+            (
+                "completed",
+                Some(format_inline_delegation_summary(&job.id, &out.response)),
+                None,
+            )
+        }
         Ok(Err(e)) => ("failed", None, Some(format!("{}", e))),
         Err(_) => {
             request_abort(&job.child_session_id);
@@ -210,6 +329,9 @@ async fn run_delegation_job(db: SwappedDb, job: DelegationJob) {
     )
     .await;
     completion_guard.finished = true;
+    if is_tracked_delegation_id(&job.parent_session_id, &job.id) {
+        push_completed_delegation_notice(&job.parent_session_id, &job.id, &job.role, status);
+    }
 
     emit_agent_event(json!({
         "type": "delegation_completed",
@@ -258,10 +380,12 @@ pub fn clear_session_delegation(session_id: &str, delegation_id: &str) {
             guard.remove(session_id);
         }
     }
+    clear_completed_delegation_notice(session_id, delegation_id);
 }
 
 /// Entnimmt alle in dieser Session noch nicht eingesammelten Subagent-Delegation-IDs (nach Turn-Ende).
 pub fn take_session_delegations(session_id: &str) -> Vec<String> {
+    let _ = take_completed_delegation_notices(session_id);
     session_delegations_map()
         .lock()
         .ok()

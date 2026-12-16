@@ -169,56 +169,87 @@ pub fn is_external_protocol_or_platform_session(session_id: &str) -> bool {
 }
 
 /// Crash-recovery sanitizer for OpenAI/Anthropic-compatible message alternation:
-/// if a persisted `assistant` message carries non-empty `tool_calls` whose `tool_call_id`s
-/// have no subsequent `role == "tool"` messages (e.g. due to a mid-tool process crash),
-/// synthesizes matching interrupted `role == "tool"` messages directly after that assistant
-/// block so the inference API never rejects the request with HTTP 400.
+/// - normalizes missing/empty `tool_calls[].id` entries (`call_repaired_<msg>_<idx>`),
+/// - hoists matching `role == "tool"` replies across interleaved non-assistant OOB messages
+///   up to the next `assistant` message so `[Assistant(tcs), Tool...]` is strictly contiguous,
+/// - deduplicates repeated `tool_call_id` replies and drops stray orphan `role == "tool"` messages,
+/// - synthesizes matching interrupted `role == "tool"` messages directly after that assistant
+///   block when replies are missing so the inference API never rejects the request with HTTP 400.
 pub fn repair_dangling_tool_calls_in_api_messages(api_messages: &mut Vec<Value>) -> usize {
     let orig = std::mem::take(api_messages);
     let mut repaired = Vec::with_capacity(orig.len());
     let mut synthesized = 0usize;
     let mut i = 0usize;
     while i < orig.len() {
-        let is_assistant_with_tcs = orig[i]["role"].as_str() == Some("assistant")
+        let role = orig[i]["role"].as_str().unwrap_or("");
+        let is_assistant_with_tcs = role == "assistant"
             && orig[i]["tool_calls"]
                 .as_array()
                 .is_some_and(|arr| !arr.is_empty());
         if !is_assistant_with_tcs {
+            // Stray orphan `role == "tool"` without a preceding `assistant(tool_calls)` block
+            // (e.g. after compaction/truncation or deleted assistant turn) causes HTTP 400.
+            if role == "tool" {
+                i += 1;
+                continue;
+            }
             repaired.push(orig[i].clone());
             i += 1;
             continue;
         }
-        let expected: Vec<(String, String)> = orig[i]["tool_calls"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|tc| {
-                let id = tc["id"].as_str()?.trim();
-                if id.is_empty() {
-                    return None;
+
+        let mut assistant_msg = orig[i].clone();
+        let mut expected: Vec<(String, String)> = Vec::new();
+        let mut expected_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if let Some(tcs) = assistant_msg["tool_calls"].as_array_mut() {
+            for (tc_idx, tc) in tcs.iter_mut().enumerate() {
+                let raw_id = tc["id"].as_str().map(str::trim).unwrap_or("");
+                let mut tc_id = if raw_id.is_empty() {
+                    let gen_id = format!("call_repaired_{i}_{tc_idx}");
+                    tc["id"] = Value::String(gen_id.clone());
+                    gen_id
+                } else {
+                    raw_id.to_string()
+                };
+                // Audit L-2: Kollidierende nicht-leere `tool_calls[].id` eindeutig umschreiben,
+                // damit strikte OpenAI/Anthropic-APIs niemals doppelte Call-IDs ablehnen.
+                if !expected_ids.insert(tc_id.clone()) {
+                    let dedup_id = format!("{tc_id}_dup_{tc_idx}");
+                    tc["id"] = Value::String(dedup_id.clone());
+                    expected_ids.insert(dedup_id.clone());
+                    tc_id = dedup_id;
                 }
                 let fn_name = tc["function"]["name"]
                     .as_str()
                     .map(str::trim)
                     .unwrap_or("")
                     .to_string();
-                Some((id.to_string(), fn_name))
-            })
-            .collect();
-        repaired.push(orig[i].clone());
+                expected.push((tc_id, fn_name));
+            }
+        }
+        repaired.push(assistant_msg);
         i += 1;
 
         let mut seen_tool_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-        while i < orig.len() && orig[i]["role"].as_str() == Some("tool") {
-            if let Some(tid) = orig[i]["tool_call_id"].as_str().map(str::trim)
-                && !tid.is_empty()
-            {
-                seen_tool_ids.insert(tid.to_string());
+        let mut hoisted_tools: Vec<Value> = Vec::new();
+        let mut deferred_non_tools: Vec<Value> = Vec::new();
+        while i < orig.len() && orig[i]["role"].as_str() != Some("assistant") {
+            if orig[i]["role"].as_str() == Some("tool") {
+                if let Some(tid) = orig[i]["tool_call_id"].as_str().map(str::trim)
+                    && !tid.is_empty()
+                    && expected_ids.contains(tid)
+                    && seen_tool_ids.insert(tid.to_string())
+                {
+                    hoisted_tools.push(orig[i].clone());
+                }
+                // Duplicate or unreferenced `role == "tool"` entries are intentionally dropped.
+            } else {
+                deferred_non_tools.push(orig[i].clone());
             }
-            repaired.push(orig[i].clone());
             i += 1;
         }
 
+        repaired.extend(hoisted_tools);
         for (tc_id, fn_name) in expected {
             if !seen_tool_ids.contains(&tc_id) {
                 let mut synth = json!({
@@ -237,9 +268,37 @@ pub fn repair_dangling_tool_calls_in_api_messages(api_messages: &mut Vec<Value>)
                 synthesized += 1;
             }
         }
+        repaired.extend(deferred_non_tools);
     }
     *api_messages = repaired;
     synthesized
+}
+
+/// Exempts live-polling tool actions (`delegate_task` status/wait/result, `process_manage` poll/list/log)
+/// from `[TOOL-DUPLIKAT]` output replacement so the model continues seeing live progress JSON.
+pub(crate) fn is_polling_tool_call(func_name: &str, args_str: &str) -> bool {
+    if !matches!(func_name, "delegate_task" | "process_manage") {
+        return false;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(args_str) else {
+        return false;
+    };
+    let action = val["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+    match func_name {
+        "delegate_task" => matches!(action.as_str(), "status" | "wait" | "result"),
+        "process_manage" => matches!(action.as_str(), "poll" | "list" | "log"),
+        _ => false,
+    }
+}
+
+fn is_delegate_wait_call(func_name: &str, args_str: &str) -> bool {
+    if func_name != "delegate_task" {
+        return false;
+    }
+    serde_json::from_str::<Value>(args_str)
+        .ok()
+        .and_then(|v| v["action"].as_str().map(|s| s.trim().eq_ignore_ascii_case("wait")))
+        .unwrap_or(false)
 }
 
 /// RAII teardown guard that drains any unread live-steered messages back into persistent
@@ -305,6 +364,8 @@ pub(crate) struct SessionRuntimeStateSnapshot {
     pub sandbox_approval_mode: String,
     pub lease_active: bool,
     pub lease_scope: String,
+    #[serde(default)]
+    pub lease_cwd: String,
     pub allow_live_requests: bool,
 }
 
@@ -406,6 +467,16 @@ impl SessionRuntimeStateSnapshot {
             } else {
                 "none".to_string()
             },
+            lease_cwd: if lease.lease_active {
+                lease
+                    .lease_cwd
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string()
+            } else {
+                String::new()
+            },
             allow_live_requests: lease.allow_live_requests,
         }
     }
@@ -484,11 +555,41 @@ impl SessionRuntimeStateSnapshot {
 
     /// Erzeugt einen kompakten `[RUNTIME-UPDATE]`-Hinweis nur für Felder, die sich seit dem
     /// letzten angekündigten Snapshot geändert haben (oder für Upgrades älterer Sessions).
+    #[cfg(test)]
     pub(crate) fn format_delta_from(
         prev: Option<&Self>,
         cur: &Self,
         frozen_prompt_mismatch_hint: Option<&str>,
     ) -> Option<String> {
+        Self::format_delta_with_lease_meta(prev, cur, frozen_prompt_mismatch_hint, None, false)
+    }
+
+    /// Erweiterte Variante mit optionaler Restzeit (`lease_remaining_secs`, nicht Teil von `PartialEq`,
+    /// sodass kein KV-Cache-Bruch durch heruntertickende Minuten entsteht) sowie Branch-/Fork-Abgleich
+    /// (`had_historical_active_lease_delta`).
+    pub(crate) fn format_delta_with_lease_meta(
+        prev: Option<&Self>,
+        cur: &Self,
+        frozen_prompt_mismatch_hint: Option<&str>,
+        lease_remaining_secs: Option<u64>,
+        had_historical_active_lease_delta: bool,
+    ) -> Option<String> {
+        let format_lease_meta = |cur_snap: &Self| -> String {
+            let mut meta_parts: Vec<String> = Vec::new();
+            if let Some(secs) = lease_remaining_secs.filter(|&s| s > 0) {
+                let mins = secs.div_ceil(60).max(1);
+                meta_parts.push(format!("ca. {mins} Min."));
+            }
+            let lcwd = Self::sanitize_runtime_field(&cur_snap.lease_cwd, 220);
+            if !lcwd.is_empty() {
+                meta_parts.push(format!("Ordner `{lcwd}`"));
+            }
+            if meta_parts.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", meta_parts.join(", "))
+            }
+        };
         let mut lines: Vec<String> = Vec::new();
         match prev {
             Some(old) => {
@@ -497,16 +598,22 @@ impl SessionRuntimeStateSnapshot {
                 }
                 if old.lease_active != cur.lease_active
                     || old.lease_scope != cur.lease_scope
+                    || old.lease_cwd != cur.lease_cwd
                     || old.allow_live_requests != cur.allow_live_requests
                 {
+                    let meta = format_lease_meta(cur);
                     let desc = if cur.lease_active && cur.lease_scope == "full_host" {
-                        "Stufe 2 (Voller Live-PC-Lease) AKTIV — direkter Host-Zugriff gemäß Freigabemodus erlaubt (blocked_paths & Destruktiv-Schutz bleiben aktiv)."
+                        format!(
+                            "Stufe 2 (Voller Live-PC-Lease) AKTIV{meta} — direkter Host-Zugriff gemäß Freigabemodus erlaubt (blocked_paths & Destruktiv-Schutz bleiben aktiv)."
+                        )
                     } else if cur.lease_active && cur.lease_scope == "workspace" {
-                        "Stufe 1 (Ordner-Lease) AKTIV — konfigurierte Projekt-/Arbeitsverzeichnisse sind jetzt schreibbar (RW); Rest des PCs bleibt isoliert."
+                        format!(
+                            "Stufe 1 (Ordner-Lease) AKTIV{meta} — konfigurierte Projekt-/Arbeitsverzeichnisse sind jetzt schreibbar (RW); Rest des PCs bleibt isoliert."
+                        )
                     } else if cur.allow_live_requests {
-                        "Live-PC-Anfragen je Befehl AKTIV (1-Shot) — Einzelbefehle auf dem Live-PC dürfen per Bestätigung angefragt werden."
+                        "Live-PC-Anfragen je Befehl AKTIV (1-Shot) — Einzelbefehle auf dem Live-PC dürfen per Bestätigung angefragt werden.".to_string()
                     } else {
-                        "Kein aktiver Live-Lease — zurück im isolierten Sandbox-Modus (/sandbox RW, Projektordner gemäß RO/RW-Regeln)."
+                        "Kein aktiver Live-Lease (abgelaufen, widerrufen oder neuer Session-Fork/Branch) — zurück im isolierten Sandbox-Modus (/sandbox RW, Projektordner gemäß RO/RW-Regeln).".to_string()
                     };
                     lines.push(format!("- Live-PC / Lease: {desc}"));
                 }
@@ -591,8 +698,8 @@ impl SessionRuntimeStateSnapshot {
                 }
             }
             None => {
-                // Upgrade einer bestehenden Session (vor v0.5.18 ohne gespeicherten Snapshot):
-                // nur injizieren, wenn tatsächlich eine Abweichung oder ein aktiver Lease vorliegt.
+                // Upgrade einer bestehenden Session (vor v0.5.18 ohne gespeicherten Snapshot),
+                // Turn-1 mit aktivem Lease oder Session-Fork/Branch nach historischem Live-Lease.
                 if let Some(hint) = frozen_prompt_mismatch_hint
                     .map(|h| Self::sanitize_runtime_field(h, 320))
                     .filter(|h| !h.is_empty())
@@ -600,14 +707,19 @@ impl SessionRuntimeStateSnapshot {
                     lines.push(format!("- {hint}"));
                 }
                 if cur.lease_active {
+                    let meta = format_lease_meta(cur);
                     let scope_label = if cur.lease_scope == "full_host" {
                         "Stufe 2 (Voller Live-PC-Lease)"
                     } else {
                         "Stufe 1 (Ordner-Lease RW)"
                     };
-                    lines.push(format!("- Live-PC / Lease: {scope_label} AKTIV"));
+                    lines.push(format!("- Live-PC / Lease: {scope_label} AKTIV{meta}"));
                 } else if cur.allow_live_requests {
                     lines.push("- Live-PC / Lease: 1-Shot Live-PC-Anfragen erlaubt".to_string());
+                } else if had_historical_active_lease_delta {
+                    lines.push(
+                        "- Live-PC / Lease: Kein aktiver Live-Lease (abgelaufen, widerrufen oder neuer Session-Fork/Branch) — zurück im isolierten Sandbox-Modus (/sandbox RW, Projektordner gemäß RO/RW-Regeln).".to_string(),
+                    );
                 }
             }
         }
@@ -1521,10 +1633,14 @@ impl AgentLoop {
         );
         let mut system_prompt = self.get_system_prompt_with_overrides(&prompt_overrides_buf);
 
-        // Aktive Skills erfassen (entdeckte SKILL.md inkl. exaktem Pfad + YAML-Beschreibung)
+        // Aktive Skills erfassen (entdeckte SKILL.md inkl. exaktem Pfad + YAML-Beschreibung).
+        // v0.6.1: Readonly-Subagenten erhalten keinen kompletten Skill-Katalog (spart ~10k Prompt-Tokens).
+        let is_readonly_subagent = config_overrides
+            .get("_subagent.readonly")
+            .is_some_and(|v| v == "true" || v == "1");
         let active_skills = resolve_active_skills_with_paths(&configs);
         let canonical_skills_dir = primary_skills_dir();
-        if !active_skills.is_empty() {
+        if !active_skills.is_empty() && !is_readonly_subagent {
             system_prompt.push_str(&format_active_skills_prompt(
                 &canonical_skills_dir,
                 &active_skills,
@@ -1596,8 +1712,8 @@ impl AgentLoop {
                             lease_active: true,
                             remaining_secs: parent_st.remaining_secs,
                             allow_live_requests: false,
+                            lease_cwd: parent_st.lease_cwd,
                             lease_scope: parent_st.lease_scope,
-                            ..own
                         }
                     } else {
                         own
@@ -1660,6 +1776,16 @@ impl AgentLoop {
             }
         }
 
+        let mut session_runtime_deltas = self
+            .db
+            .get_session_runtime_deltas(session_id)
+            .unwrap_or_default();
+        let had_historical_active_lease_delta = session_runtime_deltas.values().any(|d| {
+            d.contains("Live-PC / Lease:") && d.contains("AKTIV")
+        });
+        let lease_remaining_opt = current_lease_status
+            .lease_active
+            .then_some(current_lease_status.remaining_secs);
         if used_frozen_prompt && !current_runtime_snapshot_json.is_empty() {
             let prev_snapshot = self
                 .db
@@ -1667,14 +1793,17 @@ impl AgentLoop {
                 .ok()
                 .flatten()
                 .and_then(|raw| serde_json::from_str::<SessionRuntimeStateSnapshot>(&raw).ok());
-            if let Some(delta_text) = SessionRuntimeStateSnapshot::format_delta_from(
+            if let Some(delta_text) = SessionRuntimeStateSnapshot::format_delta_with_lease_meta(
                 prev_snapshot.as_ref(),
                 &current_runtime_snapshot,
                 frozen_upgrade_mismatch_hint.as_deref(),
+                lease_remaining_opt,
+                had_historical_active_lease_delta,
             ) {
                 let _ = self
                     .db
                     .save_message_runtime_delta(session_id, &user_msg.id, &delta_text);
+                session_runtime_deltas.insert(user_msg.id.clone(), delta_text.clone());
                 emit_agent_event(json!({
                     "type": "runtime_state_delta",
                     "session_id": session_id,
@@ -1688,11 +1817,28 @@ impl AgentLoop {
                     .db
                     .set_session_last_runtime_state(session_id, &current_runtime_snapshot_json);
             }
+        } else if !used_frozen_prompt
+            && (current_runtime_snapshot.lease_active || current_runtime_snapshot.allow_live_requests)
+            && let Some(delta_text) = SessionRuntimeStateSnapshot::format_delta_with_lease_meta(
+                None,
+                &current_runtime_snapshot,
+                None,
+                lease_remaining_opt,
+                false,
+            )
+        {
+            let _ = self
+                .db
+                .save_message_runtime_delta(session_id, &user_msg.id, &delta_text);
+            session_runtime_deltas.insert(user_msg.id.clone(), delta_text.clone());
+            emit_agent_event(json!({
+                "type": "runtime_state_delta",
+                "session_id": session_id,
+                "message_id": user_msg.id,
+                "delta": delta_text,
+                "timestamp": chrono::Utc::now().to_rfc3339()
+            }));
         }
-        let session_runtime_deltas = self
-            .db
-            .get_session_runtime_deltas(session_id)
-            .unwrap_or_default();
 
         let mut api_messages = Vec::new();
         api_messages.push(json!({
@@ -2320,6 +2466,7 @@ impl AgentLoop {
             && auto_preload_max > 0
             && !is_external_session
             && !mentions_blocked_by_policy
+            && !is_readonly_subagent
             && allowed_tools.contains("skill_view")
             && !active_skills.is_empty()
         {
@@ -2488,7 +2635,8 @@ impl AgentLoop {
         let mut total_completion_tokens: u64 = 0;
         let mut last_prompt_tokens: u64 = 0;
         let mut total_reasoning_tokens: u64 = 0;
-        let mut total_decode_secs: f64 = 0.0;
+        let mut streamed_decode_tokens: u64 = 0;
+        let mut streamed_decode_secs: f64 = 0.0;
         let mut last_provider_tps: Option<f64> = None;
         let mut usage_recorded_live = false;
         let mut api_calls: u32 = 0;
@@ -2767,6 +2915,7 @@ impl AgentLoop {
                 let before_tok = compression::estimate_api_messages_tokens(&api_messages);
                 let after_tok = compression::estimate_api_messages_tokens(&compacted);
                 api_messages = compacted;
+                repair_dangling_tool_calls_in_api_messages(&mut api_messages);
                 let configured_max_active_cap = configs
                     .get("compression.max_active_tokens")
                     .and_then(|v| v.trim().parse::<u64>().ok())
@@ -3135,6 +3284,7 @@ impl AgentLoop {
                                         compacted.extend_from_slice(&api_messages[tail_start..]);
                                         let after_tok = compression::estimate_api_messages_tokens(&compacted);
                                         api_messages = compacted;
+                repair_dangling_tool_calls_in_api_messages(&mut api_messages);
                                         let safe_max_out = ((base_ctx / 4).clamp(1_024, 32_768)) as u32;
                                         if step_inf_options
                                             .max_tokens
@@ -3283,8 +3433,9 @@ impl AgentLoop {
                             last_prompt_tokens = step_in_tokens;
                         }
                         if let Some(sm) = resp.get("_stream_metrics").and_then(|v| v.as_object()) {
-                            if let Some(ds) = sm.get("decode_secs").and_then(|v| v.as_f64()).filter(|v| *v > 0.0) {
-                                total_decode_secs += ds;
+                            if let Some(ds) = sm.get("decode_secs").and_then(|v| v.as_f64()).filter(|v| *v > 0.05) {
+                                streamed_decode_secs += ds;
+                                streamed_decode_tokens = streamed_decode_tokens.saturating_add(step_out_tokens);
                             }
                             if let Some(ptps) = sm.get("provider_tps").and_then(|v| v.as_f64()).filter(|v| *v > 0.0) {
                                 last_provider_tps = Some(ptps);
@@ -3419,12 +3570,14 @@ impl AgentLoop {
                                     tcs = kept.into_iter().map(|i| tcs[i].clone()).collect();
                                 }
                             }
-                            // Sicherstellen, dass tool_calls[].function.arguments für OpenAI/LM-Studio-Jinja-Templates
-                            // valides JSON ist (sonst wirft LM Studio beim Folgeturn HTTP 500 Internal Server Error).
+                            // Sicherstellen, dass tool_calls[].id nicht leer ist und tool_calls[].function.arguments
+                            // für OpenAI/LM-Studio-Jinja-Templates valides JSON ist (sonst HTTP 400/500 im Folgeturn).
                             let api_safe_tcs: Vec<Value> = tcs
                                 .iter()
-                                .map(|tc| {
+                                .enumerate()
+                                .map(|(idx, tc)| {
                                     let mut c = tc.clone();
+                                    c["id"] = Value::String(resolve_tool_call_id(tc, step, idx));
                                     let raw_args = c["function"]["arguments"].as_str().unwrap_or("{}");
                                     let safe_args = sanitize_tool_call_arguments_json(raw_args);
                                     if c["function"].is_object() {
@@ -3499,6 +3652,15 @@ impl AgentLoop {
                                 PermissionBlockKind,
                                 String,
                             )> = Vec::new();
+                            struct StepToolOutcomeSlot {
+                                api_idx: usize,
+                                row_id: Option<i64>,
+                                is_error: bool,
+                                call_sig: String,
+                                out_sig: Option<String>,
+                            }
+                            let mut step_tool_slots: Vec<StepToolOutcomeSlot> = Vec::with_capacity(tcs.len());
+                            let mut step_patch_not_found_slots: Vec<usize> = Vec::new();
                             let mut last_step_tool_row_id: Option<i64> = None;
                             let step_batch_calls: Vec<(String, String, String)> = tcs
                                 .iter()
@@ -3593,7 +3755,9 @@ impl AgentLoop {
                                             let (input_summary, mut output) = completed[offset]
                                                 .take()
                                                 .unwrap_or_else(|| build_parallel_task_failure(&func_name));
-                                            if is_tool_failure(&input_summary, &output) {
+                                            let mut slot_out_sig: Option<String> = None;
+                                            let slot_is_error = is_tool_failure(&input_summary, &output);
+                                            if slot_is_error {
                                                 step_error_sigs.push(format!(
                                                     "{}::{}",
                                                     func_name,
@@ -3639,18 +3803,24 @@ impl AgentLoop {
                                                             consecutive_zero_hit_searches = 0;
                                                         }
                                                     }
-                                                    if output.trim().len() >= 120 {
+                                                    if output.trim().len() >= 120
+                                                        && !is_delegate_wait_call(&func_name, &args_str)
+                                                    {
                                                         let ahash = hash_tool_output(&args_str);
                                                         let ohash = hash_tool_output(&output);
-                                                        step_output_sigs.push(format!("{func_name}:{ahash:016x}:{ohash:016x}"));
-                                                        let key = (func_name.clone(), ahash, ohash);
-                                                        if let Some(&prev_step) = seen_turn_tool_outputs.get(&key) {
-                                                            let orig_bytes = output.len();
-                                                            output = format!(
-                                                                "[TOOL-DUPLIKAT: Ausgabe von '{func_name}' ist 100 % identisch zu Schritt #{prev_step} ({orig_bytes} Bytes gekürzt). Das Ergebnis liegt bereits im Verlauf vor — wiederhole diesen Aufruf nicht, sondern fahre mit dem nächsten Schritt fort.]"
-                                                            );
-                                                        } else {
-                                                            seen_turn_tool_outputs.insert(key, step);
+                                                        let sig = format!("{func_name}:{ahash:016x}:{ohash:016x}");
+                                                        step_output_sigs.push(sig.clone());
+                                                        slot_out_sig = Some(sig);
+                                                        if !is_polling_tool_call(&func_name, &args_str) {
+                                                            let key = (func_name.clone(), ahash, ohash);
+                                                            if let Some(&prev_step) = seen_turn_tool_outputs.get(&key) {
+                                                                let orig_bytes = output.len();
+                                                                output = format!(
+                                                                    "[TOOL-DUPLIKAT: Ausgabe von '{func_name}' ist 100 % identisch zu Schritt #{prev_step} ({orig_bytes} Bytes gekürzt). Das Ergebnis liegt bereits im Verlauf vor — wiederhole diesen Aufruf nicht, sondern fahre mit dem nächsten Schritt fort.]"
+                                                                );
+                                                            } else {
+                                                                seen_turn_tool_outputs.insert(key, step);
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -3665,6 +3835,13 @@ impl AgentLoop {
                                                 &mut tool_records,
                                                 &mut api_messages,
                                             );
+                                            step_tool_slots.push(StepToolOutcomeSlot {
+                                                api_idx: api_messages.len().saturating_sub(1),
+                                                row_id: last_step_tool_row_id,
+                                                is_error: slot_is_error,
+                                                call_sig: format!("{func_name}:{args_str}"),
+                                                out_sig: slot_out_sig,
+                                            });
                                             if stage2_enabled
                                                 && crate::untrusted_shield::is_untrusted_data_tool(&func_name)
                                                 && let Some(last_tool_msg) = api_messages.last_mut()
@@ -3757,6 +3934,13 @@ impl AgentLoop {
                                         "tool_call_id": call_id,
                                         "content": output
                                     }));
+                                    step_tool_slots.push(StepToolOutcomeSlot {
+                                        api_idx: api_messages.len().saturating_sub(1),
+                                        row_id: last_step_tool_row_id,
+                                        is_error: true,
+                                        call_sig: format!("(unbenannt):{args_str}"),
+                                        out_sig: None,
+                                    });
                                     tc_idx += 1;
                                     continue;
                                 };
@@ -3824,7 +4008,12 @@ impl AgentLoop {
                                 } else {
                                     consecutive_exec_code_syntax_errors = 0;
                                 }
-                                if is_tool_failure(&input_summary, &output) {
+                                let mut slot_out_sig: Option<String> = None;
+                                let slot_is_error = is_tool_failure(&input_summary, &output);
+                                let is_patch_not_found = func_name == "patch"
+                                    && slot_is_error
+                                    && output.contains("old_string nicht gefunden");
+                                if slot_is_error {
                                     step_error_sigs.push(format!(
                                         "{}::{}",
                                         func_name,
@@ -3875,18 +4064,24 @@ impl AgentLoop {
                                                 consecutive_zero_hit_searches = 0;
                                             }
                                         }
-                                        if output.trim().len() >= 120 {
+                                        if output.trim().len() >= 120
+                                            && !is_delegate_wait_call(func_name, &args_str)
+                                        {
                                             let ahash = hash_tool_output(&args_str);
                                             let ohash = hash_tool_output(&output);
-                                            step_output_sigs.push(format!("{func_name}:{ahash:016x}:{ohash:016x}"));
-                                            let key = (func_name.to_string(), ahash, ohash);
-                                            if let Some(&prev_step) = seen_turn_tool_outputs.get(&key) {
-                                                let orig_bytes = output.len();
-                                                output = format!(
-                                                    "[TOOL-DUPLIKAT: Ausgabe von '{func_name}' ist 100 % identisch zu Schritt #{prev_step} ({orig_bytes} Bytes gekürzt). Das Ergebnis liegt bereits im Verlauf vor — wiederhole diesen Aufruf nicht, sondern fahre mit dem nächsten Schritt fort.]"
-                                                );
-                                            } else {
-                                                seen_turn_tool_outputs.insert(key, step);
+                                            let sig = format!("{func_name}:{ahash:016x}:{ohash:016x}");
+                                            step_output_sigs.push(sig.clone());
+                                            slot_out_sig = Some(sig);
+                                            if !is_polling_tool_call(func_name, &args_str) {
+                                                let key = (func_name.to_string(), ahash, ohash);
+                                                if let Some(&prev_step) = seen_turn_tool_outputs.get(&key) {
+                                                    let orig_bytes = output.len();
+                                                    output = format!(
+                                                        "[TOOL-DUPLIKAT: Ausgabe von '{func_name}' ist 100 % identisch zu Schritt #{prev_step} ({orig_bytes} Bytes gekürzt). Das Ergebnis liegt bereits im Verlauf vor — wiederhole diesen Aufruf nicht, sondern fahre mit dem nächsten Schritt fort.]"
+                                                    );
+                                                } else {
+                                                    seen_turn_tool_outputs.insert(key, step);
+                                                }
                                             }
                                         }
                                     }
@@ -3901,6 +4096,17 @@ impl AgentLoop {
                                     &mut tool_records,
                                     &mut api_messages,
                                 );
+                                let cur_slot_idx = step_tool_slots.len();
+                                step_tool_slots.push(StepToolOutcomeSlot {
+                                    api_idx: api_messages.len().saturating_sub(1),
+                                    row_id: last_step_tool_row_id,
+                                    is_error: slot_is_error,
+                                    call_sig: format!("{func_name}:{args_str}"),
+                                    out_sig: slot_out_sig,
+                                });
+                                if is_patch_not_found {
+                                    step_patch_not_found_slots.push(cur_slot_idx);
+                                }
                                 if stage2_enabled
                                     && crate::untrusted_shield::is_untrusted_data_tool(func_name)
                                     && let Some(last_tool_msg) = api_messages.last_mut()
@@ -3959,6 +4165,51 @@ impl AgentLoop {
                                     );
                                 }
                                 tc_idx += 1;
+                            }
+
+                            // v0.6.1: Intra-Batch-Hinweis bei >= 3 fehlgeschlagenen `patch`-Calls (`old_string nicht gefunden`)
+                            if step_patch_not_found_slots.len() >= 3
+                                && let Some(&last_patch_slot_idx) = step_patch_not_found_slots.last()
+                                && let Some(slot) = step_tool_slots.get(last_patch_slot_idx)
+                                && let Some(msg_val) = api_messages.get_mut(slot.api_idx)
+                                && msg_val["role"].as_str() == Some("tool")
+                                && let Some(prev_content) = msg_val["content"].as_str()
+                            {
+                                let patch_hint = format!(
+                                    "[Hinweis: {}× `patch` im selben Batch fehlgeschlagen (`old_string nicht gefunden`). Lies zuerst den Zielbereich exakt mit `fs_read(path, offset, limit)` und wende danach einzelne präzise Patches an.]",
+                                    step_patch_not_found_slots.len()
+                                );
+                                let combined = format!("{prev_content}\n\n{patch_hint}");
+                                msg_val["content"] = Value::String(combined.clone());
+                                if let Some(row_id) = slot.row_id {
+                                    let _ = self.db.update_message_content(row_id, &combined);
+                                }
+                            }
+
+                            // v0.6.1: Asynchrone Subagent-Abschluss-Benachrichtigungen KV-Cache-schonend
+                            // an das letzte Tool-Ergebnis des Batches anhängen (kein Extra-Polling nötig).
+                            let completed_subagents =
+                                crate::delegation::take_completed_delegation_notices(session_id);
+                            if !completed_subagents.is_empty()
+                                && let Some(slot) = step_tool_slots.last()
+                                && let Some(msg_val) = api_messages.get_mut(slot.api_idx)
+                                && msg_val["role"].as_str() == Some("tool")
+                                && let Some(prev_content) = msg_val["content"].as_str()
+                            {
+                                let notice_lines: Vec<String> = completed_subagents
+                                    .iter()
+                                    .map(|n| {
+                                        format!(
+                                            "[Subagent {} ({}) abgeschlossen ({}) — Ergebnis via delegate_task(action=\"status\", id=\"{}\") abrufbar]",
+                                            n.id, n.role, n.status, n.id
+                                        )
+                                    })
+                                    .collect();
+                                let combined = format!("{prev_content}\n\n{}", notice_lines.join("\n"));
+                                msg_val["content"] = Value::String(combined.clone());
+                                if let Some(row_id) = slot.row_id {
+                                    let _ = self.db.update_message_content(row_id, &combined);
+                                }
                             }
 
                             // Phase 3 (Teil 2d): Strukturierte HIL-Eskalation bei >= 2 Ablehnungen derselben Aktion
@@ -4467,6 +4718,33 @@ impl AgentLoop {
                                     &step_output_sigs,
                                 )
                             };
+                            let pick_offending_slot = |kind: crate::loop_guard::LoopKind,
+                                                       sig: &str|
+                             -> Option<&StepToolOutcomeSlot> {
+                                match kind {
+                                    crate::loop_guard::LoopKind::IdenticalError
+                                    | crate::loop_guard::LoopKind::RepeatedTargetFailure
+                                    | crate::loop_guard::LoopKind::ErrorStreak
+                                    | crate::loop_guard::LoopKind::RepeatedApprovalDenial => {
+                                        step_tool_slots.iter().rev().find(|s| s.is_error)
+                                    }
+                                    crate::loop_guard::LoopKind::IdenticalToolOutput => {
+                                        step_tool_slots
+                                            .iter()
+                                            .rev()
+                                            .find(|s| s.out_sig.as_deref() == Some(sig))
+                                    }
+                                    crate::loop_guard::LoopKind::IdenticalToolCall
+                                    | crate::loop_guard::LoopKind::RedundantReadOnlyProbe => {
+                                        step_tool_slots
+                                            .iter()
+                                            .rev()
+                                            .find(|s| !sig.is_empty() && (s.call_sig == sig || sig.contains(&s.call_sig)))
+                                    }
+                                    _ => None,
+                                }
+                                .or_else(|| step_tool_slots.last())
+                            };
                             match loop_action {
                                 crate::loop_guard::LoopAction::Continue => {}
                                 crate::loop_guard::LoopAction::Steer {
@@ -4487,17 +4765,17 @@ impl AgentLoop {
                                         "signature": signature,
                                         "timestamp": chrono::Utc::now().to_rfc3339()
                                     }));
-                                    // KV-Cache-Fix: Hinweis direkt an das letzte Tool-Ergebnis anhängen
-                                    // und in SQLite synchronisieren, damit Turn N+1 byte-identisch bleibt
-                                    // (keine ephemeren user-Messages, die beim nächsten Turn verschwinden
-                                    // und 100k+ Tokens KV-Cache invalidieren).
-                                    let attached_to_tool = if let Some(last_msg) = api_messages.last_mut()
-                                        && last_msg["role"].as_str() == Some("tool")
-                                        && let Some(prev_content) = last_msg["content"].as_str()
+                                    // KV-Cache-Fix + v0.6.1 Offending-Sibling-Pinning: Hinweis direkt
+                                    // an das auslösende Tool-Ergebnis anhängen + in SQLite synchronisieren.
+                                    let attached_to_tool = if let Some(target_slot) =
+                                        pick_offending_slot(kind, &signature)
+                                        && let Some(target_msg) = api_messages.get_mut(target_slot.api_idx)
+                                        && target_msg["role"].as_str() == Some("tool")
+                                        && let Some(prev_content) = target_msg["content"].as_str()
                                     {
                                         let combined = format!("{prev_content}\n\n{message}");
-                                        last_msg["content"] = Value::String(combined.clone());
-                                        if let Some(row_id) = last_step_tool_row_id {
+                                        target_msg["content"] = Value::String(combined.clone());
+                                        if let Some(row_id) = target_slot.row_id {
                                             let _ = self.db.update_message_content(row_id, &combined);
                                         }
                                         true
@@ -4533,13 +4811,15 @@ impl AgentLoop {
                                         "signature": signature,
                                         "timestamp": chrono::Utc::now().to_rfc3339()
                                     }));
-                                    let attached_to_tool = if let Some(last_msg) = api_messages.last_mut()
-                                        && last_msg["role"].as_str() == Some("tool")
-                                        && let Some(prev_content) = last_msg["content"].as_str()
+                                    let attached_to_tool = if let Some(target_slot) =
+                                        pick_offending_slot(kind, &signature)
+                                        && let Some(target_msg) = api_messages.get_mut(target_slot.api_idx)
+                                        && target_msg["role"].as_str() == Some("tool")
+                                        && let Some(prev_content) = target_msg["content"].as_str()
                                     {
                                         let combined = format!("{prev_content}\n\n{system_message}");
-                                        last_msg["content"] = Value::String(combined.clone());
-                                        if let Some(row_id) = last_step_tool_row_id {
+                                        target_msg["content"] = Value::String(combined.clone());
+                                        if let Some(row_id) = target_slot.row_id {
                                             let _ = self.db.update_message_content(row_id, &combined);
                                         }
                                         true
@@ -4655,10 +4935,8 @@ impl AgentLoop {
         let elapsed = turn_started.elapsed().as_secs_f64();
         let tps = if let Some(ptps) = last_provider_tps {
             Some((ptps * 10.0).round() / 10.0)
-        } else if total_completion_tokens > 0 && total_decode_secs > 0.05 {
-            Some(((total_completion_tokens as f64 / total_decode_secs) * 10.0).round() / 10.0)
-        } else if total_completion_tokens > 0 && elapsed > 0.05 {
-            Some(((total_completion_tokens as f64 / elapsed) * 10.0).round() / 10.0)
+        } else if streamed_decode_tokens > 0 && streamed_decode_secs > 0.05 {
+            Some(((streamed_decode_tokens as f64 / streamed_decode_secs) * 10.0).round() / 10.0)
         } else {
             None
         };

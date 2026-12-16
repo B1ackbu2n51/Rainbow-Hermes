@@ -241,12 +241,32 @@ impl AgentLoop {
 
         // Profil-Gedächtnis: ein benanntes Profil liest AUSSCHLIESSLICH seine eigene
         // `profiles/<name>/MEMORY.md` (kein stiller Fallback auf globale Default-MEMORY.md!).
+        // v0.6.1: Schlanker Read-Only-Subagent (`_subagent.readonly=true`) überspringt globales
+        // MEMORY.md / USER.md (~30 KB) und spart massiv Kontext & KV-Cache-VRAM; projektbezogenes
+        // AGENTS.md / FOLDER_MEMORY.md bleibt verfügbar.
+        let is_subagent = config_overrides
+            .get("_subagent.active")
+            .is_some_and(|v| v == "true" || v == "1");
+        let is_readonly_subagent = config_overrides
+            .get("_subagent.readonly")
+            .is_some_and(|v| v == "true" || v == "1");
         let effective_mem_limit = mem_char_limit.min(32_000);
-        if memory_enabled {
+        let append_mem_capacity_banner = |dst: &mut String, file_lbl: &str, raw_text: &str| {
+            let chars = raw_text.chars().count();
+            let pct = (chars.saturating_mul(100)) / effective_mem_limit.max(1);
+            if pct >= 75 {
+                let target = if file_lbl == "USER.md" { "user" } else { "memory" };
+                dst.push_str(&format!(
+                    "\n[HINWEIS: {file_lbl} ist zu {pct}% voll ({chars}/{effective_mem_limit} Zeichen) — bitte bei Gelegenheit mit `memory(action=\"compact\", target=\"{target}\")` verdichten/archivieren und Projektdetails in `folder_memory` auslagern.]"
+                ));
+            }
+        };
+        if memory_enabled && !is_readonly_subagent {
             if let Some(p) = resolve_doc_for_profile("MEMORY.md") {
                 if let Some(mem) = read_optional_tail_doc(&p, mem_char_limit, "MEMORY.md") {
                     soul.push_str("\n\n# Langzeitgedächtnis (Profil MEMORY.md)\n");
                     soul.push_str(&mem);
+                    append_mem_capacity_banner(&mut soul, "MEMORY.md", &mem);
                 }
             } else {
                 for dir in &home_data_dirs {
@@ -255,6 +275,7 @@ impl AgentLoop {
                     {
                         soul.push_str("\n\n# Langzeitgedächtnis (MEMORY.md)\n");
                         soul.push_str(&mem);
+                        append_mem_capacity_banner(&mut soul, "MEMORY.md", &mem);
                         break;
                     }
                 }
@@ -265,11 +286,12 @@ impl AgentLoop {
         let tool_instruction = "\n\nWICHTIGE HANDLUNGSANWEISUNG:\nWenn du ein Werkzeug (terminal_exec, fs_list, fs_read etc.) ausführst, musst du dem Benutzer das tatsächliche Ergebnis und die ermittelten Fakten (z. B. genaue Dateianzahl, Dateinamen, Verzeichnisinhalte, Befehlsausgaben) immer vollständig, klar und direkt in deiner Antwort auf Deutsch mitteilen. Gib niemals nur 'Aufgabe ausgeführt' oder leere Antworten zurück, sondern präsentiere die gefundenen Daten übersichtlich.";
         // Benutzerprofil (`USER.md`): benannte Profile lesen AUSSCHLIESSLICH ihre eigene `profiles/<name>/USER.md`
         // (kein stiller Fallback auf globale Default-USER.md!).
-        if user_profile_enabled {
+        if user_profile_enabled && !is_readonly_subagent {
             if let Some(p) = resolve_doc_for_profile("USER.md") {
                 if let Some(user_doc) = read_optional_tail_doc(&p, effective_mem_limit, "USER.md") {
                     soul.push_str("\n\n# Benutzerprofil (Profil USER.md)\n");
                     soul.push_str(&user_doc);
+                    append_mem_capacity_banner(&mut soul, "USER.md", &user_doc);
                 }
             } else {
                 for dir in &home_data_dirs {
@@ -278,13 +300,21 @@ impl AgentLoop {
                     {
                         soul.push_str("\n\n# Benutzerprofil (USER.md)\n");
                         soul.push_str(&user_doc);
+                        append_mem_capacity_banner(&mut soul, "USER.md", &user_doc);
                         break;
                     }
                 }
             }
         }
-        if memory_enabled {
-            soul.push_str("\n\nLANGZEITGEDÄCHTNIS (`memory`-Tool):\nDu besitzt das eingebaute `memory`-Werkzeug (`action: add | replace | remove | list`, `target: memory | user`). Speichere in `MEMORY.md` nur dauerhafte Fakten, Projekt-Konventionen oder knappe Zeiger („Projekt X liegt unter Y, Details im README“) (`kind='fact'`/`'preference'`); nutze für zeitgebundene Arbeitsstände `kind='state'` mit `ttl_days` (automatisches `[expires:YYYY-MM-DD]`).");
+        if memory_enabled && !is_readonly_subagent {
+            soul.push_str(
+                "\n\nLANGZEITGEDÄCHTNIS — 4-STUFEN-REGEL & TELEGRAMMSTIL (`memory`-Tool):\n\
+                 - **1. `MEMORY.md` (`target='memory'`):** NUR dauerhafte, projektübergreifende Maschinen-/Umgebungs-Konstanten, Tool-Invarianten und max. 1-zeilige Projekt-Wegweiser (`Projekt X: Pfad Y, Stack Z`). **KEINE** repo-/kundenspezifischen Klassen, SQL-Spalten, Bugfixes oder Build-Details!\n\
+                 - **2. `USER.md` (`target='user'`):** NUR dauerhafte Benutzer-Präferenzen und Arbeitsstil.\n\
+                 - **3. `FOLDER_MEMORY.md` (`folder_memory`):** ALLE repo-/projektspezifischen Details (Architektur, Dateien, Build-Fallen, gelöste Bugs).\n\
+                 - **4. `.hermes-docs/*.md` (`markdown_doc_write`):** Lange Analysen, Pläne, Übergaben und offene Debug-Hypothesen.\n\
+                 - **Pflicht-Stil:** Kürzest mögliche verständliche Telegrammform (`Key/Thema: Fakt → Regel`, max. 280 Zeichen, keine Prosa/Füllwörter). **NIEMALS** unbestätigte Hypothesen vor Test/Reboot speichern! Für zeitgebundene Stände `kind='state'` (`ttl_days`), zum Aufräumen/Verdichten `action='compact'` (sichert Altstand verlustfrei in `MEMORY_ARCHIVE.md`).",
+            );
         }
 
         let workspace_dir = cfg_map
@@ -342,10 +372,13 @@ impl AgentLoop {
                 }
             }
         }
-        if target_profile_override.is_none() {
+        let allow_nested_subagent = cfg_map
+            .get("delegation.allow_nested")
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
+        if target_profile_override.is_none() && (!is_subagent || allow_nested_subagent) {
             let matrix_rules = parse_delegation_matrix(&cfg_map);
             if !matrix_rules.is_empty() {
-                soul.push_str("\n\n# Subagenten-Matrix (`delegate_task`)\nNutze bei Delegationen bevorzugt `role` (oder `profile`) passend zur Aufgabe:\n");
+                soul.push_str("\n\n# Subagenten-Matrix (`delegate_task`)\nStarte Subagenten **SERIELL nacheinander** (bevorzugt direkt mit `wait=true` oder erst nach Abschluss des vorherigen — Standardlimit: 1 aktiver Subagent zum Schutz des lokalen GPU-KV-Caches, NICHT mehrere gleichzeitig spawnen). Wähle `role` (oder `profile`) passend zur Aufgabe:\n");
                 for r in matrix_rules.iter().take(12) {
                     let prof_lbl = if r.profile.trim().is_empty() { "aktuell" } else { r.profile.trim() };
                     let model_lbl = if r.model.trim().is_empty() { String::new() } else { format!(", Modell `{}`", r.model.trim()) };
@@ -462,12 +495,14 @@ impl AgentLoop {
                     break;
                 }
             }
-            soul.push_str(
-                "\n\nMARKDOWN-DOKUMENTATION, ÜBERGABE-PROTOKOLL & FOLDER-MEMORY (`markdown_doc_write`, `folder_memory`):\n\
-                 - Nutze `markdown_doc_write` als fortlaufende Agent-Dokumentation, potenzielles Übergabe-Protokoll (`kind=\"handoff\"`) und Nachschlagewerk für spätere Fehlersuche (`kind=\"debug\"`): halte größere Arbeitsschritte, Analysen, Pläne, Checklisten (`- [x]` / `- [ ]`), verworfene Sackgassen, Ursachen und Lösungen strukturiert in Markdown fest.\n\
-                 - Zielort wird automatisch sauber gewählt: bei Programmierungen im aktiven Projekt-/Arbeitsverzeichnis (wenn schreibbar), ansonsten in einem schreibbaren Immer-Mount (`/shared`) oder isoliert in `/sandbox/.hermes-docs/`.\n\
-                 - Beachte bestehende `FOLDER_MEMORY.md`-Einträge stets und halte sie über `folder_memory` aktuell: `FOLDER_MEMORY.md` speichert ordner-/projektspezifisches Wissen (wichtige Dateien, Build-/Test-Eigenheiten, gelöste Bugs, Architektur-Hinweise, aktueller Wiedereinstiegspunkt), das zu spezifisch für das globale `MEMORY.md` ist, aber einer neuen Session auf demselben Code den sofortigen Wiedereinstieg ermöglicht.",
-            );
+            if !is_readonly_subagent {
+                soul.push_str(
+                    "\n\nMARKDOWN-DOKUMENTATION, ÜBERGABE-PROTOKOLL & FOLDER-MEMORY (`markdown_doc_write`, `folder_memory`):\n\
+                     - Nutze `markdown_doc_write` als fortlaufende Agent-Dokumentation, potenzielles Übergabe-Protokoll (`kind=\"handoff\"`) und Nachschlagewerk für spätere Fehlersuche (`kind=\"debug\"`): halte größere Arbeitsschritte, Analysen, Pläne, Checklisten (`- [x]` / `- [ ]`), verworfene Sackgassen, Ursachen und Lösungen strukturiert in Markdown fest.\n\
+                     - Zielort wird automatisch sauber gewählt (optional explizit `target_dir` für Kunden-Repos): Projektordner wenn schreibbar, sonst RW `/shared` oder `/sandbox/.hermes-docs/`.\n\
+                     - Halte `FOLDER_MEMORY.md` über `folder_memory` im knappen Telegrammstil aktuell: alle ordner-/projektspezifischen Details (Architektur, Dateien, Build-/Test-Fallen, gelöste Bugs, aktueller Stand) gehören hierher statt ins globale `MEMORY.md`.",
+                );
+            }
         }
 
         soul.push_str(tool_instruction);
@@ -520,6 +555,22 @@ impl AgentLoop {
             .unwrap_or("");
         let sandbox_mode = hermes_tools::sandbox::parse_sandbox_mode(raw_sandbox_mode.trim())
             .unwrap_or("project");
+        if is_readonly_subagent {
+            // v0.6.1: Kompakter 6-Zeilen Read-Only-Subagent-Laufzeitblock statt Sandbox-/Lease-/CVE-/Gatekeeper-Prosa
+            soul.push_str(&format!(
+                "\n\n# Read-Only-Subagent-Laufzeit\n\
+                 - **OS:** {} ({}) · **Datum:** {} · **Arbeitsverzeichnis:** `{}`\n\
+                 - **Modus:** Strikt Nur-Lesen (`fs_read`, `fs_list`, `search_files`, `git_status`, `skill_view`) — keine Schreib-/Shell-Änderungen.\n\
+                 - **Effizienz:** Bündle unabhängige `fs_read`/`search_files`-Aufrufe im selben Schritt; `fs_read` liefert immer exakte `N|`-Zeilennummern.\n\
+                 - **Bericht:** Nenne präzise Dateipfade, exakte Zeilennummern und verifizierte Fakten ohne Fülltext.",
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                now_str,
+                cwd_dir
+            ));
+            return soul;
+        }
+
         let runtime_block = format_runtime_os_block_with_sandbox(
             std::env::consts::OS,
             std::env::consts::ARCH,
@@ -624,9 +675,11 @@ impl AgentLoop {
         if let Some(gk_block) = format_prompt_gatekeeper_directive(eff_gatekeeper) {
             soul.push_str(gk_block);
         }
-        soul.push_str(
-            "\n\nSESSION-STABILITÄT (KV-CACHE): Dieser System-Prompt bleibt für die gesamte Session unverändert eingefroren. Falls sich während der Session Arbeitsverzeichnis, Sandbox-Backend, Ordner-Freigaben, Freigabemodus oder ein Live-PC-Lease ändern, erhältst du dies als `[RUNTIME-UPDATE]`-Hinweis am jeweiligen Turn; diese Hinweise überschreiben den Initialzustand.",
-        );
+        if !is_subagent {
+            soul.push_str(
+                "\n\nSESSION-STABILITÄT (KV-CACHE): Dieser System-Prompt bleibt für die gesamte Session unverändert eingefroren. Falls sich während der Session Arbeitsverzeichnis, Sandbox-Backend, Ordner-Freigaben, Freigabemodus oder ein Live-PC-Lease ändern, erhältst du dies als `[RUNTIME-UPDATE]`-Hinweis am jeweiligen Turn; diese Hinweise überschreiben den Initialzustand.",
+            );
+        }
 
         soul
     }

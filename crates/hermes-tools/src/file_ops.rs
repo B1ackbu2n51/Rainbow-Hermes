@@ -294,6 +294,128 @@ fn glob_to_regex(glob: &str) -> String {
     re
 }
 
+/// Wandelt einen Ausschluss-Glob (`**`, `*`, `?` oder bloßen Ordner-/Dateinamen) in eine
+/// case-insensitive Regex für relative Pfade (`a/b/c`) bzw. einzelne Pfadsegmente um.
+fn compile_exclude_patterns(patterns: &[String]) -> Vec<regex::Regex> {
+    let mut compiled = Vec::new();
+    for raw in patterns.iter().take(32) {
+        let p = raw.trim().replace('\\', "/");
+        let p = p.trim_start_matches("./").trim_matches('/');
+        if p.is_empty() {
+            continue;
+        }
+        let has_slash = p.contains('/');
+        let has_glob = p.contains('*') || p.contains('?');
+        let regex_str = if !has_slash && !has_glob {
+            // Bloßer Ordner-/Dateiname (z. B. "Deploy"): matcht Segment überall im Pfad
+            let esc = regex::escape(p);
+            format!(r"(?i)^(?:.*/)?{esc}(?:/.*)?$")
+        } else {
+            let mut body = String::with_capacity(p.len() * 2 + 16);
+            let chars: Vec<char> = p.chars().collect();
+            let mut i = 0usize;
+            while i < chars.len() {
+                if chars[i] == '*' && i + 1 < chars.len() && chars[i + 1] == '*' {
+                    if i + 2 < chars.len() && chars[i + 2] == '/' {
+                        body.push_str("(?:.*/)?");
+                        i += 3;
+                    } else {
+                        body.push_str(".*");
+                        i += 2;
+                    }
+                } else {
+                    match chars[i] {
+                        '*' => body.push_str("[^/]*"),
+                        '?' => body.push_str("[^/]"),
+                        c if ".+^$()[]{}|\\".contains(c) => {
+                            body.push('\\');
+                            body.push(c);
+                        }
+                        c => body.push(c),
+                    }
+                    i += 1;
+                }
+            }
+            if has_slash {
+                // `Deploy/**` soll sowohl das Verzeichnis `Deploy` selbst (für Dir-Pruning) als auch Kinder matchen
+                if let Some(dir_prefix) = p.strip_suffix("/**")
+                    && !dir_prefix.is_empty()
+                    && !dir_prefix.contains('*')
+                    && !dir_prefix.contains('?')
+                {
+                    let esc = regex::escape(dir_prefix);
+                    format!(r"(?i)^(?:.*/)?{esc}(?:/.*)?$")
+                } else {
+                    format!(r"(?i)^(?:.*/)?{body}$")
+                }
+            } else {
+                format!(r"(?i)^(?:.*/)?{body}(?:/.*)?$")
+            }
+        };
+        if let Ok(re) = regex::Regex::new(&regex_str) {
+            compiled.push(re);
+        }
+    }
+    compiled
+}
+
+fn matches_any_exclude(rel_path_slash: &str, name: &str, excludes: &[regex::Regex]) -> bool {
+    if excludes.is_empty() {
+        return false;
+    }
+    excludes
+        .iter()
+        .any(|re| re.is_match(rel_path_slash) || re.is_match(name))
+}
+
+/// Zentriert ein max. 300 Zeichen langes Zeilen-Snippet um den ersten Regex-Treffer, damit
+/// Treffer am Ende langer Zeilen nicht abgeschnitten werden.
+fn extract_match_centered_snippet(line: &str, match_byte_start: usize) -> String {
+    const MAX_SNIPPET_CHARS: usize = 300;
+    let total_chars = line.chars().count();
+    if total_chars <= MAX_SNIPPET_CHARS {
+        return line.trim_end().to_string();
+    }
+    let safe_byte = if line.is_char_boundary(match_byte_start) {
+        match_byte_start
+    } else {
+        0
+    };
+    let match_char_idx = line[..safe_byte].chars().count();
+    if match_char_idx < 200 {
+        let head: String = line.chars().take(MAX_SNIPPET_CHARS).collect();
+        return format!("{}…", head.trim_end());
+    }
+    let start_char = match_char_idx.saturating_sub(80);
+    let end_char = (start_char + MAX_SNIPPET_CHARS).min(total_chars);
+    let slice: String = line
+        .chars()
+        .skip(start_char)
+        .take(end_char.saturating_sub(start_char))
+        .collect();
+    let suffix = if end_char < total_chars { "…" } else { "" };
+    format!("…{}{}", slice.trim_end(), suffix)
+}
+
+/// Standard-Wall-Clock-Timeout für `search_files` (verhindert 10-Minuten-Hänger in Riesen-Bäumen).
+pub const DEFAULT_SEARCH_TIMEOUT_SECS: u64 = 45;
+
+/// Erweiterte Such-Optionen (Ausschluss-Globs & Wall-Clock-Timeout) für [`search_files_with_guardrails_ext`].
+#[derive(Debug, Clone)]
+pub struct SearchExtOptions {
+    pub exclude: Vec<String>,
+    pub timeout: Option<std::time::Duration>,
+}
+
+impl Default for SearchExtOptions {
+    fn default() -> Self {
+        Self {
+            exclude: Vec::new(),
+            timeout: Some(std::time::Duration::from_secs(DEFAULT_SEARCH_TIMEOUT_SECS)),
+        }
+    }
+}
+
 /// Prüft, ob eine Datei binär zu sein scheint (NUL-Byte in den ersten 8 KB).
 fn looks_binary(path: &Path) -> bool {
     use std::io::Read;
@@ -333,6 +455,15 @@ pub fn search_files_with_guardrails(
     opts: &SearchOptions,
     guard: &crate::guardrails::GuardrailConfig,
 ) -> Result<String> {
+    search_files_with_guardrails_ext(opts, &SearchExtOptions::default(), guard)
+}
+
+/// Erweiterte Suche mit Ausschluss-Globs (`exclude`) und optionalem Wall-Clock-Timeout (Teilergebnisse).
+pub fn search_files_with_guardrails_ext(
+    opts: &SearchOptions,
+    ext: &SearchExtOptions,
+    guard: &crate::guardrails::GuardrailConfig,
+) -> Result<String> {
     let trimmed = opts.path.trim();
     let target_for_guard = if trimmed.is_empty() { "." } else { trimmed };
     // Audit F4: Strikte Host-Pfad-Prüfung (verhindert virtuelle Präfix-Reinterpretation,
@@ -360,10 +491,17 @@ pub fn search_files_with_guardrails(
         return Err(anyhow!("Pfad existiert nicht: {}", opts.path));
     }
 
+    let excludes = compile_exclude_patterns(&ext.exclude);
+    let deadline = ext.timeout.map(|d| std::time::Instant::now() + d);
+    let timeout_secs = ext
+        .timeout
+        .map(|d| d.as_secs().max(1))
+        .unwrap_or(DEFAULT_SEARCH_TIMEOUT_SECS);
+
     if opts.target == "files" {
-        search_files_mode(opts, base, guard)
+        search_files_mode(opts, base, guard, &excludes, deadline, timeout_secs)
     } else {
-        search_content_mode(opts, base, guard)
+        search_content_mode(opts, base, guard, &excludes, deadline, timeout_secs)
     }
 }
 
@@ -371,24 +509,46 @@ fn search_files_mode(
     opts: &SearchOptions,
     base: &Path,
     guard: &crate::guardrails::GuardrailConfig,
+    excludes: &[regex::Regex],
+    deadline: Option<std::time::Instant>,
+    timeout_secs: u64,
 ) -> Result<String> {
     let re = regex::Regex::new(&glob_to_regex(&opts.pattern))
         .with_context(|| format!("Ungültiges Glob-Pattern: {}", opts.pattern))?;
     let mut hits: Vec<String> = Vec::new();
+    let mut limit_reached = false;
+    let mut timed_out = false;
+    let mut visited = 0usize;
     for entry in walkdir::WalkDir::new(base)
         .into_iter()
         .filter_entry(|e| {
             if e.depth() == 0 {
                 return true;
             }
-            if e.file_type().is_dir() {
-                let name = e.file_name().to_string_lossy();
-                return !is_skipped_dir_name(&name);
+            let name = e.file_name().to_string_lossy();
+            let rel_slash = e
+                .path()
+                .strip_prefix(base)
+                .unwrap_or_else(|_| e.path())
+                .to_string_lossy()
+                .replace('\\', "/");
+            if e.file_type().is_dir() && is_skipped_dir_name(&name) {
+                return false;
+            }
+            if matches_any_exclude(&rel_slash, &name, excludes) {
+                return false;
             }
             true
         })
         .filter_map(|e| e.ok())
     {
+        visited += 1;
+        if visited.is_multiple_of(64)
+            && deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
+        {
+            timed_out = true;
+            break;
+        }
         if !entry.file_type().is_file() {
             continue;
         }
@@ -402,15 +562,22 @@ fn search_files_mode(
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
         if re.is_match(&name) {
+            if hits.len() >= opts.limit {
+                limit_reached = true;
+                break;
+            }
             let rel_str = rel.to_string_lossy().replace('\\', "/");
             let display_path = if rel_str.is_empty() { name.clone() } else { rel_str };
             hits.push(display_path);
-            if hits.len() >= opts.limit {
-                break;
-            }
         }
     }
     if hits.is_empty() {
+        if timed_out {
+            return Ok(format!(
+                "[Timeout nach {}s — Teilergebnisse (0 Treffer); grenze path/exclude weiter ein]\nKeine Dateien gefunden für Pattern '{}' unter '{}'",
+                timeout_secs, opts.pattern, opts.path
+            ));
+        }
         let mut msg = format!(
             "Keine Dateien gefunden für Pattern '{}' unter '{}'",
             opts.pattern, opts.path
@@ -422,11 +589,24 @@ fn search_files_mode(
         }
         Ok(msg)
     } else {
-        let mut out = format!(
+        let mut out = String::new();
+        if timed_out {
+            out.push_str(&format!(
+                "[Timeout nach {}s — Teilergebnisse ({} Datei(en)); grenze path/exclude weiter ein]\n",
+                timeout_secs,
+                hits.len()
+            ));
+        } else if limit_reached {
+            out.push_str(&format!(
+                "[Limit {} erreicht — weitere Dateien abgeschnitten — nutze engeren Pfad/exclude oder höheres limit]\n",
+                opts.limit
+            ));
+        }
+        out.push_str(&format!(
             "{} Datei(en) gefunden (Pattern: {}):\n",
             hits.len(),
             opts.pattern
-        );
+        ));
         for h in &hits {
             out.push_str(&format!("- {}\n", h));
         }
@@ -438,6 +618,9 @@ fn search_content_mode(
     opts: &SearchOptions,
     base: &Path,
     guard: &crate::guardrails::GuardrailConfig,
+    excludes: &[regex::Regex],
+    deadline: Option<std::time::Instant>,
+    timeout_secs: u64,
 ) -> Result<String> {
     let re = regex::Regex::new(&opts.pattern)
         .with_context(|| format!("Ungültiges Regex-Pattern: {}", opts.pattern))?;
@@ -450,6 +633,8 @@ fn search_content_mode(
 
     let mut hits: Vec<(String, String)> = Vec::new(); // (datei, zeile)
     let mut skipped_large_files: usize = 0;
+    let mut timed_out = false;
+    let mut visited = 0usize;
 
     for entry in walkdir::WalkDir::new(base)
         .into_iter()
@@ -457,14 +642,30 @@ fn search_content_mode(
             if e.depth() == 0 {
                 return true;
             }
-            if e.file_type().is_dir() {
-                let name = e.file_name().to_string_lossy();
-                return !is_skipped_dir_name(&name);
+            let name = e.file_name().to_string_lossy();
+            let rel_slash = e
+                .path()
+                .strip_prefix(base)
+                .unwrap_or_else(|_| e.path())
+                .to_string_lossy()
+                .replace('\\', "/");
+            if e.file_type().is_dir() && is_skipped_dir_name(&name) {
+                return false;
+            }
+            if matches_any_exclude(&rel_slash, &name, excludes) {
+                return false;
             }
             true
         })
         .filter_map(|e| e.ok())
     {
+        visited += 1;
+        if visited.is_multiple_of(32)
+            && deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
+        {
+            timed_out = true;
+            break;
+        }
         if !entry.file_type().is_file() {
             continue;
         }
@@ -509,7 +710,7 @@ fn search_content_mode(
             rel_raw
         };
         for (idx, line) in content.lines().enumerate() {
-            if re.is_match(line) {
+            if let Some(m) = re.find(line) {
                 if hits.len() >= opts.limit {
                     let files = distinct_file_count(&hits);
                     return Ok(format!(
@@ -523,11 +724,8 @@ fn search_content_mode(
                             .join("\n")
                     ));
                 }
-                let snippet: String = line.chars().take(300).collect();
-                hits.push((
-                    rel_str.clone(),
-                    format!("{}:{}", idx + 1, snippet.trim_end()),
-                ));
+                let snippet = extract_match_centered_snippet(line, m.start());
+                hits.push((rel_str.clone(), format!("{}:{}", idx + 1, snippet)));
             }
         }
     }
@@ -541,13 +739,27 @@ fn search_content_mode(
         String::new()
     };
     if hits.is_empty() {
+        if timed_out {
+            return Ok(format!(
+                "[Timeout nach {}s — Teilergebnisse (0 Treffer); grenze path/file_glob/exclude weiter ein]\nKeine Treffer für Pattern '{}' unter '{}'{}",
+                timeout_secs, opts.pattern, opts.path, skipped_note
+            ));
+        }
         Ok(format!(
             "Keine Treffer für Pattern '{}' unter '{}'{}",
             opts.pattern, opts.path, skipped_note
         ))
     } else {
         let files = distinct_file_count(&hits);
-        let mut out = format!("{} Treffer in {} Datei(en):\n", hits.len(), files);
+        let mut out = String::new();
+        if timed_out {
+            out.push_str(&format!(
+                "[Timeout nach {}s — Teilergebnisse ({} Treffer); grenze path/file_glob/exclude weiter ein]\n",
+                timeout_secs,
+                hits.len()
+            ));
+        }
+        out.push_str(&format!("{} Treffer in {} Datei(en):\n", hits.len(), files));
         for (f, l) in &hits {
             out.push_str(f);
             out.push(':');
@@ -793,6 +1005,34 @@ pub fn patch_file_with_guardrails(
     patch_file(&resolved_str, old_string, new_string, replace_all)
 }
 
+/// Erstellt eine kompakte, 1-basierte Zeilen-Vorschau (3–7 Zeilen, max. ~420 Zeichen) rund um die
+/// erste gepatchte Stelle, damit das Modell den neuen Stand exakt im Kontext behält.
+fn format_patch_context_preview(updated: &str, start_line_1based: usize, new_line_count: usize) -> String {
+    let lines: Vec<&str> = updated.lines().collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let total = lines.len();
+    let first_idx = start_line_1based.saturating_sub(1).min(total - 1);
+    let span = new_line_count.clamp(1, 5);
+    let ctx_start = first_idx.saturating_sub(1);
+    let ctx_end = (first_idx + span + 1).min(total);
+    let mut preview = format!(" (Zeile {}–{}):\n", first_idx + 1, (first_idx + span).min(total));
+    let mut chars_used = preview.len();
+    for (i, line) in lines[ctx_start..ctx_end].iter().enumerate() {
+        let ln = ctx_start + i + 1;
+        let clipped: String = line.chars().take(120).collect();
+        let entry = format!("  {}|{}\n", ln, clipped);
+        if chars_used + entry.len() > 460 && i > 0 {
+            preview.push_str("  …\n");
+            break;
+        }
+        chars_used += entry.len();
+        preview.push_str(&entry);
+    }
+    preview.trim_end().to_string()
+}
+
 /// Phase 1: Fuzzy Find-&-Replace in einer Datei.
 ///
 /// Strategie: 1) exakter Match, 2) whitespace-normalisierter Zeilen-Match.
@@ -840,16 +1080,21 @@ pub fn patch_file(
                 exact_count
             ));
         }
+        let first_byte_pos = content.find(matched_old.as_str()).unwrap_or(0);
+        let first_line_1based = content[..first_byte_pos].bytes().filter(|&b| b == b'\n').count() + 1;
+        let new_line_count = new_normalized.lines().count().max(1);
         let replaced = content.replace(matched_old.as_str(), &new_normalized);
         atomic_write_text(Path::new(path), &replaced)?;
+        let preview = format_patch_context_preview(&replaced, first_line_1based, new_line_count);
         return Ok(format!(
-            "Patch erfolgreich: {} Stelle(n) ersetzt in '{}'",
+            "Patch erfolgreich: {} Stelle(n) ersetzt in '{}'{}",
             if replace_all {
                 exact_count.to_string()
             } else {
                 "1".to_string()
             },
-            path
+            path,
+            preview
         ));
     }
 
@@ -941,10 +1186,14 @@ pub fn patch_file(
     }
 
     atomic_write_text(Path::new(path), &new_content)?;
+    let first_line_1based = matches.first().map(|(s, _)| s + 1).unwrap_or(1);
+    let new_line_count = new_normalized.lines().count().max(1);
+    let preview = format_patch_context_preview(&new_content, first_line_1based, new_line_count);
     Ok(format!(
-        "Patch erfolgreich (fuzzy-Match): {} Stelle(n) ersetzt in '{}'",
+        "Patch erfolgreich (fuzzy-Match): {} Stelle(n) ersetzt in '{}'{}",
         matches.len(),
-        path
+        path,
+        preview
     ))
 }
 
@@ -1375,6 +1624,74 @@ mod tests {
         )
         .unwrap();
         assert!(res_bin.contains("artifact.cs"), "explicit depth-0 search in bin/ must work: {res_bin}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v061_search_exclude_globs_match_centered_snippet_files_limit_and_patch_preview() {
+        let root = temp_dir();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("generated")).unwrap();
+        let long_line = format!("{}SPECIAL_LATE_TOKEN_99{}", "A".repeat(420), "B".repeat(120));
+        std::fs::write(root.join("src/keep.cs"), format!("line1\n{long_line}\nline3\n")).unwrap();
+        std::fs::write(root.join("src/other.cs"), "line1\n").unwrap();
+        std::fs::write(root.join("src/skip.dataset"), "SPECIAL_LATE_TOKEN_99\n").unwrap();
+        std::fs::write(root.join("generated/auto.cs"), "SPECIAL_LATE_TOKEN_99\n").unwrap();
+
+        let mut cfg = std::collections::HashMap::new();
+        cfg.insert("permissions.sandbox_mode".to_string(), "project".to_string());
+        cfg.insert("terminal.cwd".to_string(), root.to_string_lossy().into_owned());
+        let guard = crate::guardrails::GuardrailConfig::from_configs(&cfg);
+
+        // 1. Exclude globs prune `generated/` dir and `*.dataset` file + center snippet around late match
+        let out = search_files_with_guardrails_ext(
+            &SearchOptions {
+                pattern: "SPECIAL_LATE_TOKEN_99".to_string(),
+                target: "content",
+                path: ".".to_string(),
+                file_glob: None,
+                limit: 20,
+            },
+            &SearchExtOptions {
+                exclude: vec!["*.dataset".to_string(), "generated".to_string()],
+                timeout: None,
+            },
+            &guard,
+        )
+        .unwrap();
+        assert!(out.contains("src/keep.cs:2:"), "{out}");
+        assert!(out.contains("SPECIAL_LATE_TOKEN_99"), "match-centered snippet must contain late match: {out}");
+        assert!(out.contains('…'), "match-centered snippet should show ellipsis on long line: {out}");
+        assert!(!out.contains("skip.dataset"), "*.dataset must be excluded: {out}");
+        assert!(!out.contains("generated"), "generated/ must be pruned: {out}");
+
+        // 2. target="files" limit banner explicitly flags truncation
+        let lim = search_files_with_guardrails_ext(
+            &SearchOptions {
+                pattern: "*.cs".to_string(),
+                target: "files",
+                path: ".".to_string(),
+                file_glob: None,
+                limit: 1,
+            },
+            &SearchExtOptions {
+                exclude: vec!["generated".to_string()],
+                timeout: None,
+            },
+            &guard,
+        )
+        .unwrap();
+        assert!(
+            lim.contains("[Limit 1 erreicht — weitere Dateien abgeschnitten"),
+            "files mode limit banner missing: {lim}"
+        );
+
+        // 3. patch_file appends 1-based numbered post-patch context lines
+        let patched_path = root.join("src/keep.cs");
+        let p_out = patch_file(patched_path.to_str().unwrap(), "line1", "line1_updated", false).unwrap();
+        assert!(p_out.contains("1|line1_updated"), "patch preview must include 1-based line numbers: {p_out}");
+        assert!(p_out.contains("2|"), "patch preview must include neighboring context line: {p_out}");
 
         let _ = std::fs::remove_dir_all(&root);
     }

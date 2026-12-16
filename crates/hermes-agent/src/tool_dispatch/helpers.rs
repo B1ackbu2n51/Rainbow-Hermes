@@ -385,6 +385,7 @@ fn looks_like_line_numbered_source(s: &str) -> bool {
 
 fn starts_with_search_files_output(s: &str) -> bool {
     if s.starts_with("[Limit ")
+        || s.starts_with("[Timeout ")
         || s.starts_with("Keine Treffer für Pattern")
         || s.starts_with("Keine Dateien gefunden für Pattern")
     {

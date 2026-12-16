@@ -1989,7 +1989,7 @@ fn relative_subpath_if_strict_ancestor(ancestor: &str, child: &str) -> Option<St
 pub(crate) fn resolve_safe_attachment_mount_dir(att_dir: Option<&Path>) -> Option<String> {
     let p = att_dir?;
     let meta = std::fs::symlink_metadata(p).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if crate::guardrails::GuardrailConfig::is_symlink_or_reparse_at(p, &meta) || !meta.is_dir() {
         return None;
     }
     #[cfg(unix)]
@@ -2064,7 +2064,7 @@ pub(crate) fn resolve_safe_shared_mount_dir(
     }
     let p = shared_dir?;
     let meta = std::fs::symlink_metadata(p).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if crate::guardrails::GuardrailConfig::is_symlink_or_reparse_at(p, &meta) || !meta.is_dir() {
         return None;
     }
     let raw = p.to_str()?;
@@ -2203,7 +2203,7 @@ pub(crate) fn resolve_safe_skills_mount_dir(
         return None;
     }
     let meta = std::fs::symlink_metadata(p).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if crate::guardrails::GuardrailConfig::is_symlink_or_reparse_at(p, &meta) || !meta.is_dir() {
         return None;
     }
     let abs = resolve_absolute_sandbox_dir(Some(raw))?;
@@ -4938,8 +4938,8 @@ impl Drop for ChildJobGuard {
 }
 
 /// Erzeugt unter Windows im `project`-Sandbox-Modus die isolierten Arbeitsverzeichnisse
-/// `<project_dir>\.hermes-sandbox\{tmp,home,appdata}` (nur sofern `project_dir` bereits existiert)
-/// und liefert den Root-Pfad sowie die zugehörigen Env-Overrides zurück.
+/// `<session_sandbox_dir>\.hermes-sandbox\{tmp,home,appdata}` (bzw. unter `%TEMP%\rusty-hermes-win-sandbox\<proj_hash>\.hermes-sandbox`,
+/// niemals direkt im Projekt-/Kunden-Git-Repo!) und liefert Root-Pfad + Env-Overrides zurück.
 pub fn prepare_windows_sandbox_env_vars(
     limits: &SandboxLimits,
 ) -> Option<(PathBuf, Vec<(String, String)>)> {
@@ -4955,23 +4955,46 @@ pub fn prepare_windows_sandbox_env_vars(
     {
         return None;
     }
-    // Audit M5: Bei schreibgeschütztem Projektverzeichnis (`workspace_readonly=true` ohne RW-Override)
-    // darf `.hermes-sandbox` NICHT im RO-Projektordner angelegt werden — nutze stattdessen
-    // `session_sandbox_dir` oder ein privates Temp-Verzeichnis.
-    let proj_writable = is_mount_dir_writable(&proj_s, limits);
-    let sandbox_root = if proj_writable {
-        project_dir.join(".hermes-sandbox")
-    } else if let Some(sb_host) = resolve_safe_attachment_mount_dir(limits.session_sandbox_dir.as_deref()) {
+    // v0.6.1: `.hermes-sandbox` NIEMALS im Projekt-/Kunden-Git-Repo anlegen (auch nicht bei RW-Lease),
+    // damit keine fremden Temp-Verzeichnisse in Repos, TLD-Scans oder Deploy-Pakete geraten.
+    let sandbox_root = if let Some(sb_host) =
+        resolve_safe_attachment_mount_dir(limits.session_sandbox_dir.as_deref())
+    {
         PathBuf::from(sb_host).join(".hermes-sandbox")
     } else {
-        std::env::temp_dir().join("rusty-hermes-win-sandbox")
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(proj_s.to_ascii_lowercase().as_bytes());
+        let digest = h.finalize();
+        let proj_hash: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+        std::env::temp_dir()
+            .join("rusty-hermes-win-sandbox")
+            .join(proj_hash)
+            .join(".hermes-sandbox")
     };
     let tmp_dir = sandbox_root.join("tmp");
     let home_dir = sandbox_root.join("home");
     let appdata_dir = sandbox_root.join("appdata");
+    // Audit L-4: Symlinks/NTFS-Junctions auf `.hermes-sandbox` und Unterordnern vor & nach Anlage abweisen
+    for dir in [&sandbox_root, &tmp_dir, &home_dir, &appdata_dir] {
+        if let Ok(meta) = std::fs::symlink_metadata(dir)
+            && (crate::guardrails::GuardrailConfig::is_symlink_or_reparse_at(dir, &meta)
+                || !meta.is_dir())
+        {
+            return None;
+        }
+    }
     std::fs::create_dir_all(&tmp_dir).ok()?;
     std::fs::create_dir_all(&home_dir).ok()?;
     std::fs::create_dir_all(&appdata_dir).ok()?;
+    for dir in [&sandbox_root, &tmp_dir, &home_dir, &appdata_dir] {
+        let meta = std::fs::symlink_metadata(dir).ok()?;
+        if crate::guardrails::GuardrailConfig::is_symlink_or_reparse_at(dir, &meta)
+            || !meta.is_dir()
+        {
+            return None;
+        }
+    }
     let tmp_s = tmp_dir.to_string_lossy().to_string();
     let home_s = home_dir.to_string_lossy().to_string();
     let appdata_s = appdata_dir.to_string_lossy().to_string();

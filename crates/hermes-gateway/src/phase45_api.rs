@@ -1196,27 +1196,153 @@ pub fn escape_html(raw: &str) -> String {
     out
 }
 
-fn sanitize_export_slug(raw: &str) -> String {
-    let mut s: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                c
-            } else if c.is_whitespace() {
-                '-'
-            } else {
-                '_'
-            }
-        })
+fn normalize_export_newlines(raw: &str) -> String {
+    raw.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn is_exportable_compaction_summary(m: &hermes_types::Message) -> bool {
+    if m.role != hermes_types::Role::System {
+        return false;
+    }
+    let trimmed = m.content.as_deref().map(str::trim).unwrap_or("");
+    trimmed.starts_with("[CONTEXT-COMPACTION]")
+        || trimmed.starts_with("[MICRO-COMPACTION]")
+        || trimmed.starts_with("[CONTEXT-CHECKPOINT")
+}
+
+fn condense_leading_path_for_slug(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let bytes = trimmed.as_bytes();
+    let is_win_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    let is_posix_abs = trimmed.starts_with('/') && trimmed[1..].contains('/');
+    if !is_win_drive && !is_posix_abs {
+        return trimmed.to_string();
+    }
+    let (path_part, rest_part) = match trimmed.find(char::is_whitespace) {
+        Some(idx) => (&trimmed[..idx], trimmed[idx..].trim()),
+        None => (trimmed, ""),
+    };
+    let segs: Vec<&str> = path_part
+        .split(['\\', '/'])
+        .filter(|s| !s.is_empty() && !(s.len() == 2 && s.ends_with(':')))
         .collect();
-    while s.contains("--") {
-        s = s.replace("--", "-");
+    let tail = if segs.len() >= 2 {
+        format!("{}-{}", segs[segs.len() - 2], segs[segs.len() - 1])
+    } else if let Some(last) = segs.last() {
+        (*last).to_string()
+    } else {
+        String::new()
+    };
+    if rest_part.is_empty() {
+        tail
+    } else if tail.is_empty() {
+        rest_part.to_string()
+    } else {
+        format!("{tail} {rest_part}")
+    }
+}
+
+fn sanitize_export_slug(raw: &str) -> String {
+    let condensed = condense_leading_path_for_slug(raw);
+    let mut s = String::with_capacity(condensed.len() + 8);
+    for c in condensed.chars() {
+        match c {
+            'ä' => s.push_str("ae"),
+            'ö' => s.push_str("oe"),
+            'ü' => s.push_str("ue"),
+            'ß' => s.push_str("ss"),
+            'Ä' => s.push_str("Ae"),
+            'Ö' => s.push_str("Oe"),
+            'Ü' => s.push_str("Ue"),
+            c if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') => s.push(c),
+            c if c.is_whitespace() || matches!(c, '/' | '\\' | ':' | '.' | ',' | ';') => {
+                s.push('-')
+            }
+            _ => s.push('_'),
+        }
+    }
+    while s.contains("--") || s.contains("__") || s.contains("-_") || s.contains("_-") {
+        s = s
+            .replace("--", "-")
+            .replace("__", "_")
+            .replace("-_", "-")
+            .replace("_-", "-");
     }
     let trimmed = s.trim_matches(|c| c == '-' || c == '_');
     if trimmed.is_empty() {
         "chat".to_string()
     } else {
-        trimmed.chars().take(48).collect()
+        let taken: String = trimmed.chars().take(42).collect();
+        let cleaned = taken.trim_matches(|c| c == '-' || c == '_');
+        if cleaned.is_empty() {
+            "chat".to_string()
+        } else {
+            cleaned.to_string()
+        }
+    }
+}
+
+fn short_session_export_tag(session_id: &str) -> String {
+    let alnum: Vec<char> = session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if alnum.len() > 6 {
+        alnum[alnum.len() - 6..].iter().collect()
+    } else {
+        alnum.into_iter().collect()
+    }
+}
+
+fn strip_export_timestamp_for_dedup(raw: &str, ext: &str) -> String {
+    match ext {
+        "md" => raw
+            .lines()
+            .filter(|l| !l.starts_with("- **Exportiert:** "))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        "txt" => raw
+            .lines()
+            .filter(|l| !l.starts_with("Exportiert : "))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        "json" => raw
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("\"exported_at\":"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        "html" => {
+            if let Some(start) = raw.find("<span>Exportiert:")
+                && let Some(end_rel) = raw[start..].find("</span>")
+            {
+                let mut out = String::with_capacity(raw.len());
+                out.push_str(&raw[..start]);
+                out.push_str("<span>Exportiert:</span>");
+                out.push_str(&raw[start + end_rel + "</span>".len()..]);
+                return out;
+            }
+            raw.to_string()
+        }
+        "rtf" => {
+            if let Some(start) = raw.find("|  Exportiert: ") {
+                let after = start + "|  Exportiert: ".len();
+                if let Some(utc_rel) = raw[after..].find(" UTC") {
+                    let mut out = String::with_capacity(raw.len());
+                    out.push_str(&raw[..after]);
+                    out.push_str(&raw[after + utc_rel + " UTC".len()..]);
+                    return out;
+                }
+            }
+            raw.to_string()
+        }
+        _ => raw.to_string(),
     }
 }
 
@@ -1301,11 +1427,41 @@ pub fn build_session_export_filtered(
         .get_session_token_details(id)
         .unwrap_or((0, 0, 0, 0));
     let slug = sanitize_export_slug(&title);
-    let file_base = match message_id {
-        Some(mid) => format!("hermes-{slug}-msg-{mid}"),
-        None => format!("hermes-{slug}"),
+    let sid6 = short_session_export_tag(id);
+    let file_base = match (sid6.is_empty(), message_id) {
+        (true, Some(mid)) => format!("hermes-{slug}-msg-{mid}"),
+        (true, None) => format!("hermes-{slug}"),
+        (false, Some(mid)) => format!("hermes-{slug}-{sid6}-msg-{mid}"),
+        (false, None) => format!("hermes-{slug}-{sid6}"),
     };
     let exported_at = chrono::Utc::now();
+    let fork_started_at = if parent_session_id.is_some() && message_id.is_none() {
+        db.get_session_started_at(id).ok().flatten()
+    } else {
+        None
+    };
+    let fork_divider_row_id: Option<i64> = fork_started_at.and_then(|fork_ts| {
+        let mut saw_pre_fork = false;
+        for (row_id, m) in &messages {
+            if !opts.include_tools && m.role == hermes_types::Role::Tool {
+                continue;
+            }
+            if m.role == hermes_types::Role::System && !is_exportable_compaction_summary(m) {
+                continue;
+            }
+            let msg_ts = m.timestamp.timestamp_millis() as f64 / 1000.0;
+            if msg_ts < fork_ts {
+                saw_pre_fork = true;
+            } else if saw_pre_fork {
+                return Some(*row_id);
+            }
+        }
+        None
+    });
+    let fork_ts_label: Option<String> = fork_started_at.and_then(|ts| {
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis((ts * 1000.0) as i64)
+            .map(|dt| dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+    });
 
     let guard = hermes_tools::GuardrailConfig::default();
     let maybe_redact = |raw: &str| -> String {
@@ -1315,6 +1471,7 @@ pub fn build_session_export_filtered(
             raw.to_string()
         }
     };
+    let clean_text = |raw: &str| -> String { maybe_redact(&normalize_export_newlines(raw)) };
 
     if format == "txt" {
         let mut txt = String::with_capacity(2048);
@@ -1332,15 +1489,23 @@ pub fn build_session_export_filtered(
             if !opts.include_tools && m.role == hermes_types::Role::Tool {
                 continue;
             }
-            if m.role == hermes_types::Role::System {
+            let is_compaction = is_exportable_compaction_summary(m);
+            if m.role == hermes_types::Role::System && !is_compaction {
                 continue;
+            }
+            if fork_divider_row_id == Some(*row_id) {
+                let fts = fork_ts_label.as_deref().unwrap_or("unbekannt");
+                let pid = parent_session_id.as_deref().unwrap_or("");
+                txt.push_str(&format!(
+                    "========== 🔀 Fork-Punkt ({fts}, Basis: {pid}) ==========\n\n"
+                ));
             }
             let ts = m.timestamp.format("%Y-%m-%d %H:%M:%S UTC");
             let role_label = match m.role {
                 hermes_types::Role::User => "NUTZER",
                 hermes_types::Role::Assistant => "HERMES",
                 hermes_types::Role::Tool => "TOOL",
-                hermes_types::Role::System => "SYSTEM",
+                hermes_types::Role::System => "KOMPRESSION",
             };
             txt.push_str(&format!("[{role_label} | {ts}]\n"));
             if m.role == hermes_types::Role::Assistant
@@ -1348,7 +1513,7 @@ pub fn build_session_export_filtered(
                 && let Some(r) = m.reasoning.as_deref().filter(|s| !s.trim().is_empty())
             {
                 txt.push_str("--- Denkprozess ---\n");
-                txt.push_str(&maybe_redact(r.trim()));
+                txt.push_str(&clean_text(r.trim()));
                 txt.push_str("\n-------------------\n");
             }
             if let Some(c) = m.content.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -1358,7 +1523,7 @@ pub fn build_session_export_filtered(
                     c.trim().to_string()
                 };
                 if !cleaned.is_empty() {
-                    txt.push_str(&maybe_redact(&cleaned));
+                    txt.push_str(&clean_text(&cleaned));
                     txt.push('\n');
                 }
             }
@@ -1402,15 +1567,25 @@ pub fn build_session_export_filtered(
             if !opts.include_tools && m.role == hermes_types::Role::Tool {
                 continue;
             }
-            if m.role == hermes_types::Role::System {
+            let is_compaction = is_exportable_compaction_summary(m);
+            if m.role == hermes_types::Role::System && !is_compaction {
                 continue;
+            }
+            if fork_divider_row_id == Some(*row_id) {
+                let fts = fork_ts_label.as_deref().unwrap_or("unbekannt");
+                let pid = parent_session_id.as_deref().unwrap_or("");
+                rtf.push_str(&format!(
+                    "{{\\b\\i --- Fork-Punkt ({}, Basis: {}) ---}}\\par\\par\n",
+                    escape_rtf(fts),
+                    escape_rtf(pid)
+                ));
             }
             let ts = m.timestamp.format("%Y-%m-%d %H:%M:%S UTC");
             let role_label = match m.role {
                 hermes_types::Role::User => "Nutzer",
                 hermes_types::Role::Assistant => "Hermes",
                 hermes_types::Role::Tool => "Tool",
-                hermes_types::Role::System => "System",
+                hermes_types::Role::System => "Kontext-Zusammenfassung",
             };
             rtf.push_str(&format!(
                 "{{\\b {} ({})}}\\par\n",
@@ -1423,7 +1598,7 @@ pub fn build_session_export_filtered(
             {
                 rtf.push_str(&format!(
                     "{{\\i\\fs19 [Denkprozess]\\line {}}}\\par\n",
-                    escape_rtf(&maybe_redact(r.trim()))
+                    escape_rtf(&clean_text(r.trim()))
                 ));
             }
             if let Some(c) = m.content.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -1433,7 +1608,7 @@ pub fn build_session_export_filtered(
                     c.trim().to_string()
                 };
                 if !cleaned.is_empty() {
-                    rtf.push_str(&format!("{}\\par\n", escape_rtf(&maybe_redact(&cleaned))));
+                    rtf.push_str(&format!("{}\\par\n", escape_rtf(&clean_text(&cleaned))));
                 }
             }
             if let Some(mt) = metas.get(row_id)
@@ -1572,6 +1747,7 @@ details { margin-top: 10px; border: 1px solid var(--border); border-radius: 8px;
 details summary { cursor: pointer; font-weight: 600; font-size: 0.88rem; }\n\
 pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 0.85rem; }\n\
 .msg-foot { margin-top: 10px; font-size: 0.8rem; color: var(--muted); }\n\
+.fork-divider { margin: 18px 0; padding: 8px 14px; border: 1px dashed var(--accent); border-radius: 8px; background: var(--code-bg); color: var(--accent); font-size: 0.85rem; font-weight: 600; text-align: center; }\n\
 </style>\n</head>\n<body>\n<div class=\"wrap\">\n<header>\n",
         );
         html.push_str(&format!("<h1>{safe_title}</h1>\n<div class=\"meta-grid\">\n"));
@@ -1596,8 +1772,16 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
             if !opts.include_tools && m.role == hermes_types::Role::Tool {
                 continue;
             }
-            if m.role == hermes_types::Role::System {
+            let is_compaction = is_exportable_compaction_summary(m);
+            if m.role == hermes_types::Role::System && !is_compaction {
                 continue;
+            }
+            if fork_divider_row_id == Some(*row_id) {
+                let fts = escape_html(fork_ts_label.as_deref().unwrap_or("unbekannt"));
+                let pid = escape_html(parent_session_id.as_deref().unwrap_or(""));
+                html.push_str(&format!(
+                    "<div class=\"fork-divider\">&#x1F500; Fork-Punkt &middot; {fts} (ab hier neuer Verlauf, Basis: <code>{pid}</code>)</div>\n"
+                ));
             }
             let ts = escape_html(&m.timestamp.format("%Y-%m-%d %H:%M:%S UTC").to_string());
             let meta = metas.get(row_id);
@@ -1605,7 +1789,7 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
                 hermes_types::Role::User => ("badge-user", "Nutzer"),
                 hermes_types::Role::Assistant => ("badge-assistant", "Hermes"),
                 hermes_types::Role::Tool => ("badge-tool", "Tool"),
-                hermes_types::Role::System => ("badge-system", "System"),
+                hermes_types::Role::System => ("badge-system", "Kompression"),
             };
             html.push_str("<article class=\"msg\">\n");
             html.push_str(&format!(
@@ -1614,7 +1798,7 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
             match m.role {
                 hermes_types::Role::User => {
                     if let Some(c) = m.content.as_deref() {
-                        let safe = escape_html(&maybe_redact(c.trim()));
+                        let safe = escape_html(&clean_text(c.trim()));
                         html.push_str(&format!("<div class=\"content\">{safe}</div>\n"));
                     }
                 }
@@ -1622,7 +1806,7 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
                     if opts.include_reasoning
                         && let Some(r) = m.reasoning.as_deref().filter(|s| !s.trim().is_empty())
                     {
-                        let safe_r = escape_html(&maybe_redact(r.trim()));
+                        let safe_r = escape_html(&clean_text(r.trim()));
                         html.push_str(&format!(
                             "<details><summary>Denkprozess / CoT</summary><pre>{safe_r}</pre></details>\n"
                         ));
@@ -1634,7 +1818,7 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
                             c.trim().to_string()
                         };
                         if !cleaned.is_empty() {
-                            let safe_c = escape_html(&maybe_redact(&cleaned));
+                            let safe_c = escape_html(&clean_text(&cleaned));
                             html.push_str(&format!("<div class=\"content\">{safe_c}</div>\n"));
                         }
                     }
@@ -1653,7 +1837,7 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
                         ));
                         for tc in tcs {
                             let safe_name = escape_html(&tc.function.name);
-                            let safe_args = escape_html(&maybe_redact(&tc.function.arguments));
+                            let safe_args = escape_html(&clean_text(&tc.function.arguments));
                             html.push_str(&format!("<pre>{safe_name}({safe_args})</pre>"));
                         }
                         html.push_str("</details>\n");
@@ -1681,12 +1865,19 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
                 hermes_types::Role::Tool => {
                     let tname = escape_html(m.name.as_deref().unwrap_or("tool"));
                     let safe_out =
-                        escape_html(&maybe_redact(m.content.as_deref().unwrap_or("").trim()));
+                        escape_html(&clean_text(m.content.as_deref().unwrap_or("").trim()));
                     html.push_str(&format!(
                         "<details><summary>Tool-Ergebnis: {tname}</summary><pre>{safe_out}</pre></details>\n"
                     ));
                 }
-                hermes_types::Role::System => {}
+                hermes_types::Role::System => {
+                    if let Some(c) = m.content.as_deref().filter(|s| !s.trim().is_empty()) {
+                        let safe_c = escape_html(&clean_text(c.trim()));
+                        html.push_str(&format!(
+                            "<details open><summary>Kontext-Zusammenfassung</summary><div class=\"content\">{safe_c}</div></details>\n"
+                        ));
+                    }
+                }
             }
             html.push_str("</article>\n");
         }
@@ -1745,6 +1936,17 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
         api_calls
     ));
     for (row_id, m) in &messages {
+        let is_compaction = is_exportable_compaction_summary(m);
+        if m.role == hermes_types::Role::System && !is_compaction {
+            continue;
+        }
+        if fork_divider_row_id == Some(*row_id) {
+            let fts = fork_ts_label.as_deref().unwrap_or("unbekannt");
+            let pid = parent_session_id.as_deref().unwrap_or("");
+            md.push_str(&format!(
+                "---\n\n### 🔀 Fork-Punkt · *{fts}* (ab hier neuer Verlauf, Basis: `{pid}`)\n\n---\n\n"
+            ));
+        }
         let ts = m.timestamp.format("%Y-%m-%d %H:%M:%S UTC");
         let meta = metas.get(row_id);
         match m.role {
@@ -1769,7 +1971,7 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
                     md.push_str("\n\n");
                 }
                 if let Some(c) = &m.content {
-                    md.push_str(&maybe_redact(c.trim()));
+                    md.push_str(&clean_text(c.trim()));
                     md.push_str("\n\n");
                 }
             }
@@ -1779,7 +1981,7 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
                     && let Some(r) = m.reasoning.as_deref().filter(|s| !s.trim().is_empty())
                 {
                     md.push_str("<details>\n<summary>🧠 Denkprozess / CoT</summary>\n\n");
-                    md.push_str(&esc_details(&maybe_redact(r.trim())));
+                    md.push_str(&esc_details(&clean_text(r.trim())));
                     md.push_str("\n\n</details>\n\n");
                 }
                 if let Some(c) = m.content.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -1789,7 +1991,7 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
                         c.trim().to_string()
                     };
                     if !cleaned.is_empty() {
-                        md.push_str(&maybe_redact(&cleaned));
+                        md.push_str(&clean_text(&cleaned));
                         md.push_str("\n\n");
                     }
                 }
@@ -1797,17 +1999,19 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
                     && let Some(tcs) = &m.tool_calls
                     && !tcs.is_empty()
                 {
+                    const MAX_EXPORT_TOOL_ARGS_CHARS: usize = 32_768;
                     md.push_str("**Aufgerufene Werkzeuge:**\n");
                     for tc in tcs {
                         let safe_tool = esc_inline_meta(&tc.function.name);
                         let raw_args = tc.function.arguments.trim();
-                        let red_args = maybe_redact(raw_args);
+                        let red_args = clean_text(raw_args);
+                        let red_chars = red_args.chars().count();
                         let compact: String = red_args
-                            .replace(['\r', '\n'], " ")
+                            .replace('\n', " ")
                             .chars()
                             .take(180)
                             .collect();
-                        let suffix = if red_args.chars().count() > 180 { "…" } else { "" };
+                        let suffix = if red_chars > 180 { "…" } else { "" };
                         if compact.is_empty() || compact == "{}" {
                             md.push_str(&format!("- `{}`\n", safe_tool));
                         } else {
@@ -1817,6 +2021,22 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
                                 compact.replace('`', "'"),
                                 suffix
                             ));
+                            if red_chars > 180 || red_args.contains('\n') {
+                                let bounded_args = if red_chars > MAX_EXPORT_TOOL_ARGS_CHARS {
+                                    let head: String = red_args
+                                        .chars()
+                                        .take(MAX_EXPORT_TOOL_ARGS_CHARS)
+                                        .collect();
+                                    format!("{head}\n… [gekürzt bei {MAX_EXPORT_TOOL_ARGS_CHARS} Zeichen]")
+                                } else {
+                                    red_args
+                                };
+                                let safe_body = esc_details(&bounded_args);
+                                let fence = dynamic_backtick_fence(&safe_body);
+                                md.push_str(&format!(
+                                    "\n<details>\n<summary>📋 Vollständige Tool-Argumente: {safe_tool}</summary>\n\n{fence}json\n{safe_body}\n{fence}\n\n</details>\n\n"
+                                ));
+                            }
                         }
                     }
                     md.push('\n');
@@ -1843,14 +2063,21 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
                     continue;
                 }
                 let tname = esc_inline_meta(m.name.as_deref().unwrap_or("tool"));
-                let redacted_out = esc_details(&maybe_redact(m.content.as_deref().unwrap_or("").trim()));
+                let redacted_out = esc_details(&clean_text(m.content.as_deref().unwrap_or("").trim()));
                 let fence = dynamic_backtick_fence(&redacted_out);
                 md.push_str(&format!(
                     "<details>\n<summary>🛠️ Tool-Ergebnis: {}</summary>\n\n{fence}text\n{}\n{fence}\n\n</details>\n\n",
                     tname, redacted_out
                 ));
             }
-            hermes_types::Role::System => {}
+            hermes_types::Role::System => {
+                if let Some(c) = m.content.as_deref().filter(|s| !s.trim().is_empty()) {
+                    let body = esc_details(&clean_text(c.trim()));
+                    md.push_str(&format!(
+                        "## 🗜️ Kontext-Zusammenfassung · *{ts}*\n\n<details>\n<summary>Komprimierter Verlauf (Compaction-Summary)</summary>\n\n{body}\n\n</details>\n\n"
+                    ));
+                }
+            }
         }
     }
     Ok(json!({
@@ -2020,21 +2247,42 @@ pub async fn sessions_export_save_handler(
         .unwrap_or(ext);
     let mut final_name = safe_name.clone();
     let mut target_path = dir_canon.join(&final_name);
+    let mut reused_unchanged = false;
+    let mut reused_bytes = content.len();
+    let new_normalized = strip_export_timestamp_for_dedup(content, ext);
     let mut suffix = 2u32;
     while (target_path.exists() || std::fs::symlink_metadata(&target_path).is_ok()) && suffix < 10_000 {
+        if target_path.parent() == Some(dir_canon.as_path())
+            && let Ok(mut f) = hermes_tools::file_ops::open_file_read_no_symlink(&target_path)
+        {
+            use std::io::Read;
+            let mut existing_text = String::new();
+            if f.read_to_string(&mut existing_text).is_ok()
+                && strip_export_timestamp_for_dedup(&existing_text, ext) == new_normalized
+            {
+                reused_unchanged = true;
+                reused_bytes = existing_text.len();
+                break;
+            }
+        }
         final_name = format!("{stem}-{suffix}.{file_ext}");
         target_path = dir_canon.join(&final_name);
         suffix += 1;
     }
     if target_path.parent() != Some(dir_canon.as_path())
-        || std::fs::symlink_metadata(&target_path).is_ok()
+        || (!reused_unchanged && std::fs::symlink_metadata(&target_path).is_ok())
     {
         return Json(json!({
             "ok": false,
             "error": "Export-Zielpfad verletzt Verzeichnis-Eingrenzung oder existiert bereits."
         }));
     }
-    if let Err(e) = std::fs::write(&target_path, content.as_bytes()) {
+    // Audit M-3: Bei unverändertem Inhalt bestehende Datei nicht erneut überschreiben (Zero-TOCTOU);
+    // neue Export-Dateien ausschließlich atomar mit `create_new(true)` + `O_NOFOLLOW` anlegen.
+    if !reused_unchanged
+        && let Err(e) =
+            hermes_tools::file_ops::write_file_no_symlink(&target_path, content.as_bytes(), true)
+    {
         return Json(json!({
             "ok": false,
             "error": format!("Export konnte nicht geschrieben werden ({}): {e}", target_path.display())
@@ -2048,7 +2296,8 @@ pub async fn sessions_export_save_handler(
         "filename": final_name,
         "saved_path": display_path.to_string_lossy(),
         "export_dir": export_dir.to_string_lossy(),
-        "bytes": content.len(),
+        "bytes": if reused_unchanged { reused_bytes } else { content.len() },
+        "reused_unchanged": reused_unchanged,
     }))
 }
 
@@ -2947,5 +3196,203 @@ mod tests {
         assert_eq!(strip_inline_thinking_for_export(code_sample), code_sample);
         let orphan_sample = "Versteckte Template-Überlegung\n</think>\nEigentliche Antwort.";
         assert_eq!(strip_inline_thinking_for_export(orphan_sample), "Eigentliche Antwort.");
+    }
+
+    #[tokio::test]
+    async fn v061_export_compaction_summary_collapsible_tool_args_fork_divider_clean_slug_and_dedup_save() {
+        // 1. Slug condensation + German umlaut transliteration + clean boundary trim
+        let slug_path = sanitize_export_slug(r"D:\Projects\AcmeCorp\CustomApp\acme-module Merge");
+        assert!(
+            slug_path.contains("CustomApp-acme-module"),
+            "leading drive path should condense to last 2 segments: {slug_path}"
+        );
+        assert!(!slug_path.starts_with("D_"), "drive letter noise should be removed: {slug_path}");
+        let slug_umlaut = sanitize_export_slug("Bitte für vollständigen Audit — Test");
+        assert!(
+            slug_umlaut.contains("fuer-vollstaendigen-Audit"),
+            "umlauts should transliterate cleanly: {slug_umlaut}"
+        );
+        assert!(
+            !slug_umlaut.ends_with('-') && !slug_umlaut.ends_with('_'),
+            "slug must not end with dash/underscore: {slug_umlaut}"
+        );
+
+        // 2. Parent + Fork session with compaction summary, deactivated row, CRLF, and long tool args
+        let tmp = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(StateDb::open_in_memory().unwrap());
+        db.set_config("sessions.export_dir", &tmp.path().to_string_lossy()).unwrap();
+        db.create_session("parent_v061", "desktop", Some("qwen4")).unwrap();
+        db.update_session_title("parent_v061", "Acme Prüfung").unwrap();
+        let earlier = chrono::Utc::now() - chrono::Duration::seconds(30);
+        let r_deleted = db
+            .append_message(
+                "parent_v061",
+                &hermes_types::Message {
+                    id: "u_del".into(),
+                    role: hermes_types::Role::User,
+                    content: Some("SECRET_USER_DELETED_NEVER_LEAK".into()),
+                    reasoning: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                    attachments: None,
+                    timestamp: earlier,
+                },
+            )
+            .unwrap();
+        db.deactivate_messages("parent_v061", &[r_deleted]).unwrap();
+        db.append_message(
+            "parent_v061",
+            &hermes_types::Message {
+                id: "sys_comp".into(),
+                role: hermes_types::Role::System,
+                content: Some("[CONTEXT-COMPACTION]\r\nWichtige Zusammenfassung Zeile 1\r\nZeile 2".into()),
+                reasoning: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                attachments: None,
+                timestamp: earlier + chrono::Duration::seconds(1),
+            },
+        )
+        .unwrap();
+        let long_arg = serde_json::json!({ "path": "C:/demo/a.cs", "patch": "X".repeat(260) }).to_string();
+        db.append_message(
+            "parent_v061",
+            &hermes_types::Message {
+                id: "a_pre".into(),
+                role: hermes_types::Role::Assistant,
+                content: Some("Vor Fork\r\nZeile 2".into()),
+                reasoning: None,
+                tool_calls: Some(vec![hermes_types::ToolCall {
+                    id: "tc_1".into(),
+                    call_type: "function".into(),
+                    function: hermes_types::FunctionCall {
+                        name: "patch".into(),
+                        arguments: long_arg,
+                    },
+                }]),
+                tool_call_id: None,
+                name: None,
+                attachments: None,
+                timestamp: earlier + chrono::Duration::seconds(2),
+            },
+        )
+        .unwrap();
+
+        let fork_id = "fork_v061_abc123".to_string();
+        db.fork_session_with_options(
+            "parent_v061",
+            &fork_id,
+            None,
+            Some("Acme Prüfung Fork"),
+            None,
+        )
+        .unwrap();
+        db.append_message(
+            &fork_id,
+            &hermes_types::Message {
+                id: "u_post".into(),
+                role: hermes_types::Role::User,
+                content: Some("Nach dem Fork weiter".into()),
+                reasoning: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                attachments: None,
+                timestamp: chrono::Utc::now() + chrono::Duration::seconds(2),
+            },
+        )
+        .unwrap();
+
+        let md_val = build_session_export_filtered(
+            &db,
+            &fork_id,
+            &SessionExportOptions {
+                format: "md".into(),
+                include_tools: true,
+                include_reasoning: false,
+                redact: true,
+            },
+            None,
+        )
+        .unwrap();
+        let md = md_val["content"].as_str().unwrap();
+        assert!(md.contains("Wichtige Zusammenfassung Zeile 1"), "compaction summary must render in MD: {md}");
+        assert!(!md.contains("SECRET_USER_DELETED_NEVER_LEAK"), "deactivated row must never leak");
+        assert!(!md.contains('\r'), "CRLF/CR must be normalized in MD export");
+        assert!(md.contains("Vollständige Tool-Argumente: patch"), "long tool args must emit collapsible details: {md}");
+        assert!(md.contains("Fork-Punkt"), "forked session must render Fork-Punkt divider: {md}");
+        let fname = md_val["filename"].as_str().unwrap();
+        let sid6 = short_session_export_tag(&fork_id);
+        assert!(fname.contains(&format!("-{sid6}.md")), "filename should contain 6-char session tag: {fname}");
+
+        for fmt in ["html", "txt", "rtf"] {
+            let v = build_session_export_filtered(
+                &db,
+                &fork_id,
+                &SessionExportOptions {
+                    format: fmt.into(),
+                    include_tools: true,
+                    include_reasoning: false,
+                    redact: true,
+                },
+                None,
+            )
+            .unwrap();
+            let body = v["content"].as_str().unwrap();
+            assert!(body.contains("Wichtige Zusammenfassung"), "compaction summary missing in {fmt}");
+            assert!(body.contains("Fork-Punkt"), "Fork-Punkt divider missing in {fmt}");
+            assert!(!body.contains("SECRET_USER_DELETED_NEVER_LEAK"), "deactivated row leaked in {fmt}");
+        }
+
+        // 3. Duplicate-save suppression reuses unchanged file in place and increments `-2` when content changes
+        let agent = std::sync::Arc::new(hermes_agent::AgentLoop::new(std::sync::Arc::clone(&db)));
+        let remote = std::sync::Arc::new(crate::RemoteSessionManager::new());
+        let state = AppState::new(agent, db.clone(), remote, 0);
+
+        let Json(save1) = sessions_export_save_handler(
+            State(state.clone()),
+            Path(fork_id.clone()),
+            Query(SessionExportQuery { format: Some("md".into()), ..Default::default() }),
+        )
+        .await;
+        assert_eq!(save1["ok"], true, "{save1}");
+        assert_eq!(save1["reused_unchanged"], false, "{save1}");
+
+        let Json(save2) = sessions_export_save_handler(
+            State(state.clone()),
+            Path(fork_id.clone()),
+            Query(SessionExportQuery { format: Some("md".into()), ..Default::default() }),
+        )
+        .await;
+        assert_eq!(save2["ok"], true, "{save2}");
+        assert_eq!(save2["reused_unchanged"], true, "{save2}");
+        assert_eq!(save2["filename"], save1["filename"], "unchanged export must reuse same file");
+
+        db.append_message(
+            &fork_id,
+            &hermes_types::Message {
+                id: "u_post_2".into(),
+                role: hermes_types::Role::User,
+                content: Some("Neue Nachricht erzeugt neue Datei".into()),
+                reasoning: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                attachments: None,
+                timestamp: chrono::Utc::now() + chrono::Duration::seconds(3),
+            },
+        )
+        .unwrap();
+        let Json(save3) = sessions_export_save_handler(
+            State(state),
+            Path(fork_id),
+            Query(SessionExportQuery { format: Some("md".into()), ..Default::default() }),
+        )
+        .await;
+        assert_eq!(save3["ok"], true, "{save3}");
+        assert_eq!(save3["reused_unchanged"], false, "{save3}");
+        assert_ne!(save3["filename"], save1["filename"], "changed content must create new -2 file");
     }
 }

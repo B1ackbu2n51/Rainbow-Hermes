@@ -12,7 +12,7 @@ impl AgentLoop {
                 "function": {
                     "name": "terminal_exec",
                     "description": if cfg!(target_os = "windows") {
-                        "Führt `cmd` bereits direkt in Windows PowerShell (UTF-8) aus (kein äußeres `powershell -Command \"...\"` nötig), um Systeminformationen abzufragen, Dateien zu zählen oder Tests zu starten. Mit background=true startet der Befehl im Hintergrund (liefert Job-ID statt Ausgabe)."
+                        "Führt `cmd` im Host-/OS-Modus direkt in Windows PowerShell 5.1 (UTF-8) aus (KEIN äußeres `powershell -Command`, KEIN `&&`/`||`, KEIN `/dev/null`, KEIN `head`/`df`/`find`, KEIN `/workspace` — nutze `;`, `$null`, `Select-Object -First`; bei aktivem Docker-/WSL-Sandbox-Backend siehe Laufzeit-Block im System-Prompt). Bevorzuge für reines Datei-Lesen/Suchen immer `fs_read`/`fs_list`/`search_files` (spart Live-PC-Freigaben!). Mit background=true startet der Befehl im Hintergrund."
                     } else {
                         "Führt `cmd` direkt in `bash -c` (UTF-8) auf diesem Unix/Linux-System aus, um Systeminformationen abzufragen, Dateien zu zählen oder Tests zu starten. Mit background=true startet der Befehl im Hintergrund (liefert Job-ID statt Ausgabe)."
                     },
@@ -22,7 +22,7 @@ impl AgentLoop {
                             "cmd": {
                                 "type": "string",
                                 "description": if cfg!(target_os = "windows") {
-                                    "Der direkt auszuführende PowerShell-Befehl ohne äußeren powershell-Wrapper (z. B. '(Get-ChildItem -Path G:\\med -File).Count' oder 'dir G:\\med')"
+                                    "Der direkt auszuführende PowerShell-5.1-Befehl (im Host-Modus: z. B. '(Get-ChildItem -Path D:\\proj -File).Count', KEIN &&/||/head/df) bzw. POSIX-Befehl bei aktivem Docker/WSL-Sandbox-Backend"
                                 } else {
                                     "Der direkt auszuführende Bash-Befehl (z. B. 'ls -la' oder 'find . -maxdepth 2 -type f | wc -l')"
                                 }
@@ -88,7 +88,7 @@ impl AgentLoop {
                 "type": "function",
                 "function": {
                     "name": "fs_read",
-                    "description": "Liest den Textinhalt einer lokalen Datei. Optional paginiert mit offset (1-basierte Startzeile) und limit (max. Zeilen, Standard 2000).",
+                    "description": "Liest den Textinhalt einer lokalen Datei und liefert immer 1-basierte Zeilennummern (N|...). Standard ohne limit: 400 Zeilen (mit explizitem limit bis 2000 Zeilen). Für sehr große/generierte Dateien erst search_files nutzen.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -102,7 +102,7 @@ impl AgentLoop {
                             },
                             "limit": {
                                 "type": "integer",
-                                "description": "Maximale Anzahl Zeilen (Standard: 2000)"
+                                "description": "Maximale Anzahl Zeilen (Standard ohne Angabe: 400; explizit bis 2000)"
                             }
                         },
                         "required": ["path"]
@@ -169,6 +169,11 @@ impl AgentLoop {
                             "file_glob": {
                                 "type": "string",
                                 "description": "Optional: nur Dateien mit passendem Namen durchsuchen (z. B. '*.py'), nur bei target=content"
+                            },
+                            "exclude": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Optionale Ausschluss-Globs für Ordner/Dateien (z. B. ['Deploy/**', '_backup_*', '*.min.js'])"
                             },
                             "limit": {
                                 "type": "integer",
@@ -604,18 +609,20 @@ impl AgentLoop {
                 "type": "function",
                 "function": {
                     "name": "delegate_task",
-                    "description": "Delegiert eine unabhängige Teilaufgabe an einen Hintergrund-Subagenten (eigene Agent-Instanz + eigene Session). Optional wait=true bei spawn oder action=wait wartet direkt auf das Ergebnis; ohne wait läuft der Subagent asynchron und ein Follow-up-Turn liefert das Ergebnis nach Turn-Ende automatisch. Liste mit action=list, Abbruch mit action=stop.",
+                    "description": "Delegiert eine unabhängige Teilaufgabe an einen isolierten Subagenten (eigene Agent-Instanz + eigene Session). WICHTIG: Subagenten SERIELL nacheinander ausführen (am besten direkt mit wait=true oder erst nach Abschluss des vorherigen starten — Standardlimit ist 1 aktiver Subagent zum Schutz des lokalen GPU-KV-Caches, NICHT mehrere parallel spawnen!). Für lange Subagent-Berichte (>16k Zeichen) nutze action='result' mit offset/limit. Aktionen: spawn, status, wait, result, list, stop.",
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "action": {"type": "string", "description": "spawn (Default) | status | wait | list | stop"},
+                            "action": {"type": "string", "description": "spawn (Default) | status | wait | result | list | stop"},
                             "goal": {"type": "string", "description": "Selbstständige, vollständige Aufgabenbeschreibung für den Subagenten (Pflicht bei spawn)."},
                             "context": {"type": "string", "description": "Hintergrund, den der Subagent braucht: Pfade, Fehlermeldungen, Constraints, erwartetes Ausgabeformat."},
                             "role": {"type": "string", "description": "Optionale Aufgaben-Rolle aus der Subagenten-Matrix (z. B. 'lesen', 'analyse', 'coding', 'review')."},
                             "profile": {"type": "string", "description": "Optionales Ziel-Profil für diesen Subagenten (überschreibt Matrix-Zuordnung; z. B. 'default' oder ein angelegtes Profil)."},
-                            "id": {"type": "string", "description": "Delegation-ID (für status/wait/stop)."},
-                            "wait": {"type": "boolean", "description": "Optional bei spawn: wartet synchron bis zu wait_seconds auf das Subagent-Ergebnis."},
-                            "wait_seconds": {"type": "integer", "description": "Wartezeit in Sekunden für action=wait oder spawn mit wait=true (1-300, Default 60)."}
+                            "id": {"type": "string", "description": "Delegation-ID (für status/wait/result/stop)."},
+                            "wait": {"type": "boolean", "description": "Empfohlen bei spawn (seriell): wartet synchron bis zu wait_seconds auf das Subagent-Ergebnis."},
+                            "wait_seconds": {"type": "integer", "description": "Wartezeit in Sekunden für action=wait oder spawn mit wait=true (1-300, Default 60)."},
+                            "offset": {"type": "integer", "description": "Zeichen-Offset für action=result (Standard: 0)."},
+                            "limit": {"type": "integer", "description": "Max. Zeichen für action=result (1-32000, Standard: 16000)."}
                         }
                     }
                 }
@@ -781,6 +788,10 @@ impl AgentLoop {
                                 "type": "string",
                                 "enum": ["auto", "project", "shared", "sandbox"],
                                 "description": "Zielbereich: auto (Standard: Projektordner wenn schreibbar, sonst RW /shared, sonst /sandbox)."
+                            },
+                            "target_dir": {
+                                "type": "string",
+                                "description": "Optionaler expliziter schreibbarer Ziel-Projektordner (z. B. Kunden-Repo), wenn der aktive Standard-Workspace davon abweicht."
                             }
                         },
                         "required": ["title", "content"]
@@ -791,7 +802,7 @@ impl AgentLoop {
                 "type": "function",
                 "function": {
                     "name": "folder_memory",
-                    "description": "Verwaltet das ordner-/projektspezifische Gedächtnis (`FOLDER_MEMORY.md`) für Detailwissen, das zu spezifisch für das globale `MEMORY.md` ist, aber beim Wiedereinstieg in einer neuen Session entscheidend hilft (Architektur, Dateipfade, Build-/Test-Besonderheiten, gelöste Bugs, aktueller Stand). Aktionen: `read` (liest Projekt + /shared + /sandbox), `upsert` (aktualisiert/erstellt benannten Abschnitt), `append` (hängt Eintrag an Abschnitt an), `list` (listet vorhandene FOLDER_MEMORY.md-Orte).",
+                    "description": "Verwaltet das ordner-/projektspezifische Gedächtnis (`FOLDER_MEMORY.md`) für ALLE repo-/kundenspezifischen Details (Architektur, Dateipfade, Klassen, Build-/Test-Eigenheiten, gelöste Bugs, aktueller Stand — diese gehören NICHT ins globale `MEMORY.md`!). Stil: knapp, faktenbasiert, Telegramm-Stichpunkte (<= 300 Zeichen/Punkt). Aktionen: `read`, `upsert`, `append`, `list`.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -806,12 +817,16 @@ impl AgentLoop {
                             },
                             "content": {
                                 "type": "string",
-                                "description": "Markdown-Inhalt für `upsert` oder `append` (prägnant, faktenbasiert, direkt nutzbar für den Wiedereinstieg)."
+                                "description": "Knapper Telegramm-Inhalt für `upsert` oder `append` (prägnant, verifizierte Fakten, keine Prosa)."
                             },
                             "scope": {
                                 "type": "string",
                                 "enum": ["auto", "project", "shared", "sandbox"],
                                 "description": "Zielbereich zum Schreiben: auto (Standard: Projektordner wenn schreibbar, sonst RW /shared, sonst /sandbox)."
+                            },
+                            "target_dir": {
+                                "type": "string",
+                                "description": "Optionaler expliziter schreibbarer Ziel-Projektordner (z. B. Kunden-Repo), wenn der aktive Standard-Workspace davon abweicht."
                             }
                         },
                         "required": ["action"]

@@ -1171,7 +1171,18 @@ fn tokenize_for_skill_match(text: &str) -> std::collections::HashSet<String> {
         alnum_buf.push(c);
     }
 
-    for raw_seg in [text, alnum_buf.as_str(), camel_buf.as_str()] {
+    // v0.6.1: Bindestrich-Komposita vor dem Split normalisieren (`e-invoice` -> `einvoice`,
+    // `e-rechnung` -> `erechnung`, `tl-15`/`tl-16` -> `tl15`/`tl16`).
+    let pre_norm = text
+        .to_ascii_lowercase()
+        .replace("e-invoice", "einvoice")
+        .replace("e-rechnung", "erechnung")
+        .replace("tl-15", "tl15")
+        .replace("tl-16", "tl16")
+        .replace("tl-13", "tl13")
+        .replace("tl-14", "tl14");
+
+    for raw_seg in [text, pre_norm.as_str(), alnum_buf.as_str(), camel_buf.as_str()] {
         for piece in raw_seg.split(|c: char| !c.is_alphanumeric()) {
             let t = piece.trim().to_ascii_lowercase();
             if t.len() < 2 || is_skill_stopword(&t) {
@@ -1184,9 +1195,19 @@ fn tokenize_for_skill_match(text: &str) -> std::collections::HashSet<String> {
                 if t == "tl13" {
                     out.insert("timeline".to_string());
                 }
+            } else if t == "v14" || t == "tl14" {
+                out.insert("14".to_string());
+                if t == "tl14" {
+                    out.insert("timeline".to_string());
+                }
             } else if t == "v15" || t == "tl15" {
                 out.insert("15".to_string());
                 if t == "tl15" {
+                    out.insert("timeline".to_string());
+                }
+            } else if t == "v16" || t == "tl16" {
+                out.insert("16".to_string());
+                if t == "tl16" {
                     out.insert("timeline".to_string());
                 }
             } else if t.starts_with("anpassung") || t.contains("customiz") || t == "tlcustom" {
@@ -1196,7 +1217,12 @@ fn tokenize_for_skill_match(text: &str) -> std::collections::HashSet<String> {
                 if t == "tlcustom" {
                     out.insert("timeline".to_string());
                 }
-            } else if t.contains("rechnung") || t == "zugferd" || t == "xrechnung" || t == "einvoice" {
+            } else if t.contains("rechnung")
+                || t == "zugferd"
+                || t == "xrechnung"
+                || t == "einvoice"
+                || t == "invoice"
+            {
                 out.insert("einvoice".to_string());
                 out.insert("zugferd".to_string());
             } else if t == "maske" || t == "masken" || t == "fenster" || t == "xaml" || t.starts_with("wnd") {
@@ -1216,11 +1242,18 @@ fn tokenize_for_skill_match(text: &str) -> std::collections::HashSet<String> {
     out
 }
 
-/// Ermittelt aus den aktuellen `api_messages`, welche Skills in dieser Session bereits per
-/// `skill_view` oder `[AUTO-SKILL-PRELOAD: ...]` in den aktiven Kontext geladen wurden.
+/// Ermittelt aus dem jüngsten Kontext-Fenster (letzte 10 `api_messages`), welche Skills bereits
+/// ungekürzt per `skill_view` oder `[AUTO-SKILL-PRELOAD: ...]` geladen wurden.
+/// Ältere oder gekürzte Preloads unterdrücken kein erneutes Vorladen bei expliziter Nennung mehr!
 pub fn collect_already_loaded_skills(api_messages: &[serde_json::Value]) -> std::collections::HashSet<String> {
     let mut loaded = std::collections::HashSet::new();
-    for msg in api_messages {
+    let window_start = api_messages.len().saturating_sub(10);
+    let recent = &api_messages[window_start..];
+
+    // Map tool_call_id -> skill_name aus Assistant-`skill_view`-Calls im jüngsten Fenster;
+    // nur als geladen markieren, wenn auch ein passendes erfolgreiches `role=="tool"`-Ergebnis vorliegt.
+    let mut sv_call_names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for msg in recent {
         if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
             for tc in tcs {
                 let fn_name = tc
@@ -1238,9 +1271,25 @@ pub fn collect_already_loaded_skills(api_messages: &[serde_json::Value]) -> std:
                 {
                     let clean = name.trim().to_ascii_lowercase();
                     if !clean.is_empty() {
-                        loaded.insert(clean);
+                        if let Some(cid) = tc.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                            sv_call_names.insert(cid.to_string(), clean);
+                        } else {
+                            loaded.insert(clean);
+                        }
                     }
                 }
+            }
+        }
+        if msg.get("role").and_then(|r| r.as_str()) == Some("tool")
+            && let Some(cid) = msg.get("tool_call_id").and_then(|v| v.as_str())
+            && let Some(skill_name) = sv_call_names.get(cid)
+        {
+            let content = msg.get("content").and_then(|c| c.as_str()).unwrap_or("");
+            if !content.is_empty()
+                && !content.starts_with("Fehler:")
+                && !content.contains("\"interrupted\":true")
+            {
+                loaded.insert(skill_name.clone());
             }
         }
         let scan_text = |s: &str, set: &mut std::collections::HashSet<String>| {
@@ -1249,7 +1298,13 @@ pub fn collect_already_loaded_skills(api_messages: &[serde_json::Value]) -> std:
                 let after = &rest[pos + "[AUTO-SKILL-PRELOAD:".len()..];
                 if let Some(end) = after.find(']') {
                     let name = after[..end].trim().to_ascii_lowercase();
-                    if !name.is_empty() {
+                    let body_after = &after[end + 1..];
+                    let next_block = body_after
+                        .find("[AUTO-SKILL-PRELOAD:")
+                        .unwrap_or(body_after.len());
+                    let segment = &body_after[..next_block];
+                    let was_truncated = segment.contains("… [gekürzt — vollständige Anleitung");
+                    if !name.is_empty() && !was_truncated {
                         set.insert(name);
                     }
                     rest = &after[end + 1..];
@@ -1285,45 +1340,69 @@ pub fn select_and_preload_skills_for_turn(
     }
 
     let prompt_lower = user_prompt.to_ascii_lowercase();
-    let combined_query = match workspace_cwd.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(cwd) => format!("{user_prompt} {cwd}"),
-        None => user_prompt.to_string(),
-    };
-    let query_tokens = tokenize_for_skill_match(&combined_query);
-    if query_tokens.is_empty() {
+    let prompt_tokens = tokenize_for_skill_match(user_prompt);
+    if prompt_tokens.is_empty() {
         return SkillPreloadPlan::default();
     }
+    let cwd_trimmed = workspace_cwd.map(str::trim).filter(|s| !s.is_empty());
+    let cwd_tokens = cwd_trimmed
+        .map(tokenize_for_skill_match)
+        .unwrap_or_default();
+    let mut query_tokens = prompt_tokens.clone();
+    // Versionserkennung darf Prompt + CWD nutzen (z. B. `TLCustom16`), aber generische CWD-Tokens
+    // treiben keinen isolierten Preload ohne Prompt-Anker.
+    let mut version_tokens = prompt_tokens.clone();
+    version_tokens.extend(cwd_tokens.iter().cloned());
 
-    let mentions_v12_7 = query_tokens.contains("v12")
+    let mentions_v12_7 = version_tokens.contains("v12")
         || prompt_lower.contains("12.7")
         || prompt_lower.contains("v12-7")
         || prompt_lower.contains("12-7")
-        || (query_tokens.contains("timeline") && query_tokens.contains("12"));
-    let mentions_v13 = query_tokens.contains("v13")
+        || (version_tokens.contains("timeline") && version_tokens.contains("12"));
+    let mentions_v13 = version_tokens.contains("v13")
         || prompt_lower.contains("13.0")
-        || (query_tokens.contains("timeline") && query_tokens.contains("13"));
-    let mentions_v14 = query_tokens.contains("v14")
+        || (version_tokens.contains("timeline") && version_tokens.contains("13"));
+    let mentions_v14 = version_tokens.contains("v14")
         || prompt_lower.contains("14.0")
-        || (query_tokens.contains("timeline") && query_tokens.contains("14"));
-    let mentions_v15 = query_tokens.contains("v15")
+        || (version_tokens.contains("timeline") && version_tokens.contains("14"));
+    let mentions_v15 = version_tokens.contains("v15")
         || prompt_lower.contains("15.0")
-        || (query_tokens.contains("timeline") && query_tokens.contains("15"));
-    let mentions_v16 = query_tokens.contains("v16")
+        || (version_tokens.contains("timeline") && version_tokens.contains("15"));
+    let mentions_v16 = version_tokens.contains("v16")
         || prompt_lower.contains("16.0")
         || prompt_lower.contains("v16-net4")
         || prompt_lower.contains("16-net4")
-        || (query_tokens.contains("timeline") && query_tokens.contains("16"));
-    let mentions_e4 = query_tokens.contains("e4")
+        || (version_tokens.contains("timeline") && version_tokens.contains("16"));
+    let mentions_e4 = version_tokens.contains("e4")
         || prompt_lower.contains("timeline e4")
         || prompt_lower.contains("timeline-e4");
     let any_tl_version_mentioned =
         mentions_v12_7 || mentions_v13 || mentions_v14 || mentions_v15 || mentions_v16 || mentions_e4;
+    let has_graphify_out = cwd_trimmed.is_some_and(|c| std::path::Path::new(c).join("graphify-out").exists());
 
-    let mut scored: Vec<SkillPreloadMatch> = Vec::new();
+    // Wenn ein Skill-Prompt-Token aus `prompt_tokens` bereits domain-spezifisch passt, darf
+    // `query_tokens` zur Score-Verfeinerung (z. B. `timeline` aus CWD `TLCustom`) leicht helfen.
+    let mut scored: Vec<(SkillPreloadMatch, bool /* exact_name_hit */)> = Vec::new();
     for (name, desc_opt, path_opt) in active_skills {
         let name_lower = name.trim().to_ascii_lowercase();
-        if name_lower.is_empty() || already_loaded.contains(&name_lower) {
+        if name_lower.is_empty() {
             continue;
+        }
+        // 1. Direkter exakter Skill-Name oder `/skill-name` im Prompt
+        let exact_name_hit = prompt_lower.contains(&format!("/{name_lower}"))
+            || prompt_lower.contains(&name_lower);
+        if already_loaded.contains(&name_lower) && !exact_name_hit {
+            continue;
+        }
+        // v0.6.1: `struktur-analyse` nur vorladen, wenn explizit danach gefragt ODER `graphify-out/` existiert.
+        if name_lower == "struktur-analyse" && !exact_name_hit {
+            let explicit_struct_req = prompt_lower.contains("strukturanalyse")
+                || prompt_lower.contains("strukturbericht")
+                || prompt_lower.contains("projektstruktur")
+                || prompt_lower.contains("graphify");
+            if !explicit_struct_req && !has_graphify_out {
+                continue;
+            }
         }
         let Some(md_path) = path_opt.as_ref().filter(|p| p.is_file()) else {
             continue;
@@ -1344,10 +1423,6 @@ pub fn select_and_preload_skills_for_turn(
                 matched_terms.push(t.to_string());
             }
         };
-
-        // 1. Direkter exakter Skill-Name oder `/skill-name` im Prompt
-        let exact_name_hit = prompt_lower.contains(&format!("/{name_lower}"))
-            || prompt_lower.contains(&name_lower);
 
         // 2. Versions-Schutz ZUERST auswerten (Audit H-2): TimeLine V12.7 / V13 / V14 / V15 / V16-net4 / E4
         //    dürfen niemals über Fuzzy-Matching kreuzweise gemischt werden!
@@ -1406,13 +1481,14 @@ pub fn select_and_preload_skills_for_turn(
 
         let extract_digits = |s: &str| -> String { s.chars().filter(|c| c.is_ascii_digit()).collect() };
         let name_digits = extract_digits(&name_lower);
+        let mut fuzzy_slug_hit = false;
         if exact_name_hit {
             score += 100;
             push_term(&name_lower);
         } else if !version_mismatch && name_lower.len() >= 10 {
             // v0.6.0 Fuzzy-Tippfehler-Toleranz (z. B. `timeline-15-e-inovice-merge` → `timeline-15-e-invoice-merge`),
             // aber Ziffernfolgen (Versionsnummern wie 13/14/15) MÜSSEN exakt übereinstimmen!
-            let fuzzy_slug_hit = prompt_lower
+            fuzzy_slug_hit = prompt_lower
                 .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
                 .any(|cand| {
                     let c_clean = cand.trim_matches(['-', '_']);
@@ -1427,7 +1503,7 @@ pub fn select_and_preload_skills_for_turn(
             }
         }
 
-        // 3. Token-Treffer im Skill-Namen (exakt + Damerau-Levenshtein Distanz 1 für Tokens >= 5 Zeichen ohne Ziffern-Drift)
+        // 3. Token-Treffer im Skill-Namen (nur gegen Prompt-Tokens als Hauptanker)
         let name_tokens: Vec<String> = name_lower
             .split(|c: char| !c.is_alphanumeric())
             .filter(|s| s.len() >= 2 && !is_skill_stopword(s))
@@ -1458,10 +1534,12 @@ pub fn select_and_preload_skills_for_turn(
         }
 
         // 4. Treffer auf YAML-Tags, Gruppe & Typ (`kind`)
+        let mut tag_hits = 0usize;
         for tag in &meta.tags {
             let tag_tokens = tokenize_for_skill_match(tag);
             if !tag_tokens.is_empty() && tag_tokens.iter().any(|tt| query_tokens.contains(tt)) {
                 score += 15;
+                tag_hits += 1;
                 push_term(&tag.to_ascii_lowercase());
             }
         }
@@ -1480,16 +1558,28 @@ pub fn select_and_preload_skills_for_turn(
             push_term(knd);
         }
 
-        // 5. Treffer auf YAML-Beschreibung (inkl. Trigger-Klauseln wie `Aufruf bei ...`)
+        // Kleiner CWD-Tie-Breaker (+4 max), NUR wenn im Prompt bereits ein Name-/Tag-Anker traf
+        if (exact_name_hit || fuzzy_slug_hit || name_hits >= 1 || tag_hits >= 1)
+            && !cwd_tokens.is_empty()
+            && name_tokens.iter().any(|nt| cwd_tokens.contains(nt))
+        {
+            score += 4;
+        }
+
+        // 5. Treffer auf YAML-Beschreibung (v0.6.1: Beschreibung allein ohne Name-/Tag-Anker darf
+        //    niemals über die Preload-Schwelle 22 springen — verhindert Fehlalarme wie `struktur-analyse`
+        //    auf generische Sätze wie "Erstelle mir einen Plan…").
+        let has_strong_anchor = exact_name_hit || fuzzy_slug_hit || name_hits >= 1 || tag_hits >= 2;
         let desc_text = meta.description.as_deref().or(desc_opt.as_deref()).unwrap_or("");
         if !desc_text.is_empty() {
             let desc_tokens = tokenize_for_skill_match(desc_text);
+            let desc_cap = if has_strong_anchor { 30 } else { 12 };
             let mut desc_bonus = 0i32;
             for dt in desc_tokens {
                 if dt.len() >= 4 && query_tokens.contains(&dt) {
                     desc_bonus += 6;
                     push_term(&dt);
-                    if desc_bonus >= 30 {
+                    if desc_bonus >= desc_cap {
                         break;
                     }
                 }
@@ -1497,33 +1587,44 @@ pub fn select_and_preload_skills_for_turn(
             score += desc_bonus;
         }
 
-        // Mindest-Schwelle gegen Fehlalarme bei generischen Chats ("Hallo", "Wie spät?")
-        if score >= 22 {
-            scored.push(SkillPreloadMatch {
-                name: name.clone(),
-                path: md_path.clone(),
-                score,
-                matched_terms,
-            });
+        // Mindest-Schwelle + starker Anker gegen Fehlalarme bei generischen Chats
+        if has_strong_anchor && score >= 22 {
+            scored.push((
+                SkillPreloadMatch {
+                    name: name.clone(),
+                    path: md_path.clone(),
+                    score,
+                    matched_terms,
+                },
+                exact_name_hit,
+            ));
         }
     }
+    let _ = &mut query_tokens;
 
     if scored.is_empty() {
         return SkillPreloadPlan::default();
     }
 
-    scored.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.name.cmp(&b.name)));
+    scored.sort_by(|a, b| b.0.score.cmp(&a.0.score).then_with(|| a.0.name.cmp(&b.0.name)));
 
-    const MAX_CHARS_PER_SKILL: usize = 5500;
-    let max_total_chars: usize = max_preload.saturating_mul(4800).clamp(9500, 32000);
+    const MAX_CHARS_PER_SKILL: usize = 8_000;
+    const MAX_CHARS_EXACT_SKILL: usize = 20_000;
+    let has_exact_hit = scored.iter().any(|(_, exact)| *exact);
+    let base_total = max_preload.saturating_mul(6000).clamp(12_000, 32_000);
+    let max_total_chars: usize = if has_exact_hit {
+        base_total.max(22_000)
+    } else {
+        base_total
+    };
 
     let mut plan = SkillPreloadPlan::default();
     let mut used_chars = 0usize;
-    let mut preloaded_lower: std::collections::HashSet<String> = already_loaded.clone();
+    let mut preloaded_lower: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut root_preloads = 0usize;
-    for candidate in scored {
+    for (candidate, is_exact) in scored {
         let cand_lower = candidate.name.to_ascii_lowercase();
-        if preloaded_lower.contains(&cand_lower) {
+        if preloaded_lower.contains(&cand_lower) || (already_loaded.contains(&cand_lower) && !is_exact) {
             continue;
         }
         if root_preloads < max_preload
@@ -1531,7 +1632,12 @@ pub fn select_and_preload_skills_for_turn(
             && let Ok(raw) = std::fs::read_to_string(&candidate.path)
         {
             let remaining = max_total_chars.saturating_sub(used_chars);
-            let budget = remaining.min(MAX_CHARS_PER_SKILL);
+            let per_skill_cap = if is_exact {
+                MAX_CHARS_EXACT_SKILL
+            } else {
+                MAX_CHARS_PER_SKILL
+            };
+            let budget = remaining.min(per_skill_cap);
             if budget >= 400 {
                 let trimmed = raw.trim();
                 let char_count = trimmed.chars().count();

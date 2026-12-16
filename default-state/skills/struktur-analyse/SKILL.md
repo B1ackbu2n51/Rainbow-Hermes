@@ -1,6 +1,7 @@
 ---
 name: struktur-analyse
-description: "Erzeugt aus einem graphify-Knowledge-Graph eine vollständige, maschinenlesbare Strukturanalyse eines Code-Projekts: Hauptreport (Strukturanalyse.md), Teilberichte pro Bereich, Fork-/Vererbungsbericht und CSV-Gesamtkataloge (Klassen, Funktionen, Vererbung, Kanten). Aufruf bei Anfragen wie 'Strukturanalyse für <Pfad>', 'Projektstruktur analysieren', 'Strukturbericht aus dem Graph erstellen'."
+tags: [graphify, strukturanalyse, strukturbericht, knowledge-graph]
+description: "Erzeugt aus einem bestehenden graphify-Knowledge-Graph (graphify-out/graph.json) eine maschinenlesbare Strukturanalyse (Strukturanalyse.md, Teilberichte, Fork-/Vererbungsbericht, CSV-Kataloge). NUR verwenden, wenn graphify-out/graph.json existiert oder ausdrücklich eine Strukturanalyse/Projektstruktur aus dem Graph angefragt wird (NICHT für allgemeine Code-Audits oder Änderungspläne!)."
 ---
 
 # /struktur-analyse

@@ -1029,7 +1029,13 @@ async fn execute_tool_guarded_inner(
                             .as_str(),
                         "read" | "list" | "get"
                     );
-                if is_mutating_fm {
+                // Audit H-3: Explizites `target_dir` überschreibt `scope` und zielt auf einen
+                // Host-Ordner — darf daher NIEMALS über die isolierte Sandbox-Zone auto-freigegeben werden.
+                let has_explicit_target_dir = args["target_dir"]
+                    .as_str()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+                if is_mutating_fm && !has_explicit_target_dir {
                     let req_scope = args["scope"].as_str().unwrap_or("auto");
                     matches!(
                         resolve_markdown_doc_write_root(&eff_guardrails_owned, req_scope),
@@ -1161,7 +1167,7 @@ async fn execute_tool_guarded_inner(
             && !live_lease_host_open
             && approval::python_code_mutating_or_exec_kind(code) == Some("subprocess")
         {
-            let msg = "Fehler: Fail-Closed (RH-001/RH-007): `execute_code` darf im Strict-Profil unter Windows ohne Live-PC-Lease keine externen Systemprozesse (`subprocess`/`os.system`) starten (nutze `terminal_exec` in der Container-/bwrap-Sandbox oder frage zuerst den Nutzer nach einem Live-PC-Lease).".to_string();
+            let msg = "Fehler: Fail-Closed (RH-001/RH-007): `execute_code` darf im Strict-Profil unter Windows ohne Live-PC-Lease keine externen Systemprozesse (`subprocess`/`os.system`) starten (nutze native Dateitools `fs_read`/`fs_list`/`search_files`/`patch`, reinen Python-Code ohne `subprocess`, `terminal_exec` bei aktivem `wsl_bwrap`/`docker` oder frage den Nutzer nach einem Live-PC-Lease).".to_string();
             audit_guardrail_block(db, session_id, name, "dangerous", &msg);
             return (name.to_string(), msg);
         }
@@ -2118,6 +2124,26 @@ async fn execute_tool_guarded_inner(
                     );
                 };
                 if !hermes_tools::PROCESS_REGISTRY.is_owned_by(id, session_id) {
+                    let is_delegation = crate::delegation::is_tracked_delegation_id(session_id, id)
+                        || db
+                            .get_delegation(id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|d| d.parent_session_id == session_id)
+                        || (id.starts_with("subagent_")
+                            && db
+                                .list_delegations(session_id)
+                                .ok()
+                                .is_some_and(|list| list.iter().any(|d| d.child_session_id == id)));
+                    if is_delegation {
+                        return (
+                            "process_manage".to_string(),
+                            format!(
+                                "Hinweis: '{}' ist kein Shell-Hintergrundjob (process_manage), sondern ein Subagent! Nutze stattdessen delegate_task(action=\"status\", id=\"{}\") bzw. action=\"wait\" oder action=\"result\".",
+                                id, id
+                            ),
+                        );
+                    }
                     return (
                         "process_manage".to_string(),
                         format!("Job '{}' nicht gefunden oder gehört zu einer anderen Session.", id),
@@ -2241,18 +2267,47 @@ async fn execute_tool_guarded_inner(
                             files.push(fname);
                         }
                     }
+                    files.sort_by(|a, b| {
+                        a.to_ascii_lowercase()
+                            .cmp(&b.to_ascii_lowercase())
+                            .then_with(|| a.cmp(b))
+                    });
+                    dirs.sort_by(|a, b| {
+                        a.to_ascii_lowercase()
+                            .cmp(&b.to_ascii_lowercase())
+                            .then_with(|| a.cmp(b))
+                    });
+                    let mut files_display = files
+                        .iter()
+                        .take(40)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if files.len() > 40 {
+                        files_display.push_str(&format!(
+                            ", … (+{} weitere Dateien — nutze search_files mit target='files')",
+                            files.len() - 40
+                        ));
+                    }
+                    let mut dirs_display = dirs
+                        .iter()
+                        .take(20)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if dirs.len() > 20 {
+                        dirs_display.push_str(&format!(
+                            ", … (+{} weitere Unterordner — nutze fs_list auf Unterpfad oder search_files)",
+                            dirs.len() - 20
+                        ));
+                    }
                     let out = format!(
                         "Pfad: {}\nDateien ({}): {}\nUnterordner ({}): {}",
                         path,
                         files.len(),
-                        files
-                            .iter()
-                            .take(40)
-                            .cloned()
-                            .collect::<Vec<_>>()
-                            .join(", "),
+                        files_display,
                         dirs.len(),
-                        dirs.iter().take(20).cloned().collect::<Vec<_>>().join(", ")
+                        dirs_display
                     );
                     (format!("fs_list: {}", path), out)
                 }
@@ -2263,6 +2318,7 @@ async fn execute_tool_guarded_inner(
             }
         }
         "fs_read" => {
+            const DEFAULT_FS_READ_UNLIMITED_LINES: usize = 400;
             let path = args["path"].as_str().map(str::trim).unwrap_or("");
             let resolved_path = resolve_relative_against_project(path, eff_guardrails);
             let file_read_max_chars: usize = db
@@ -2272,7 +2328,9 @@ async fn execute_tool_guarded_inner(
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .filter(|n| *n >= 1000)
                 .unwrap_or(128_000);
-            let effective_max_bytes = max_bytes.max(16_000).min(file_read_max_chars.saturating_mul(4).max(16_000));
+            let effective_max_bytes = max_bytes
+                .max(32_000)
+                .min(file_read_max_chars.saturating_mul(4).max(32_000));
             // Phase 1: Dokument-Extraktion (ipynb/docx/xlsx/sqlite) — wie Original read_file
             if hermes_tools::doc_extract::is_extractable_document(&resolved_path) {
                 return match hermes_tools::doc_extract::extract_document_text(&resolved_path) {
@@ -2343,72 +2401,102 @@ async fn execute_tool_guarded_inner(
                     } else {
                         ""
                     };
-                    // Audit M-3: Pagination zählt reine Dateizeilen (ohne vorgesetzte Hinweiszeile!),
-                    // sodass Zeilennummern bei CP1252/UTF-16 exakt 1-basiert stimmen.
-                    if args.get("offset").is_some() || args.get("limit").is_some() {
-                        let lines: Vec<&str> = content.lines().collect();
-                        let total = lines.len();
-                        let offset = args["offset"]
-                            .as_u64()
-                            .map(|n| n as usize)
-                            .filter(|n| *n >= 1)
-                            .unwrap_or(1);
-                        let limit = args["limit"]
+                    // v0.6.1: Einheitlicher 1-basierter Zeilennummern-Formatter (mit UND ohne offset/limit),
+                    // Standardfenster 400 Zeilen ohne explizites limit + ehrliche Zeichen-/Byte-Kürzung.
+                    let lines: Vec<&str> = content.lines().collect();
+                    let total = lines.len();
+                    let explicit_offset = args.get("offset").is_some();
+                    let explicit_limit = args.get("limit").is_some();
+                    let offset = args["offset"]
+                        .as_u64()
+                        .map(|n| n as usize)
+                        .filter(|n| *n >= 1)
+                        .unwrap_or(1);
+                    let limit = if explicit_limit {
+                        args["limit"]
                             .as_u64()
                             .map(|n| (n as usize).min(2000))
                             .filter(|n| *n > 0)
-                            .unwrap_or(2000);
-                        if offset > total {
-                            (
-                                format!("fs_read: {}", path),
-                                format!(
-                                    "{enc_prefix}Offset {} liegt jenseits des Dateiendes (insgesamt {} Zeilen).{raw_trunc_suffix}",
-                                    offset, total
-                                ),
-                            )
-                        } else {
-                            let end = (offset - 1 + limit).min(total);
-                            let mut out = String::from(&enc_prefix);
-                            for (i, line) in lines[offset - 1..end].iter().enumerate() {
-                                out.push_str(&format!("{}|{}\n", offset + i, line));
-                            }
-                            if end < total {
-                                out.push_str(&format!(
-                                    "… {} weitere Zeilen — setze offset={} zum Fortsetzen.",
-                                    total - end,
-                                    end + 1
-                                ));
-                            } else {
-                                out.push_str(&format!("[insgesamt {} Zeilen]", total));
-                            }
-                            out.push_str(raw_trunc_suffix);
-                            let char_bounded = if out.chars().count() > file_read_max_chars {
-                                let head: String = out.chars().take(file_read_max_chars).collect();
-                                format!("{}\n… [auf file_read_max_chars={} gekürzt]", head, file_read_max_chars)
-                            } else {
-                                out
-                            };
-                            (
-                                format!("fs_read: {} (Zeilen {}-{})", path, offset, end),
-                                ToolExecutor::clip_tool_output(&char_bounded, effective_max_bytes),
-                            )
-                        }
+                            .unwrap_or(2000)
                     } else {
-                        // M-07 + file_read_max_chars: konfiguriertes Zeichen-/Byte-Limit
-                        let full = if enc_prefix.is_empty() && raw_trunc_suffix.is_empty() {
-                            content
+                        DEFAULT_FS_READ_UNLIMITED_LINES
+                    };
+                    if total == 0 {
+                        (
+                            format!("fs_read: {}", path),
+                            format!("{enc_prefix}[leere Datei — 0 Zeilen]{raw_trunc_suffix}"),
+                        )
+                    } else if offset > total {
+                        (
+                            format!("fs_read: {}", path),
+                            format!(
+                                "{enc_prefix}Offset {} liegt jenseits des Dateiendes (insgesamt {} Zeilen).{raw_trunc_suffix}",
+                                offset, total
+                            ),
+                        )
+                    } else {
+                        let end = (offset - 1 + limit).min(total);
+                        let mut out = String::from(&enc_prefix);
+                        for (i, line) in lines[offset - 1..end].iter().enumerate() {
+                            out.push_str(&format!("{}|{}\n", offset + i, line));
+                        }
+                        if end < total {
+                            let path_low = path.to_ascii_lowercase();
+                            let looks_generated = total > 1500
+                                || path_low.ends_with(".designer.cs")
+                                || path_low.ends_with(".g.cs")
+                                || lines.iter().take(40).any(|l| {
+                                    let ll = l.to_ascii_lowercase();
+                                    ll.contains("<auto-generated")
+                                        || ll.contains("generated by a tool")
+                                });
+                            let gen_tip = if looks_generated {
+                                " [Tipp: große/generierte Datei — nutze search_files für gezielte Stellen]"
+                            } else {
+                                ""
+                            };
+                            out.push_str(&format!(
+                                "… {} weitere Zeilen (insgesamt {} Zeilen) — setze offset={} zum Fortsetzen.{}",
+                                total - end,
+                                total,
+                                end + 1,
+                                gen_tip
+                            ));
                         } else {
-                            format!("{enc_prefix}{content}{raw_trunc_suffix}")
-                        };
-                        let char_bounded = if full.chars().count() > file_read_max_chars {
-                            let head: String = full.chars().take(file_read_max_chars).collect();
-                            format!("{}\n… [auf file_read_max_chars={} gekürzt]", head, file_read_max_chars)
+                            out.push_str(&format!("[insgesamt {} Zeilen]", total));
+                        }
+                        out.push_str(raw_trunc_suffix);
+
+                        let bounded = if out.chars().count() > file_read_max_chars {
+                            let head: String = out.chars().take(file_read_max_chars).collect();
+                            format!(
+                                "{}\n… [auf file_read_max_chars={} gekürzt — nutze kleineres limit oder offset]",
+                                head, file_read_max_chars
+                            )
+                        } else if out.len() > effective_max_bytes {
+                            let mut cut = effective_max_bytes.min(out.len());
+                            while cut > 0 && !out.is_char_boundary(cut) {
+                                cut -= 1;
+                            }
+                            if let Some(nl_pos) = out[..cut].rfind('\n')
+                                && cut.saturating_sub(nl_pos) <= 512
+                            {
+                                cut = nl_pos;
+                            }
+                            format!(
+                                "{}\n… [auf {} Bytes Ausgabe-Budget gekürzt — nutze kleineres limit oder offset]",
+                                &out[..cut],
+                                effective_max_bytes
+                            )
                         } else {
-                            full
+                            out
                         };
-                        let clipped =
-                            ToolExecutor::clip_tool_output(&char_bounded, effective_max_bytes);
-                        (format!("fs_read: {}", path), clipped)
+                        let label = if explicit_offset || explicit_limit || end < total {
+                            format!("fs_read: {} (Zeilen {}-{})", path, offset, end)
+                        } else {
+                            format!("fs_read: {}", path)
+                        };
+                        (label, bounded)
                     }
                 }
                 Err(e) => (
@@ -2483,24 +2571,27 @@ async fn execute_tool_guarded_inner(
                     .extension()
                     .and_then(|s| s.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("ps1"));
-                let existing_has_bom = hermes_tools::file_ops::open_file_read_no_symlink(target_p)
-                    .ok()
-                    .is_some_and(|mut f| {
-                        use std::io::Read;
-                        let mut head = [0u8; 3];
-                        f.read_exact(&mut head).is_ok() && head == [0xEF, 0xBB, 0xBF]
-                    });
-                let needs_ps1_bom = cfg!(windows)
-                    && is_ps1
-                    && !content.starts_with('\u{FEFF}')
-                    && (!content.is_ascii() || existing_has_bom);
-                if needs_ps1_bom {
-                    let mut buf = Vec::with_capacity(content.len() + 3);
+                let (existing_has_bom, existing_uses_crlf) =
+                    detect_existing_file_style_no_symlink(target_p);
+                let final_text: std::borrow::Cow<'_, str> =
+                    if existing_uses_crlf && content.contains('\n') && !content.contains("\r\n") {
+                        std::borrow::Cow::Owned(content.replace('\n', "\r\n"))
+                    } else {
+                        std::borrow::Cow::Borrowed(&content)
+                    };
+                let needs_bom = !final_text.starts_with('\u{FEFF}')
+                    && (existing_has_bom
+                        || (cfg!(windows) && is_ps1 && !final_text.is_ascii()));
+                if needs_bom {
+                    let mut buf = Vec::with_capacity(final_text.len() + 3);
                     buf.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
-                    buf.extend_from_slice(content.as_bytes());
+                    buf.extend_from_slice(final_text.as_bytes());
                     std::borrow::Cow::Owned(buf)
                 } else {
-                    std::borrow::Cow::Borrowed(content.as_bytes())
+                    match final_text {
+                        std::borrow::Cow::Owned(s) => std::borrow::Cow::Owned(s.into_bytes()),
+                        std::borrow::Cow::Borrowed(s) => std::borrow::Cow::Borrowed(s.as_bytes()),
+                    }
                 }
             };
             match hermes_tools::file_ops::write_file_no_symlink(
@@ -2619,7 +2710,32 @@ async fn execute_tool_guarded_inner(
                     .filter(|n| *n > 0)
                     .unwrap_or(50),
             };
-            let output = match hermes_tools::search_files_with_guardrails(&opts, eff_guardrails) {
+            let exclude: Vec<String> = if let Some(arr) = args["exclude"].as_array() {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .take(32)
+                    .map(String::from)
+                    .collect()
+            } else if let Some(s) = args["exclude"].as_str() {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .take(32)
+                    .map(String::from)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let ext = hermes_tools::SearchExtOptions {
+                exclude,
+                ..Default::default()
+            };
+            let output = match hermes_tools::search_files_with_guardrails_ext(
+                &opts,
+                &ext,
+                eff_guardrails,
+            ) {
                 Ok(s) => s,
                 Err(e) => format!("Fehler: {}", e),
             };
@@ -4371,10 +4487,16 @@ async fn execute_tool_guarded_inner(
             )
         }
 
-        // Phase 2.7: Subagent-Delegation (async + optional wait) — spawn/status/wait/list/stop
+        // Phase 2.7: Subagent-Delegation (async + optional wait) — spawn/status/wait/result/list/stop
         "delegate_task" => {
-            let action = args["action"].as_str().unwrap_or("spawn");
-            match action {
+            // Audit H-1: Identische Normalisierung zu `approval::classify_risk` (kein Parser-Differential
+            // durch Groß-/Kleinschreibung oder Leerzeichen wie `"Status"` / `" wait "`) + Fail-Closed.
+            let action = args["action"]
+                .as_str()
+                .unwrap_or("spawn")
+                .trim()
+                .to_ascii_lowercase();
+            match action.as_str() {
                 "list" => {
                     let delegations = db.list_delegations(session_id).unwrap_or_default();
                     (
@@ -4396,11 +4518,29 @@ async fn execute_tool_guarded_inner(
                     } else {
                         args["wait_seconds"].as_u64().unwrap_or(0).min(300)
                     };
+                    // Audit L-1 + IDOR: Unbekannte oder fremde Delegations-IDs sofort abweisen,
+                    // ohne bis zu 300s in der Wait-Schleife zu blockieren.
+                    match db.get_delegation(id) {
+                        Ok(Some(existing)) if existing.parent_session_id != session_id => {
+                            return (
+                                name.to_string(),
+                                format!("Delegation '{}' gehört nicht zu dieser Session.", id),
+                            );
+                        }
+                        Ok(Some(_)) => {}
+                        _ => {
+                            return (
+                                name.to_string(),
+                                format!("Delegation unbekannt: {}", id),
+                            );
+                        }
+                    }
                     if wait_secs > 0 {
                         let max_polls = wait_secs * 5;
                         for _ in 0..max_polls {
                             if is_turn_cancelled(session_id) {
                                 if let Ok(Some(d)) = db.get_delegation(id)
+                                    && d.parent_session_id == session_id
                                     && d.status == "running"
                                 {
                                     crate::turn_runtime::request_abort(&d.child_session_id);
@@ -4408,6 +4548,7 @@ async fn execute_tool_guarded_inner(
                                 break;
                             }
                             if let Ok(Some(d)) = db.get_delegation(id)
+                                && d.parent_session_id == session_id
                                 && d.status != "running"
                             {
                                 break;
@@ -4416,19 +4557,92 @@ async fn execute_tool_guarded_inner(
                         }
                     }
                     match db.get_delegation(id) {
-                        Ok(Some(d)) => {
+                        Ok(Some(d)) if d.parent_session_id == session_id => {
                             if d.status != "running" {
                                 clear_session_delegation(session_id, id);
                             }
+                            // v0.6.1: Kompakte Antwort ohne wiederholtes `goal`/`context`-Echo (~2 KB gespart/Aufruf).
+                            let slim = json!({
+                                "delegation": {
+                                    "id": d.id,
+                                    "child_session_id": d.child_session_id,
+                                    "status": d.status,
+                                    "result_summary": d.result_summary,
+                                    "error": d.error,
+                                    "created_at": d.created_at,
+                                    "finished_at": d.finished_at,
+                                }
+                            });
+                            let effective_del_cap = max_bytes.max(24_000);
                             (
                                 name.to_string(),
                                 ToolExecutor::clip_tool_output(
-                                    &serde_json::to_string_pretty(&json!({ "delegation": d }))
-                                        .unwrap_or_default(),
-                                    max_bytes,
+                                    &serde_json::to_string_pretty(&slim).unwrap_or_default(),
+                                    effective_del_cap,
                                 ),
                             )
                         }
+                        _ => (name.to_string(), format!("Delegation unbekannt: {}", id)),
+                    }
+                }
+                "result" => {
+                    let id = args["id"]
+                        .as_str()
+                        .or_else(|| args["delegation_id"].as_str())
+                        .unwrap_or("");
+                    let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+                    let limit = args["limit"]
+                        .as_u64()
+                        .map(|n| (n as usize).clamp(1, 32_000))
+                        .unwrap_or(crate::delegation::DELEGATION_INLINE_SUMMARY_MAX_CHARS);
+                    match db.get_delegation(id) {
+                        Ok(Some(d)) if d.parent_session_id == session_id => {
+                            if d.status != "running" {
+                                clear_session_delegation(session_id, id);
+                            }
+                            let full_text = crate::delegation::get_cached_delegation_full_result(id)
+                                .or_else(|| {
+                                    db.get_messages(&d.child_session_id).ok().and_then(|msgs| {
+                                        msgs.into_iter().rev().find_map(|m| {
+                                            if m.role == hermes_types::Role::Assistant {
+                                                m.content.filter(|c| !c.trim().is_empty())
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                    })
+                                })
+                                .or_else(|| d.result_summary.clone())
+                                .unwrap_or_default();
+                            let total_chars = full_text.chars().count();
+                            let chunk: String = full_text.chars().skip(offset).take(limit).collect();
+                            let returned_chars = chunk.chars().count();
+                            let next_offset = offset.saturating_add(returned_chars);
+                            let has_more = next_offset < total_chars;
+                            let payload = json!({
+                                "id": d.id,
+                                "child_session_id": d.child_session_id,
+                                "status": d.status,
+                                "offset": offset,
+                                "returned_chars": returned_chars,
+                                "total_chars": total_chars,
+                                "has_more": has_more,
+                                "next_offset": if has_more { Value::from(next_offset) } else { Value::Null },
+                                "content": chunk,
+                                "error": d.error,
+                            });
+                            (
+                                name.to_string(),
+                                ToolExecutor::clip_tool_output(
+                                    &serde_json::to_string_pretty(&payload).unwrap_or_default(),
+                                    max_bytes.max(36_000),
+                                ),
+                            )
+                        }
+                        Ok(Some(_)) => (
+                            name.to_string(),
+                            format!("Delegation '{}' gehört nicht zu dieser Session.", id),
+                        ),
                         _ => (name.to_string(), format!("Delegation unbekannt: {}", id)),
                     }
                 }
@@ -4437,9 +4651,13 @@ async fn execute_tool_guarded_inner(
                         .as_str()
                         .or_else(|| args["delegation_id"].as_str())
                         .unwrap_or("");
-                    clear_session_delegation(session_id, id);
                     match db.get_delegation(id) {
+                        Ok(Some(d)) if d.parent_session_id != session_id => (
+                            name.to_string(),
+                            format!("Delegation '{}' gehört nicht zu dieser Session.", id),
+                        ),
                         Ok(Some(d)) if d.status == "running" => {
+                            clear_session_delegation(session_id, id);
                             // Aktiven Child-Turn stoppen (wenn noch aktiv), dann Status setzen
                             request_abort(&d.child_session_id);
                             let _ = db.finish_delegation(
@@ -4450,17 +4668,20 @@ async fn execute_tool_guarded_inner(
                             );
                             (name.to_string(), format!("Delegation {} gestoppt.", id))
                         }
-                        Ok(Some(d)) => (
-                            name.to_string(),
-                            format!(
-                                "Delegation {} ist bereits abgeschlossen ({}).",
-                                id, d.status
-                            ),
-                        ),
+                        Ok(Some(d)) => {
+                            clear_session_delegation(session_id, id);
+                            (
+                                name.to_string(),
+                                format!(
+                                    "Delegation {} ist bereits abgeschlossen ({}).",
+                                    id, d.status
+                                ),
+                            )
+                        }
                         _ => (name.to_string(), format!("Delegation unbekannt: {}", id)),
                     }
                 }
-                _ => {
+                "" | "spawn" => {
                     // spawn
                     let goal = args["goal"].as_str().unwrap_or("").trim();
                     if goal.is_empty() {
@@ -4711,14 +4932,14 @@ async fn execute_tool_guarded_inner(
                         .get("delegation.max_concurrent_children")
                         .and_then(|s| s.parse::<usize>().ok())
                         .filter(|n| *n >= 1)
-                        .unwrap_or(3);
+                        .unwrap_or(1);
                     let child_timeout_secs: u64 = configs
                         .get("delegation.child_timeout_seconds")
                         .and_then(|s| s.parse::<u64>().ok())
                         .filter(|n| *n > 0)
                         .unwrap_or(300);
 
-                    // Globaler Concurrency-Cap (laufende Delegationen über alle Sessions;
+                    // Globaler Concurrency-Cap (Standard 1 = seriell zum Schutz des lokalen GPU-KV-Caches;
                     // bei verschachtelter Delegation mindestens 1 Slot Reserve gegen Wait-Deadlocks)
                     let effective_cap = if current_depth >= 1 {
                         max_children.saturating_sub(1).max(1)
@@ -4733,7 +4954,7 @@ async fn execute_tool_guarded_inner(
                         return (
                             name.to_string(),
                             format!(
-                                "Delegations-Limit erreicht (max. {} parallel). Warte auf eine laufende Delegation oder erhöhe delegation.max_concurrent_children.",
+                                "Delegations-Limit erreicht (max. {} aktiv; serieller Modus zum Schutz des lokalen GPU-KV-Caches). Warte zuerst per delegate_task(action=\"wait\", id=\"...\") auf den laufenden Subagenten, bevor du den nächsten startest!",
                                 effective_cap
                             ),
                         );
@@ -4845,20 +5066,67 @@ async fn execute_tool_guarded_inner(
                                 ov.insert(key.to_string(), "true".to_string());
                             }
                         };
+                    overrides.insert("_subagent.active".to_string(), "true".to_string());
+                    let matched_toolset_lower = matched_rule
+                        .as_ref()
+                        .map(|r| r.toolset.trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let mut is_readonly_subagent = matched_toolset_lower == "readonly";
                     if let Some(ref rule) = matched_rule {
                         if !rule.model.trim().is_empty() {
                             overrides.insert("model".to_string(), rule.model.trim().to_string());
                         }
-                        match rule.toolset.trim().to_ascii_lowercase().as_str() {
+                        match matched_toolset_lower.as_str() {
                             "" => {}
                             "readonly" => {
-                                overrides.insert("toolset.terminal".to_string(), "false".to_string());
-                                overrides.insert("toolset.edit".to_string(), "false".to_string());
-                                overrides.insert("toolset.code".to_string(), "false".to_string());
-                                overrides.insert("toolset.platform".to_string(), "false".to_string());
-                                overrides.insert("toolset.browser".to_string(), "false".to_string());
-                                overrides.insert("toolset.mcp".to_string(), "false".to_string());
-                                overrides.insert("tool.disabled.fs_write".to_string(), "true".to_string());
+                                for k in [
+                                    "terminal",
+                                    "edit",
+                                    "code",
+                                    "platform",
+                                    "browser",
+                                    "mcp",
+                                    "process",
+                                    "todos",
+                                    "memory",
+                                    "project",
+                                    "connections",
+                                    "vision",
+                                    "clarify",
+                                    "kanban",
+                                    "desktop_ui",
+                                    "computer_use",
+                                    "image_gen",
+                                    "video_gen",
+                                    "tts",
+                                    "x_search",
+                                    "delegation",
+                                    "goals",
+                                    "langflow",
+                                    "markdown_docs",
+                                    "web",
+                                    "session_search",
+                                ] {
+                                    overrides.insert(format!("toolset.{k}"), "false".to_string());
+                                }
+                                for t in [
+                                    "fs_write",
+                                    "skill_manage",
+                                    "markdown_doc_write",
+                                    "folder_memory",
+                                    "delegate_task",
+                                    "goal_manage",
+                                    "send_session_message",
+                                ] {
+                                    overrides.insert(format!("tool.disabled.{t}"), "true".to_string());
+                                }
+                                // Audit H-4: Readonly-Subagenten sperren mutierende Aktionen auch dann,
+                                // wenn die Matrix-Regel `approval_policy` auf `inherit` belässt.
+                                overrides.insert(
+                                    "security.subagent_deny_mutating".to_string(),
+                                    "true".to_string(),
+                                );
+                                overrides.insert("toolset.profile".to_string(), "lean".to_string());
                                 enable_if_parent_allows(&mut overrides, "toolset.filesystem");
                                 enable_if_parent_allows(&mut overrides, "toolset.search");
                                 enable_if_parent_allows(&mut overrides, "toolset.skills");
@@ -4894,6 +5162,12 @@ async fn execute_tool_guarded_inner(
                                 }
                             }
                         }
+                    }
+                    if effective_approval_policy == "deny_mutating" && matched_toolset_lower != "coding" {
+                        is_readonly_subagent = true;
+                    }
+                    if is_readonly_subagent {
+                        overrides.insert("_subagent.readonly".to_string(), "true".to_string());
                     }
                     // Matrix-/Session-Vererbungs-Policy monoton anwenden (Workspace, Sandbox/Live-Lease, Freigabe)
                     apply_subagent_policy_overrides(
@@ -5031,11 +5305,15 @@ async fn execute_tool_guarded_inner(
                     } else {
                         base_prompt
                     };
+                    let job_role = assigned_role
+                        .clone()
+                        .unwrap_or_else(|| "Subagent".to_string());
                     register_child_session_overrides(&child_session_id, overrides.clone());
                     if !queue_delegation_job(DelegationJob {
                         id: id.clone(),
                         parent_session_id: session_id.to_string(),
                         child_session_id: child_session_id.clone(),
+                        role: job_role,
                         prompt,
                         timeout_secs: child_timeout_secs,
                         overrides,
@@ -5094,7 +5372,7 @@ async fn execute_tool_guarded_inner(
                                             "error": d.error
                                         }))
                                         .unwrap_or_default(),
-                                        max_bytes,
+                                        max_bytes.max(24_000),
                                     ),
                                 );
                             }
@@ -5120,6 +5398,12 @@ async fn execute_tool_guarded_inner(
                         ),
                     )
                 }
+                other => (
+                    name.to_string(),
+                    format!(
+                        "Unbekannte delegate_task-Aktion '{other}' (erlaubt: spawn, status, wait, result, list, stop)."
+                    ),
+                ),
             }
         }
 
@@ -5573,40 +5857,150 @@ async fn execute_tool_guarded_inner(
 
 // ── v0.5.18: Toolset `markdown_docs` ("Dokumentiere in Markdowns" & FOLDER_MEMORY.md) ──────
 
+/// Ermittelt Symlink-sicher `(has_utf8_bom, uses_crlf)` einer bestehenden Datei auf Disk (erste 8 KiB).
+fn detect_existing_file_style_no_symlink(path: &std::path::Path) -> (bool, bool) {
+    use std::io::Read;
+    let Ok(mut f) = hermes_tools::file_ops::open_file_read_no_symlink(path) else {
+        return (false, false);
+    };
+    let mut sample = [0u8; 8192];
+    let n = match f.read(&mut sample) {
+        Ok(n) => n,
+        Err(_) => return (false, false),
+    };
+    let slice = &sample[..n];
+    let has_bom = slice.len() >= 3 && slice[..3] == [0xEF, 0xBB, 0xBF];
+    let mut crlf = 0usize;
+    let mut bare_lf = 0usize;
+    for i in 0..slice.len() {
+        if slice[i] == b'\n' {
+            if i > 0 && slice[i - 1] == b'\r' {
+                crlf += 1;
+            } else {
+                bare_lf += 1;
+            }
+        }
+    }
+    (has_bom, crlf > 0 && crlf >= bare_lf)
+}
+
+/// Faltet häufige kyrillische/griechische Homoglyphen + unsichtbare Zeichen auf ASCII-Kleinbuchstaben,
+/// um Unicode-Bypass auf geschützte Dateinamen (`АGENTS.md`, `CLАUDE.md`, `.clаude`) sowie
+/// zerstörte Slugs (`Dalteс`) sicher zu verhindern.
+fn fold_confusable_ascii(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        // Zero-Width / Variation / Soft-Hyphen / BiDi ignorieren
+        if matches!(
+            ch,
+            '\u{00AD}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{FEFF}'
+                | '\u{FE00}'..='\u{FE0F}'
+        ) {
+            continue;
+        }
+        let mapped = match ch {
+            'А' | 'а' | 'Α' | 'α' => 'a',
+            'В' | 'в' | 'Β' => 'b',
+            'С' | 'с' | 'Ϲ' | 'ϲ' => 'c',
+            'ԁ' | 'Ԁ' => 'd',
+            'Е' | 'е' | 'Ε' | 'ε' | 'Ё' | 'ё' => 'e',
+            'ɡ' => 'g',
+            'Н' | 'н' | 'Η' | 'Һ' | 'һ' => 'h',
+            'І' | 'і' | 'Ι' | 'ι' | 'Ї' | 'ї' | 'Ӏ' | 'ӏ' => 'i',
+            'Ј' | 'ј' => 'j',
+            'К' | 'к' | 'Κ' | 'κ' => 'k',
+            'М' | 'м' | 'Μ' => 'm',
+            'Ν' => 'n',
+            'О' | 'о' | 'Ο' | 'ο' => 'o',
+            'Р' | 'р' | 'Ρ' | 'ρ' => 'p',
+            'Ѕ' | 'ѕ' => 's',
+            'Т' | 'т' | 'Τ' | 'τ' => 't',
+            'У' | 'у' | 'Υ' | 'υ' => 'y',
+            'Ѵ' | 'ѵ' | 'ν' => 'v',
+            'Ԝ' | 'ԝ' => 'w',
+            'Х' | 'х' | 'Χ' | 'χ' => 'x',
+            'Ζ' | 'ζ' => 'z',
+            '\u{FF01}'..='\u{FF5E}' => {
+                // Audit L-3: Fullwidth ASCII (`ＡGENTS.md`, `．claude`) normalisieren
+                char::from(((ch as u32) - 0xFEE0) as u8).to_ascii_lowercase()
+            }
+            other => other.to_ascii_lowercase(),
+        };
+        out.push(mapped);
+    }
+    out
+}
+
 const MAX_MARKDOWN_DOC_BYTES: usize = 256 * 1024;
 const MAX_FOLDER_MEMORY_READ_BYTES: usize = 32 * 1024;
 
-fn is_forbidden_markdown_doc_filename(name_lower: &str) -> bool {
-    let stem = name_lower
-        .strip_suffix(".markdown")
-        .or_else(|| name_lower.strip_suffix(".md"))
-        .unwrap_or(name_lower);
-    matches!(
-        stem,
-        "agents"
-            | "claude"
-            | "soul"
-            | "memory"
-            | "user"
-            | "skill"
-            | "gemini"
-            | "copilot-instructions"
-    ) || stem.starts_with("agents.")
-        || stem.starts_with("claude.")
+fn is_forbidden_markdown_doc_filename(name_raw: &str) -> bool {
+    let check_stem = |folded: &str| -> bool {
+        let stem = folded
+            .strip_suffix(".markdown")
+            .or_else(|| folded.strip_suffix(".md"))
+            .unwrap_or(folded);
+        matches!(
+            stem,
+            "agents"
+                | "claude"
+                | "soul"
+                | "memory"
+                | "user"
+                | "skill"
+                | "gemini"
+                | "copilot-instructions"
+        ) || stem.starts_with("agents.")
+            || stem.starts_with("claude.")
+    };
+    let folded_i = fold_confusable_ascii(name_raw);
+    if check_stem(&folded_i) {
+        return true;
+    }
+    // Audit L-3: Kyrillische Palochka (`Ӏ`/`ӏ`) kann sowohl `I` als auch `l` (z. B. `CӀAUDE.md`) imitieren
+    if name_raw.contains(['Ӏ', 'ӏ']) {
+        let with_l = name_raw.replace(['Ӏ', 'ӏ'], "l");
+        let folded_l = fold_confusable_ascii(&with_l);
+        if check_stem(&folded_l) {
+            return true;
+        }
+    }
+    false
 }
 
-fn is_forbidden_markdown_dir_segment(seg_lower: &str) -> bool {
-    matches!(
-        seg_lower,
-        ".hermes"
-            | ".claude"
-            | ".cursor"
-            | ".git"
-            | ".github"
-            | ".agents"
-            | ".codex"
-            | ".windsurf"
-    )
+fn is_forbidden_markdown_dir_segment(seg_raw: &str) -> bool {
+    let folded = fold_confusable_ascii(seg_raw);
+    if (seg_raw.starts_with('.') || folded.starts_with('.')) && !seg_raw.is_ascii() {
+        // Versteckte Punkt-Ordner mit Nicht-ASCII-Zeichen (z. B. `.clаude`, `．claude`) fail-closed ablehnen
+        return true;
+    }
+    let check_dir = |s: &str| -> bool {
+        matches!(
+            s,
+            ".hermes"
+                | ".claude"
+                | ".cursor"
+                | ".git"
+                | ".github"
+                | ".agents"
+                | ".codex"
+                | ".windsurf"
+        )
+    };
+    if check_dir(&folded) {
+        return true;
+    }
+    if seg_raw.contains(['Ӏ', 'ӏ']) {
+        let folded_l = fold_confusable_ascii(&seg_raw.replace(['Ӏ', 'ӏ'], "l"));
+        if check_dir(&folded_l) {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_windows_reserved_stem(seg: &str) -> bool {
@@ -5639,12 +6033,22 @@ fn is_windows_reserved_stem(seg: &str) -> bool {
 }
 
 fn slugify_md_doc_name(raw: &str) -> String {
+    let mut expanded = String::with_capacity(raw.len() + 8);
+    for ch in raw.trim().chars() {
+        match ch {
+            'ä' | 'Ä' => expanded.push_str("ae"),
+            'ö' | 'Ö' => expanded.push_str("oe"),
+            'ü' | 'Ü' => expanded.push_str("ue"),
+            'ß' => expanded.push_str("ss"),
+            _ => expanded.push(ch),
+        }
+    }
+    let folded = fold_confusable_ascii(&expanded);
     let mut slug = String::new();
     let mut prev_dash = false;
-    for ch in raw.trim().chars() {
-        let lower = ch.to_ascii_lowercase();
-        if lower.is_ascii_alphanumeric() {
-            slug.push(lower);
+    for ch in folded.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
             prev_dash = false;
         } else if !prev_dash && !slug.is_empty() {
             slug.push('-');
@@ -5930,6 +6334,147 @@ fn write_markdown_safe_under_root(
     Ok(dest)
 }
 
+/// Audit H-2: Sichere, kanonische Auflösung eines expliziten `target_dir` für
+/// `markdown_doc_write` und `folder_memory` (kein CWD-Drift bei relativen Pfaden, kein
+/// Trailing-Slash-Junction-Bypass unter Windows, keine geschützten `.claude`/`.git`-Ordner).
+fn resolve_explicit_markdown_target_dir(
+    td_raw: &str,
+    probe_rel: &[&str],
+    eff_guardrails: &hermes_tools::GuardrailConfig,
+) -> Result<std::path::PathBuf, String> {
+    let raw_trimmed = td_raw.trim();
+    if raw_trimmed.is_empty() {
+        return Err("target_dir darf nicht leer sein.".to_string());
+    }
+    validate_windows_unsafe_path(raw_trimmed)?;
+    let normalized_td = hermes_tools::GuardrailConfig::normalize_host_path_input(raw_trimmed);
+    validate_windows_unsafe_path(&normalized_td)?;
+
+    // Trailing-Slashes abstreifen (außer Root wie `/` oder `C:\`), damit Windows `symlink_metadata`
+    // keinen NTFS-Junction/Reparse-Point still dereferenziert!
+    let strip_trailing_seps = |s: &str| -> String {
+        let mut t = s.to_string();
+        while t.len() > 1 && (t.ends_with('\\') || t.ends_with('/')) {
+            let bytes = t.as_bytes();
+            if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                break;
+            }
+            t.pop();
+        }
+        t
+    };
+    let cleaned_td = strip_trailing_seps(&normalized_td);
+    let raw_path = std::path::PathBuf::from(&cleaned_td);
+    // Relative Pfade niemals gegen das Gateway-Prozess-CWD auflösen, sondern strikt gegen `project_dir`!
+    let candidate_path = if raw_path.is_absolute() {
+        raw_path
+    } else {
+        let Some(proj) = eff_guardrails
+            .project_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(
+                "Relatives target_dir ohne aktives Projektverzeichnis wird sicherheitshalber abgelehnt."
+                    .to_string(),
+            );
+        };
+        std::path::PathBuf::from(proj).join(raw_path)
+    };
+    let candidate_clean = std::path::PathBuf::from(strip_trailing_seps(
+        &candidate_path.to_string_lossy(),
+    ));
+
+    // Jeden Komponenten-Abschnitt auf `..`, geschützte Config-Verzeichnisse und Symlinks/Junctions prüfen
+    let mut prefix = std::path::PathBuf::new();
+    for comp in candidate_clean.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                return Err("target_dir darf keine '..'-Segmente enthalten.".to_string());
+            }
+            std::path::Component::Normal(os_seg) => {
+                let seg_str = os_seg.to_string_lossy();
+                if is_forbidden_markdown_dir_segment(&seg_str.to_ascii_lowercase()) {
+                    return Err(format!(
+                        "Geschütztes Konfigurations-/Agent-Verzeichnis '{seg_str}' ist als target_dir gesperrt."
+                    ));
+                }
+                prefix.push(comp);
+                let Ok(meta) = std::fs::symlink_metadata(&prefix) else {
+                    return Err(format!(
+                        "target_dir existiert nicht oder ist nicht lesbar: '{td_raw}'"
+                    ));
+                };
+                if hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(&prefix, &meta)
+                    || !meta.is_dir()
+                {
+                    return Err(
+                        "target_dir muss ein existierendes reales Verzeichnis sein (kein Symlink/Junction)."
+                            .to_string(),
+                    );
+                }
+            }
+            _ => {
+                prefix.push(comp);
+            }
+        }
+    }
+
+    let meta = std::fs::symlink_metadata(&candidate_clean).map_err(|_| {
+        format!("target_dir existiert nicht oder ist nicht lesbar: '{td_raw}'")
+    })?;
+    if hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(&candidate_clean, &meta)
+        || !meta.is_dir()
+    {
+        return Err(
+            "target_dir muss ein existierendes reales Verzeichnis sein (kein Symlink/Junction)."
+                .to_string(),
+        );
+    }
+
+    let canon_raw = std::fs::canonicalize(&candidate_clean).map_err(|e| {
+        format!("target_dir konnte nicht kanonisch aufgelöst werden: {e}")
+    })?;
+    let canon_s_raw = canon_raw.to_string_lossy();
+    let canon_s = canon_s_raw
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&canon_s_raw)
+        .to_string();
+    validate_windows_unsafe_path(&canon_s)?;
+    let canon_p = std::path::PathBuf::from(&canon_s);
+    if canon_p.parent().is_none() {
+        return Err("Laufwerks-/System-Wurzelverzeichnis ist als target_dir gesperrt.".to_string());
+    }
+    for comp in canon_p.components() {
+        if let std::path::Component::Normal(os_seg) = comp {
+            let seg_str = os_seg.to_string_lossy();
+            if is_forbidden_markdown_dir_segment(&seg_str.to_ascii_lowercase()) {
+                return Err(format!(
+                    "Geschütztes Konfigurations-/Agent-Verzeichnis '{seg_str}' ist als target_dir gesperrt."
+                ));
+            }
+        }
+    }
+
+    let mut probe = canon_p.clone();
+    for seg in probe_rel {
+        probe.push(seg);
+    }
+    let probe_s = probe.to_string_lossy();
+    if eff_guardrails.path_blocked(&canon_s)
+        || eff_guardrails.path_blocked(&probe_s)
+        || eff_guardrails.is_path_in_attachments_area(&canon_s)
+        || eff_guardrails.is_path_in_attachments_area(&probe_s)
+        || eff_guardrails.is_path_in_skills_area(&canon_s)
+        || eff_guardrails.is_path_in_skills_area(&probe_s)
+    {
+        return Err("target_dir ist gesperrt (blocked_paths / Attachments / Skills).".to_string());
+    }
+    eff_guardrails.write_allowed_host(&probe_s)?;
+    Ok(canon_p)
+}
+
 fn run_markdown_doc_write(
     args: &Value,
     eff_guardrails: &hermes_tools::GuardrailConfig,
@@ -5970,9 +6515,24 @@ fn run_markdown_doc_write(
         _ => "overwrite",
     };
     let req_scope = args["scope"].as_str().unwrap_or("auto");
-    let (scope_name, root) = match resolve_markdown_doc_write_root(eff_guardrails, req_scope) {
-        Ok(pair) => pair,
-        Err(e) => return json!({ "ok": false, "error": e }).to_string(),
+    let explicit_target_dir = args["target_dir"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (scope_name, root) = if let Some(td_raw) = explicit_target_dir {
+        match resolve_explicit_markdown_target_dir(
+            td_raw,
+            &[".hermes-docs", "INDEX.md"],
+            eff_guardrails,
+        ) {
+            Ok(p) => ("target_dir", p),
+            Err(e) => return json!({ "ok": false, "error": e }).to_string(),
+        }
+    } else {
+        match resolve_markdown_doc_write_root(eff_guardrails, req_scope) {
+            Ok(pair) => pair,
+            Err(e) => return json!({ "ok": false, "error": e }).to_string(),
+        }
     };
     let rel_segments = if let Some(raw_p) = args["path"]
         .as_str()
@@ -6007,7 +6567,8 @@ fn run_markdown_doc_write(
         None
     };
 
-    let rendered = match existing {
+    let (_, existing_uses_crlf) = detect_existing_file_style_no_symlink(&validated_dest);
+    let rendered_raw = match existing {
         Some(prev) if !prev.trim().is_empty() => {
             format!(
                 "{}\n\n---\n\n## Update ({now_utc}) — {title}\n\n{}\n",
@@ -6021,6 +6582,11 @@ fn run_markdown_doc_write(
                 content.trim()
             )
         }
+    };
+    let rendered = if existing_uses_crlf {
+        rendered_raw.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        rendered_raw
     };
 
     match write_markdown_safe_under_root(
@@ -6049,12 +6615,15 @@ fn run_markdown_doc_write(
                 "Gespeichert in isolierter Session-Sandbox (/sandbox). Kann über die Vorschau oder den Artefakte-Tab 'Sandbox-Dateien' ins Projekt übernommen werden."
             } else if scope_name == "shared" {
                 "Gespeichert im beschreibbaren Immer-Mount (/shared)."
+            } else if scope_name == "target_dir" {
+                "Direkt im angegebenen Zielordner (target_dir) dokumentiert."
             } else {
                 "Direkt im aktiven Projekt-/Arbeitsverzeichnis dokumentiert."
             };
             json!({
                 "ok": true,
                 "scope": scope_name,
+                "resolved_root": root.to_string_lossy(),
                 "kind": kind,
                 "mode": mode,
                 "rel_path": rel_joined,
@@ -6269,9 +6838,20 @@ fn run_folder_memory(
     }
 
     let req_scope = args["scope"].as_str().unwrap_or("auto");
-    let (scope_name, root) = match resolve_markdown_doc_write_root(eff_guardrails, req_scope) {
-        Ok(pair) => pair,
-        Err(e) => return json!({ "ok": false, "error": e }).to_string(),
+    let explicit_target_dir = args["target_dir"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (scope_name, root) = if let Some(td_raw) = explicit_target_dir {
+        match resolve_explicit_markdown_target_dir(td_raw, &["FOLDER_MEMORY.md"], eff_guardrails) {
+            Ok(p) => ("target_dir", p),
+            Err(e) => return json!({ "ok": false, "error": e }).to_string(),
+        }
+    } else {
+        match resolve_markdown_doc_write_root(eff_guardrails, req_scope) {
+            Ok(pair) => pair,
+            Err(e) => return json!({ "ok": false, "error": e }).to_string(),
+        }
     };
     let rel_segments = vec!["FOLDER_MEMORY.md".to_string()];
     // Audit R2-M1: Zielpfad VOR dem Lesen vollständig gegen Symlinks/Junctions, Containment & blocked_paths validieren!
@@ -6285,16 +6865,22 @@ fn run_folder_memory(
         Ok(p) => p,
         Err(e) => return json!({ "ok": false, "error": e }).to_string(),
     };
+    let (_, existing_uses_crlf) = detect_existing_file_style_no_symlink(&validated_target);
     let existing = read_file_bounded_no_symlink(&validated_target, MAX_MARKDOWN_DOC_BYTES / 2, false)
         .unwrap_or_default();
     let now_utc = chrono::Utc::now().format("%Y-%m-%d %H:%M UTC").to_string();
-    let updated = update_folder_memory_markdown(
+    let updated_raw = update_folder_memory_markdown(
         &existing,
         section,
         content,
         action == "append",
         &now_utc,
     );
+    let updated = if existing_uses_crlf {
+        updated_raw.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        updated_raw
+    };
 
     match write_markdown_safe_under_root(
         &root,

@@ -79,6 +79,21 @@ impl StateDb {
         }
     }
 
+    /// v0.6.1: Liest den `started_at`-Unix-Zeitstempel (Sekunden) einer Session (z. B. für
+    /// den Fork-Punkt-Trenner im Session-Export).
+    pub fn get_session_started_at(&self, session_id: &str) -> Result<Option<f64>> {
+        let conn = self.read_conn();
+        let val: Option<f64> = conn
+            .query_row(
+                "SELECT started_at FROM sessions WHERE id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        Ok(val.filter(|v| v.is_finite() && *v > 0.0))
+    }
+
     /// Pinnt oder entpinnt eine Session
     pub fn toggle_session_pin(&self, session_id: &str, pinned: bool) -> Result<()> {
         let conn = self.conn.lock();

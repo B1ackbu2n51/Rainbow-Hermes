@@ -60,9 +60,9 @@ fn memory_path_lock(path: &Path) -> Arc<Mutex<()>> {
 
 fn write_memory_file_atomic_unlocked(path: &Path, content: &str) -> anyhow::Result<()> {
     if let Ok(meta) = std::fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
+        && crate::guardrails::GuardrailConfig::is_symlink_or_reparse_at(path, &meta)
     {
-        anyhow::bail!("Symlink-Ziel für Memory-Datei abgelehnt: {}", path.display());
+        anyhow::bail!("Symlink/Junction-Ziel für Memory-Datei abgelehnt: {}", path.display());
     }
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -135,18 +135,21 @@ pub fn write_memory_file_atomic(path: &Path, content: &str) -> anyhow::Result<()
     write_memory_file_atomic_unlocked(path, content)
 }
 
+/// Maximale Zeichenlänge eines einzelnen Eintrags in `MEMORY.md` / `USER.md` (Telegrammstil).
+pub const MAX_MEMORY_ENTRY_CHARS: usize = 280;
+
 /// Returns the JSON function schema for the `memory` tool (upstream canonical name `"memory"`).
 pub fn memory_schema() -> Value {
     json!({
         "name": "memory",
-        "description": "Manage durable cross-session memory in MEMORY.md (project notes, conventions, decisions) or USER.md (user preferences and environment facts). Entries persist across sessions and are injected into future system prompts. Use action 'add' to store a new fact/preference/state, 'replace' to update an existing entry matching old_text, 'remove' to delete an entry, or 'list' to inspect stored entries. For ephemeral working state (pending files, current line numbers, temporary paths), pass kind='state' so an automatic expiry TTL is attached.",
+        "description": "Manage ultra-compact cross-session memory in MEMORY.md (NUR globale projektübergreifende Fakten, Maschinen-/Env-Konstanten & 1-Zeilen-Wegweiser — KEINE repo-/ordnerspezifischen Code-Details, dafür immer `folder_memory`!) or USER.md (User-Präferenzen). Stil: kürzest mögliche verständliche Telegrammform ('Key/Thema: Fakt → Regel', max. 280 Zeichen, keine Prosa, NIEMALS unbestätigte Hypothesen). Actions: 'add', 'replace', 'remove', 'list', 'compact' (verlustfreie Archivierung/Verdichtung nach MEMORY_ARCHIVE.md).",
         "parameters": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["add", "replace", "remove", "list"],
-                    "description": "Operation to perform on the memory file."
+                    "enum": ["add", "replace", "remove", "list", "compact"],
+                    "description": "Operation to perform on the memory file ('compact' archives expired/duplicate/stale entries or condenses with optional 'entries' array after lossless backup to MEMORY_ARCHIVE.md)."
                 },
                 "target": {
                     "type": "string",
@@ -155,16 +158,21 @@ pub fn memory_schema() -> Value {
                 },
                 "content": {
                     "type": "string",
-                    "description": "Text of the memory entry for 'add' or replacement text for 'replace'."
+                    "description": "Ultra-compact telegraphic fact for 'add'/'replace' ('Key/Thema: Fakt → Regel', max. 280 chars; verified facts only)."
                 },
                 "old_text": {
                     "type": "string",
                     "description": "Exact entry text or unique substring identifying the existing entry to 'replace' or 'remove'."
                 },
+                "entries": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional for action='compact': condensed replacement entries in telegraphic style (<= 280 chars each; full previous state is backed up losslessly to MEMORY_ARCHIVE.md/USER_ARCHIVE.md first)."
+                },
                 "kind": {
                     "type": "string",
                     "enum": ["fact", "preference", "state"],
-                    "description": "Optional entry class: 'fact' (durable convention/decision), 'preference' (user preference), or 'state' (ephemeral working state — automatically receives [expires:YYYY-MM-DD])."
+                    "description": "Optional entry class: 'fact' (durable global invariant), 'preference' (user preference), or 'state' (ephemeral working state — automatically receives [expires:YYYY-MM-DD])."
                 },
                 "ttl_days": {
                     "type": "integer",
@@ -649,7 +657,67 @@ fn prune_expired_entries(lines: &mut Vec<String>, today_utc: chrono::NaiveDate) 
     before - lines.len()
 }
 
-/// Executes the `memory` tool (`add`, `replace`, `remove`, `list`) against `MEMORY.md` / `USER.md`.
+/// Lehnt unbestätigte Hypothesen / Vermutungen in `MEMORY.md` / `USER.md` ab (verhindert
+/// Memory-Vergiftung durch noch nicht verifizierte Debug-Annahmen vor Test/Reboot).
+pub fn reject_unverified_hypothesis(text: &str) -> Result<(), String> {
+    let lower = text.to_lowercase();
+    const PHRASE_MARKERS: &[&str] = &[
+        "könnte sein",
+        "koennte sein",
+        "ich vermute",
+        "unklar ob",
+        "hypothese:",
+        "hypothesis:",
+        "vermutung:",
+        "todo:",
+        "noch prüfen",
+        "noch pruefen",
+        "might be",
+    ];
+    for phrase in PHRASE_MARKERS {
+        if lower.contains(phrase) {
+            return Err(format!(
+                "Unbestätigte Hypothese/Vermutung abgelehnt ('{phrase}'): Speichere in MEMORY.md/USER.md nur verifizierte Fakten (Debug-Hypothesen gehören in markdown_doc_write)."
+            ));
+        }
+    }
+    const WORD_MARKERS: &[&str] = &[
+        "vermutlich",
+        "wahrscheinlich",
+        "möglicherweise",
+        "moeglicherweise",
+        "vielleicht",
+        "unbestätigt",
+        "unbestaetigt",
+        "ungeprüft",
+        "ungeprueft",
+        "probably",
+        "maybe",
+        "unverified",
+    ];
+    for token in lower.split(|c: char| !c.is_alphanumeric()) {
+        if WORD_MARKERS.contains(&token) {
+            return Err(format!(
+                "Unbestätigte Hypothese/Vermutung abgelehnt ('{token}'): Speichere in MEMORY.md/USER.md nur verifizierte Fakten (Debug-Hypothesen gehören in markdown_doc_write)."
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Fügt `usage_pct` sowie ab >= 75 % Belegung ein `capacity_warning` an Memory-Antworten an.
+fn attach_capacity_telemetry(resp: &mut Value, chars: usize, limit: usize, filename: &str) {
+    let usage_pct = (chars.saturating_mul(100)) / limit.max(1);
+    resp["usage_pct"] = json!(usage_pct);
+    if usage_pct >= 75 {
+        let target_arg = if filename == "USER.md" { "user" } else { "memory" };
+        resp["capacity_warning"] = json!(format!(
+            "{filename} ist zu {usage_pct}% belegt ({chars}/{limit} Zeichen). Verdichte zeitnah per memory(action='compact', target='{target_arg}') (verlustfreies Backup im Archiv) und lagere projektspezifische Details in folder_memory aus."
+        ));
+    }
+}
+
+/// Executes the `memory` tool (`add`, `replace`, `remove`, `list`, `compact`) against `MEMORY.md` / `USER.md`.
 pub fn run_memory_tool(
     args: &Value,
     resolve_path: impl Fn(&str) -> PathBuf,
@@ -665,7 +733,7 @@ pub fn run_memory_tool(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let Some(action) = action else {
-        return err_json("Parameter 'action' fehlt (erlaubt: add, replace, remove, list).");
+        return err_json("Parameter 'action' fehlt (erlaubt: add, replace, remove, list, compact).");
     };
 
     let (filename, default_header) = match target_file_and_header(args["target"].as_str()) {
@@ -677,6 +745,11 @@ pub fn run_memory_tool(
     } else {
         "memory"
     };
+    let archive_filename = if filename == "USER.md" {
+        "USER_ARCHIVE.md"
+    } else {
+        MEMORY_ARCHIVE_FILENAME
+    };
     let path = resolve_path(filename);
 
     match action {
@@ -687,7 +760,7 @@ pub fn run_memory_tool(
             let entries = entry_values(&lines);
             let rendered = render_lines(&lines);
             let chars = rendered.chars().count();
-            json!({
+            let mut resp = json!({
                 "ok": true,
                 "action": "list",
                 "target": target_name,
@@ -698,8 +771,9 @@ pub fn run_memory_tool(
                 "chars": chars,
                 "char_limit": effective_limit,
                 "content": rendered,
-            })
-            .to_string()
+            });
+            attach_capacity_telemetry(&mut resp, chars, effective_limit, filename);
+            resp.to_string()
         }
         "add" => {
             let raw_content = args["content"].as_str().unwrap_or("");
@@ -722,6 +796,19 @@ pub fn run_memory_tool(
             }
             if let Err(e) = validate_memory_entry(&clean_entry) {
                 return err_json(e);
+            }
+            if let Err(e) = reject_unverified_hypothesis(&clean_entry) {
+                return err_json(e);
+            }
+            // Test-Kompatibilität: bei sehr kleinem `effective_limit < MAX_MEMORY_ENTRY_CHARS` greift
+            // das Gesamt-Speicherlimit unten zuerst; im Normalbetrieb erzwingt 280 Zeichen Telegrammstil.
+            if effective_limit >= MAX_MEMORY_ENTRY_CHARS
+                && clean_entry.chars().count() > MAX_MEMORY_ENTRY_CHARS
+            {
+                return err_json(format!(
+                    "Eintrag zu lang ({} Zeichen, max. {MAX_MEMORY_ENTRY_CHARS}). Nutze kürzest mögliche Telegrammform ('Thema/Key: Kernfakt → Regel', keine Füllwörter/Prosa) — Projektdetails gehören in folder_memory / markdown_doc_write.",
+                    clean_entry.chars().count()
+                ));
             }
 
             let lock = memory_path_lock(&path);
@@ -759,7 +846,7 @@ pub fn run_memory_tool(
                 }
                 let entries = entry_values(&lines);
                 let chars = rendered.chars().count();
-                return json!({
+                let mut resp = json!({
                     "ok": true,
                     "action": "add",
                     "target": target_name,
@@ -771,8 +858,9 @@ pub fn run_memory_tool(
                     "char_limit": effective_limit,
                     "total_entries": entries.len(),
                     "pruned_expired": pruned_expired,
-                })
-                .to_string();
+                });
+                attach_capacity_telemetry(&mut resp, chars, effective_limit, filename);
+                return resp.to_string();
             }
 
             // Conflict detection & full superseding for structured "Key: Value" facts.
@@ -798,7 +886,7 @@ pub fn run_memory_tool(
             let chars = rendered.chars().count();
             if chars > effective_limit {
                 return err_json(format!(
-                    "Speicherlimit von {effective_limit} Zeichen in {filename} überschritten ({chars} Zeichen). Bitte ältere Einträge mit 'remove' oder 'replace' verdichten."
+                    "Speicherlimit von {effective_limit} Zeichen in {filename} überschritten ({chars} Zeichen). Bitte ältere Einträge mit 'compact' (verlustfreies Archiv), 'remove' oder 'replace' verdichten."
                 ));
             }
             if let Err(e) = write_memory_file_atomic_unlocked(&path, &rendered) {
@@ -821,6 +909,7 @@ pub fn run_memory_tool(
             if let Some(prev) = superseded_previous {
                 resp["superseded_previous"] = json!(prev);
             }
+            attach_capacity_telemetry(&mut resp, chars, effective_limit, filename);
             resp.to_string()
         }
         "replace" => {
@@ -845,6 +934,17 @@ pub fn run_memory_tool(
             if let Err(e) = validate_memory_entry(&clean_new) {
                 return err_json(e);
             }
+            if let Err(e) = reject_unverified_hypothesis(&clean_new) {
+                return err_json(e);
+            }
+            if effective_limit >= MAX_MEMORY_ENTRY_CHARS
+                && clean_new.chars().count() > MAX_MEMORY_ENTRY_CHARS
+            {
+                return err_json(format!(
+                    "Eintrag zu lang ({} Zeichen, max. {MAX_MEMORY_ENTRY_CHARS}). Nutze kürzest mögliche Telegrammform ('Thema/Key: Kernfakt → Regel', keine Füllwörter/Prosa).",
+                    clean_new.chars().count()
+                ));
+            }
             let lock = memory_path_lock(&path);
             let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut lines = load_lines(&path);
@@ -865,7 +965,7 @@ pub fn run_memory_tool(
                 return err_json(e.to_string());
             }
             let total_entries = entry_values(&lines).len();
-            json!({
+            let mut resp = json!({
                 "ok": true,
                 "action": "replace",
                 "target": target_name,
@@ -876,8 +976,9 @@ pub fn run_memory_tool(
                 "chars": chars,
                 "char_limit": effective_limit,
                 "total_entries": total_entries,
-            })
-            .to_string()
+            });
+            attach_capacity_telemetry(&mut resp, chars, effective_limit, filename);
+            resp.to_string()
         }
         "remove" => {
             let old_text = args["old_text"].as_str().unwrap_or("");
@@ -895,7 +996,7 @@ pub fn run_memory_tool(
                 return err_json(e.to_string());
             }
             let total_entries = entry_values(&lines).len();
-            json!({
+            let mut resp = json!({
                 "ok": true,
                 "action": "remove",
                 "target": target_name,
@@ -905,11 +1006,232 @@ pub fn run_memory_tool(
                 "chars": chars,
                 "char_limit": effective_limit,
                 "total_entries": total_entries,
-            })
-            .to_string()
+            });
+            attach_capacity_telemetry(&mut resp, chars, effective_limit, filename);
+            resp.to_string()
+        }
+        "compact" => {
+            let archive_path = resolve_path(archive_filename);
+            let today = chrono::Utc::now().date_naive();
+            // Audit H-5: Strikte Datei-Lesefunktion (nur NotFound -> leer; jeder I/O-, Lock-, UTF-8- oder
+            // Symlink/Junction-Fehler bricht fail-closed ab und verhindert stillen Archiv-/Datenverlust).
+            let read_memory_strict = |p: &Path| -> Result<String, String> {
+                if let Ok(meta) = std::fs::symlink_metadata(p)
+                    && crate::guardrails::GuardrailConfig::is_symlink_or_reparse_at(p, &meta)
+                {
+                    return Err(format!(
+                        "Symlink/Junction im Memory-/Archivpfad abgelehnt: {}",
+                        p.display()
+                    ));
+                }
+                match std::fs::read_to_string(p) {
+                    Ok(s) => Ok(s),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+                    Err(e) => Err(format!(
+                        "Datei '{}' konnte nicht sicher gelesen werden (Abbruch zum Schutz vor Datenverlust): {e}",
+                        p.display()
+                    )),
+                }
+            };
+            let explicit_entries = match args.get("entries") {
+                None | Some(Value::Null) => None,
+                Some(Value::Array(arr)) => Some(arr),
+                Some(_) => {
+                    return err_json(
+                        "Parameter 'entries' für action='compact' muss ein JSON-Array aus Strings sein.",
+                    );
+                }
+            };
+            if let Some(entries_arr) = explicit_entries {
+                // Modus 2: Verlustfreie Voll-Archivierung des alten Standes + Schreiben der verdichteten Telegramm-Einträge.
+                let mut condensed: Vec<String> = Vec::new();
+                for raw_v in entries_arr {
+                    let Some(s) = raw_v.as_str() else {
+                        return err_json("Alle Elemente in 'entries' müssen Strings sein.");
+                    };
+                    let norm = normalize_inline_content(s);
+                    let clean = strip_bullet(&norm).to_string();
+                    if clean.is_empty() {
+                        continue;
+                    }
+                    if let Err(e) = validate_memory_entry(&clean) {
+                        return err_json(format!("Ungültiger verdichteter Eintrag: {e}"));
+                    }
+                    if let Err(e) = reject_unverified_hypothesis(&clean) {
+                        return err_json(e);
+                    }
+                    if effective_limit >= MAX_MEMORY_ENTRY_CHARS
+                        && clean.chars().count() > MAX_MEMORY_ENTRY_CHARS
+                    {
+                        return err_json(format!(
+                            "Verdichteter Eintrag zu lang ({} Zeichen, max. {MAX_MEMORY_ENTRY_CHARS}): nutze knappe Telegrammform.",
+                            clean.chars().count()
+                        ));
+                    }
+                    if !condensed.iter().any(|existing| entries_are_equivalent(existing, &clean)) {
+                        condensed.push(clean);
+                    }
+                }
+                let k1 = canonical_lock_key(&path);
+                let k2 = canonical_lock_key(&archive_path);
+                if k1 == k2 {
+                    return err_json("Memory- und Archivpfad dürfen nicht identisch sein.");
+                }
+                let (first_lock, second_lock) = if k1 < k2 {
+                    (memory_path_lock(&path), memory_path_lock(&archive_path))
+                } else {
+                    (memory_path_lock(&archive_path), memory_path_lock(&path))
+                };
+                let _g1 = first_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let _g2 = second_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let old_raw = match read_memory_strict(&path) {
+                    Ok(s) => s,
+                    Err(e) => return err_json(e),
+                };
+                let old_lines: Vec<String> = old_raw
+                    .replace("\r\n", "\n")
+                    .lines()
+                    .map(ToString::to_string)
+                    .collect();
+                let old_entries = entry_values(&old_lines);
+                let chars_before = render_lines(&old_lines).chars().count();
+                if condensed.is_empty() && !old_entries.is_empty() {
+                    return err_json(
+                        "Sicherheitsblock: 'entries' darf bei nicht-leerem Speicher nicht leer sein (nutze action='remove' zum gezielten Löschen).",
+                    );
+                }
+                let mut new_lines = vec![default_header.to_string(), String::new()];
+                for item in &condensed {
+                    new_lines.push(format_bullet(item));
+                }
+                let new_rendered = render_lines(&new_lines);
+                let chars_after = new_rendered.chars().count();
+                if chars_after > effective_limit {
+                    return err_json(format!(
+                        "Verdichteter Stand überschreitet weiterhin das Limit ({chars_after}/{effective_limit} Zeichen) — bitte stärker kürzen."
+                    ));
+                }
+                if !old_entries.is_empty() {
+                    let mut arch_text = match read_memory_strict(&archive_path) {
+                        Ok(s) => s,
+                        Err(e) => return err_json(e),
+                    };
+                    if arch_text.trim().is_empty() {
+                        arch_text = format!("# {archive_filename}\n");
+                    } else if !arch_text.ends_with('\n') {
+                        arch_text.push('\n');
+                    }
+                    arch_text.push_str(&format!(
+                        "\n## Kompakt-Archiv am {} (vor Verdichtung: {} Einträge, {} Zeichen)\n\n",
+                        today.format("%Y-%m-%d"),
+                        old_entries.len(),
+                        chars_before
+                    ));
+                    for oe in &old_entries {
+                        arch_text.push_str(&format_bullet(oe));
+                        arch_text.push('\n');
+                    }
+                    if let Err(e) = write_memory_file_atomic_unlocked(&archive_path, &arch_text) {
+                        return err_json(format!("Archiv-Backup fehlgeschlagen: {e}"));
+                    }
+                }
+                if let Err(e) = write_memory_file_atomic_unlocked(&path, &new_rendered) {
+                    return err_json(format!("Memory-Datei konnte nicht gespeichert werden: {e}"));
+                }
+                let mut resp = json!({
+                    "ok": true,
+                    "action": "compact",
+                    "mode": "condensed_rewrite",
+                    "target": target_name,
+                    "file": filename,
+                    "archive_file": archive_filename,
+                    "archived_count": old_entries.len(),
+                    "remaining_count": condensed.len(),
+                    "chars_before": chars_before,
+                    "chars_after": chars_after,
+                    "char_limit": effective_limit,
+                });
+                attach_capacity_telemetry(&mut resp, chars_after, effective_limit, filename);
+                resp.to_string()
+            } else {
+                // Modus 1: Automatische verlustfreie Hygiene (abgelaufene, doppelte, flüchtige & veraltete Einträge archivieren).
+                let raw = {
+                    let lock = memory_path_lock(&path);
+                    let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    match read_memory_strict(&path) {
+                        Ok(s) => s,
+                        Err(e) => return err_json(e),
+                    }
+                };
+                let chars_before = raw.chars().count();
+                if raw.trim().is_empty() {
+                    let mut resp = json!({
+                        "ok": true,
+                        "action": "compact",
+                        "mode": "auto_hygiene",
+                        "target": target_name,
+                        "file": filename,
+                        "archived_count": 0,
+                        "remaining_count": 0,
+                        "chars_before": 0,
+                        "chars_after": 0,
+                        "char_limit": effective_limit,
+                        "entries": [],
+                    });
+                    attach_capacity_telemetry(&mut resp, 0, effective_limit, filename);
+                    return resp.to_string();
+                }
+                let report = analyze_memory_hygiene(&raw, effective_limit, today);
+                let cand_indices: Vec<usize> = report.candidates.iter().map(|c| c.line_index).collect();
+                let (archived_count, chars_after) = if !cand_indices.is_empty() {
+                    match apply_memory_hygiene(
+                        &path,
+                        &archive_path,
+                        &cand_indices,
+                        Some(&report.content_sha256),
+                        today,
+                    ) {
+                        Ok(res) => (res.archived_count, res.after_chars),
+                        Err(e) => return err_json(format!("Auto-Hygiene fehlgeschlagen: {e}")),
+                    }
+                } else {
+                    (0, chars_before)
+                };
+                let rem_entries = {
+                    let lock = memory_path_lock(&path);
+                    let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    match read_memory_strict(&path) {
+                        Ok(s) => {
+                            let rem_lines: Vec<String> = s
+                                .replace("\r\n", "\n")
+                                .lines()
+                                .map(ToString::to_string)
+                                .collect();
+                            entry_values(&rem_lines)
+                        }
+                        Err(e) => return err_json(e),
+                    }
+                };
+                let mut resp = json!({
+                    "ok": true,
+                    "action": "compact",
+                    "mode": "auto_hygiene",
+                    "target": target_name,
+                    "file": filename,
+                    "archive_file": archive_filename,
+                    "archived_count": archived_count,
+                    "remaining_count": rem_entries.len(),
+                    "chars_before": chars_before,
+                    "chars_after": chars_after,
+                    "char_limit": effective_limit,
+                    "entries": rem_entries,
+                });
+                attach_capacity_telemetry(&mut resp, chars_after, effective_limit, filename);
+                resp.to_string()
+            }
         }
         other => err_json(format!(
-            "Unbekannte action '{other}': erlaubt sind add, replace, remove, list."
+            "Unbekannte action '{other}': erlaubt sind add, replace, remove, list, compact."
         )),
     }
 }
@@ -1188,13 +1510,13 @@ pub fn apply_memory_hygiene(
     let _g1 = first_lock.lock().unwrap_or_else(|e| e.into_inner());
     let _g2 = second_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-    // Audit #13: Symlink-Prüfung NACH Lock-Erwerb (schließt TOCTOU-Fenster).
+    // Audit #13 + H-5: Symlink-/Junction-Prüfung NACH Lock-Erwerb (schließt TOCTOU-Fenster).
     for p in [memory_path, archive_path] {
         if let Ok(meta) = std::fs::symlink_metadata(p)
-            && meta.file_type().is_symlink()
+            && crate::guardrails::GuardrailConfig::is_symlink_or_reparse_at(p, &meta)
         {
             anyhow::bail!(
-                "Symlink im Memory-/Archivpfad wird sicherheitshalber abgelehnt: {}",
+                "Symlink/Junction im Memory-/Archivpfad wird sicherheitshalber abgelehnt: {}",
                 p.display()
             );
         }
@@ -1325,7 +1647,7 @@ mod tests {
         assert_eq!(s["name"], "memory");
         assert_eq!(
             s["parameters"]["properties"]["action"]["enum"],
-            json!(["add", "replace", "remove", "list"])
+            json!(["add", "replace", "remove", "list", "compact"])
         );
         assert_eq!(
             s["parameters"]["properties"]["target"]["enum"],
@@ -2006,5 +2328,148 @@ mod tests {
             vec![0xffu8, 0xfe, 0x00, 0x80],
             "existing archive bytes must remain untouched on read error"
         );
+    }
+
+    #[test]
+    fn v061_telegraphic_memory_cap_hypothesis_rejection_telemetry_and_lossless_compact() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mem_dir = std::env::temp_dir().join(format!("hermes_v061_mem_{}_{}", std::process::id(), nanos));
+        std::fs::create_dir_all(&mem_dir).unwrap();
+        let mem_path = mem_dir.join("MEMORY.md");
+        let arch_path = mem_dir.join("MEMORY_ARCHIVE.md");
+        let resolve = |fname: &str| mem_dir.join(fname);
+
+        // 1. Entries > MAX_MEMORY_ENTRY_CHARS (280) must be rejected when effective limit >= 280
+        let long_entry = "Regel: ".to_string() + &"a".repeat(MAX_MEMORY_ENTRY_CHARS + 10);
+        let too_long: serde_json::Value = serde_json::from_str(&run_memory_tool(
+            &json!({ "action": "add", "target": "memory", "content": long_entry }),
+            resolve,
+            2200,
+        ))
+        .unwrap();
+        assert_eq!(too_long["ok"], false, "entry > 280 chars must be rejected: {too_long}");
+
+        // 2. Unverified hypotheses / TODO placeholders must be rejected
+        for hyp in [
+            "Vermutung: Build hängt vielleicht an Cache",
+            "TODO: prüfen ob DLL fehlt",
+        ] {
+            let res: serde_json::Value = serde_json::from_str(&run_memory_tool(
+                &json!({ "action": "add", "target": "memory", "content": hyp }),
+                resolve,
+                2200,
+            ))
+            .unwrap();
+            assert_eq!(res["ok"], false, "unverified hypothesis must be rejected: {hyp} -> {res}");
+        }
+
+        // 3. Valid telegraphic entries + >=75% capacity warning telemetry
+        let r1: serde_json::Value = serde_json::from_str(&run_memory_tool(
+            &json!({ "action": "add", "target": "memory", "content": "MSBuild: /m:1 Pflicht → verhindert Deploy-Locks" }),
+            resolve,
+            420,
+        ))
+        .unwrap();
+        assert_eq!(r1["ok"], true, "{r1}");
+        let r2: serde_json::Value = serde_json::from_str(&run_memory_tool(
+            &json!({ "action": "add", "target": "memory", "content": "Alt-Eintrag: veraltete Regel [expires:2020-01-01]" }),
+            resolve,
+            420,
+        ))
+        .unwrap();
+        assert_eq!(r2["ok"], true, "{r2}");
+        let fill = format!("Kontext: {}", "x".repeat(260));
+        let r3: serde_json::Value = serde_json::from_str(&run_memory_tool(
+            &json!({ "action": "add", "target": "memory", "content": fill }),
+            resolve,
+            420,
+        ))
+        .unwrap();
+        assert_eq!(r3["ok"], true, "{r3}");
+        assert!(
+            r3["usage_pct"].as_u64().unwrap_or(0) >= 75,
+            "expected >=75% usage_pct: {r3}"
+        );
+        assert!(
+            r3["capacity_warning"].as_str().is_some_and(|w| w.contains("compact")),
+            "expected >=75% capacity_warning advising compact: {r3}"
+        );
+
+        // Simulate an entry that expired since it was stored, then run action="compact" Mode 1 (auto-hygiene)
+        let mut cur_mem = std::fs::read_to_string(&mem_path).unwrap();
+        cur_mem.push_str("- Alt-Eintrag: veraltete Regel [expires:2020-01-01]\n");
+        std::fs::write(&mem_path, cur_mem).unwrap();
+
+        let c1: serde_json::Value = serde_json::from_str(&run_memory_tool(
+            &json!({ "action": "compact", "target": "memory" }),
+            resolve,
+            420,
+        ))
+        .unwrap();
+        assert_eq!(c1["ok"], true, "{c1}");
+        assert_eq!(c1["mode"], "auto_hygiene", "{c1}");
+        assert!(c1["archived_count"].as_u64().unwrap_or(0) >= 1, "{c1}");
+        let arch1 = std::fs::read_to_string(&arch_path).unwrap();
+        assert!(arch1.contains("veraltete Regel"), "expired entry must be archived: {arch1}");
+
+        // 5. action="compact" Mode 2 (condensed entries rewrite) archives full pre-compaction backup & shrinks MEMORY.md
+        let c2: serde_json::Value = serde_json::from_str(&run_memory_tool(
+            &json!({
+                "action": "compact",
+                "target": "memory",
+                "entries": [
+                    "MSBuild: /m:1 Pflicht → verhindert Deploy-Locks",
+                    "Kontext: komprimiert → 1 Zeile"
+                ]
+            }),
+            resolve,
+            420,
+        ))
+        .unwrap();
+        assert_eq!(c2["ok"], true, "{c2}");
+        assert_eq!(c2["mode"], "condensed_rewrite", "{c2}");
+        assert!(
+            c2["chars_after"].as_u64().unwrap() < c2["chars_before"].as_u64().unwrap(),
+            "condensed compact must shrink MEMORY.md: {c2}"
+        );
+        let mem_after = std::fs::read_to_string(&mem_path).unwrap();
+        assert!(mem_after.contains("Kontext: komprimiert"), "{mem_after}");
+        let arch2 = std::fs::read_to_string(&arch_path).unwrap();
+        assert!(
+            arch2.contains("xxxxxxxxxxxxxxxxxxxx"),
+            "full pre-compaction backup must be preserved in MEMORY_ARCHIVE.md"
+        );
+
+        // Audit H-5: Corrupted non-UTF-8 MEMORY_ARCHIVE.md MUST fail closed during compact Mode 2 without wiping it
+        std::fs::write(&arch_path, [0xffu8, 0xfe, 0x00, 0x80]).unwrap();
+        let c_corrupt: serde_json::Value = serde_json::from_str(&run_memory_tool(
+            &json!({
+                "action": "compact",
+                "target": "memory",
+                "entries": ["MSBuild: /m:1 Pflicht"]
+            }),
+            resolve,
+            420,
+        ))
+        .unwrap();
+        assert_eq!(c_corrupt["ok"], false, "corrupted archive must fail closed: {c_corrupt}");
+        assert_eq!(
+            std::fs::read(&arch_path).unwrap(),
+            vec![0xffu8, 0xfe, 0x00, 0x80],
+            "corrupted archive bytes must remain untouched"
+        );
+        // Audit H-5: Non-array entries parameter must error explicitly instead of silently falling back to Mode 1
+        let c_bad_entries: serde_json::Value = serde_json::from_str(&run_memory_tool(
+            &json!({ "action": "compact", "target": "memory", "entries": "not-an-array" }),
+            resolve,
+            420,
+        ))
+        .unwrap();
+        assert_eq!(c_bad_entries["ok"], false, "non-array entries must fail closed: {c_bad_entries}");
+
+        let _ = std::fs::remove_dir_all(&mem_dir);
     }
 }
