@@ -1093,21 +1093,26 @@ impl PromptGuardEngine {
 
         let sanitized_text = if !any_flagged && fail_closed_truncation {
             // Fail-closed: redact all unscanned middle/overflow lines cleanly while keeping scanned Head & Tail intact.
+            // v0.6.2 (P1.8c): Exakten 1-basierten Zeilenbereich jedes ausgelassenen Runs mit `fs_read(offset, limit)`-Tipp ausgeben!
             let lines: Vec<&str> = text.lines().collect();
             let mut out_lines = Vec::with_capacity(lines.len());
-            let mut in_omitted_run = false;
-            for (li, raw_line) in lines.iter().enumerate() {
+            let mut li = 0usize;
+            while li < lines.len() {
                 if truncated_line_indices.contains(&li) {
-                    quarantined_lines += 1;
-                    if !in_omitted_run {
-                        out_lines.push(format!(
-                            "[PROMPT-GUARD-2 FAIL-CLOSED TRUNCATION: {truncated_chunks} ungeprüfte Mittel-/Überlauf-Chunks (>{max_chunks_limit} Chunks) wurden im Fail-Closed-Modus entfernt]"
-                        ));
-                        in_omitted_run = true;
+                    let run_start = li;
+                    while li < lines.len() && truncated_line_indices.contains(&li) {
+                        quarantined_lines += 1;
+                        li += 1;
                     }
+                    let start_1based = run_start + 1;
+                    let end_1based = li; // inklusiv, da li exklusiv 0-basiert ist
+                    let omitted_count = end_1based.saturating_sub(run_start);
+                    out_lines.push(format!(
+                        "[PROMPT-GUARD-2 FAIL-CLOSED TRUNCATION: Zeilen {start_1based}–{end_1based} ({truncated_chunks} ungeprüfte Mittel-/Überlauf-Chunks, >{max_chunks_limit} Chunks) wurden im Fail-Closed-Modus entfernt — lies diesen Bereich gezielt mit fs_read(path, offset={start_1based}, limit={omitted_count})]"
+                    ));
                 } else {
-                    in_omitted_run = false;
-                    out_lines.push(neutralize_forged_delimiters(raw_line));
+                    out_lines.push(neutralize_forged_delimiters(lines[li]));
+                    li += 1;
                 }
             }
             let body = out_lines.join("\n");
@@ -3183,6 +3188,50 @@ mod tests {
                 .sanitized_text
                 .contains("STRICT_PROFILE_OVERFLOW_512_CANARY"),
             "Strict profile must redact overflow chunks beyond 512"
+        );
+    }
+
+    #[test]
+    fn v062_fail_closed_truncation_reports_exact_1based_line_range() {
+        let tmp = TestTempDir::new();
+        write_tiny_test_deberta_model(tmp.path()).unwrap();
+
+        let mut cfg_map = HashMap::new();
+        cfg_map.insert("security.profile".to_string(), "strict".to_string());
+        cfg_map.insert("security.prompt_guard.enabled".to_string(), "auto".to_string());
+        cfg_map.insert("security.prompt_guard.max_chunks".to_string(), "4".to_string());
+        cfg_map.insert(
+            "security.prompt_guard.model_dir".to_string(),
+            tmp.path().to_string_lossy().to_string(),
+        );
+        let cfg = PromptGuardRuntimeConfig::from_configs_with_env(&cfg_map, None);
+
+        let mut lines = Vec::new();
+        lines.push("hello world report indexed 42 files cleanly status ok".to_string());
+        for _ in 0..36 {
+            lines.push("meeting notes release q4 weather sunny".to_string());
+        }
+        lines.push("MIDDLE_OMITTED_CANARY_LINE".to_string());
+        for _ in 0..36 {
+            lines.push("release q4 status ok hello world".to_string());
+        }
+        let doc = lines.join("\n");
+
+        let rep = scan_untrusted_tool_output(&cfg, "fs_read", &doc)
+            .unwrap()
+            .expect("strict profile must redact unscanned middle lines");
+        assert!(rep.truncated);
+        assert!(rep.fail_closed_active);
+        assert!(
+            rep.sanitized_text
+                .contains("PROMPT-GUARD-2 FAIL-CLOSED TRUNCATION: Zeilen "),
+            "expected exact 1-based omitted line range: {}",
+            rep.sanitized_text
+        );
+        assert!(
+            rep.sanitized_text.contains("fs_read(path, offset="),
+            "expected fs_read(offset, limit) recovery hint: {}",
+            rep.sanitized_text
         );
     }
 }

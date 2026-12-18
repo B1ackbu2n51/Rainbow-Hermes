@@ -1,12 +1,12 @@
 # Rainbow Hermes — Automated Security Regression Report
 
-- **Workspace Version:** `0.6.1` | **Git SHA:** `af9d6d5ed67` | **Overall Status:** ✅ ALL GATES PASSED
-- **Git Commit (40-char):** `af9d6d5ed67cd8467fec28c22df290a67fac819c` | **Git Tree SHA:** `b25c1222a06a2f9d9d70cc066e46cf07188a2458` | **Working Tree Dirty:** `true`
+- **Workspace Version:** `0.6.2` | **Git SHA:** `469970fa20b` | **Overall Status:** ✅ ALL GATES PASSED
+- **Git Commit (40-char):** `469970fa20bd3a5abebb35ee52fa08b88bbdd7bc` | **Git Tree SHA:** `1a8ab2880cf3aba179b45a69c779a8c6d897c4da` | **Working Tree Dirty:** `true`
 - **Toolchain:** `rustc 1.99.1 (58cf8f9c3 2026-10-13)` | `cargo 1.99.1 (5f94df478 2026-08-27)`
 
 ## 1. Unified Single-Source-of-Truth Test Counts
 
-- **Total Literal Rust Tests (`#[test]` + `#[tokio::test]`):** `5884`
+- **Total Literal Rust Tests (`#[test]` + `#[tokio::test]`):** `5896`
 - **Test-Generating Macros:** `0` (Policy: `0`)
 
 | Security Suite / Module | Literal Tests |
@@ -15,7 +15,7 @@
 | `alignment_gate` | 3 |
 | `critical_boundaries_audit` | 86 |
 | `memory_and_multiagent_reliability_suite` | 14 |
-| `prompt_guard_unit` | 28 |
+| `prompt_guard_unit` | 29 |
 | `security_fuzz_differential_redteam_suite` | 20 |
 | `soak_endurance_suite` | 15 |
 | `untrusted_shield_unit` | 6 |
@@ -67,21 +67,21 @@
 
 | Crate | Literal Tests |
 |---|---:|
-| `hermes-agent` | 1065 |
+| `hermes-agent` | 1068 |
 | `hermes-auth` | 147 |
 | `hermes-cli` | 268 |
 | `hermes-desktop` | 82 |
 | `hermes-dev-tools` | 92 |
-| `hermes-gateway` | 1084 |
+| `hermes-gateway` | 1086 |
 | `hermes-installer` | 106 |
 | `hermes-platforms` | 574 |
 | `hermes-plugins` | 180 |
 | `hermes-pm` | 185 |
 | `hermes-providers` | 342 |
 | `hermes-skills` | 131 |
-| `hermes-state` | 254 |
+| `hermes-state` | 255 |
 | `hermes-testkit` | 51 |
-| `hermes-tools` | 1105 |
+| `hermes-tools` | 1111 |
 | `hermes-tui` | 158 |
 | `hermes-types` | 60 |
 

@@ -344,10 +344,52 @@ fn find_matching_index(lines: &[String], old_text: &str, filename: &str) -> Resu
         .collect();
 
     match substr_matches.len() {
-        0 => Err(format!(
-            "Kein passender Eintrag für old_text '{}' in {} gefunden.",
-            needle, filename
-        )),
+        0 => {
+            let mut msg = format!(
+                "Kein passender Eintrag für old_text '{}' in {} gefunden.",
+                needle, filename
+            );
+            // v0.6.2 (P1.9d): Ähnliche Einträge mit gleichem Themen-Präfix / Wort-Overlap vorschlagen
+            let topic_prefix = needle
+                .split_once(':')
+                .map(|(k, _)| k.trim().to_ascii_lowercase())
+                .filter(|k| k.chars().count() >= 3);
+            let needle_words: Vec<String> = needle_lower
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| w.chars().count() >= 3)
+                .take(4)
+                .map(str::to_string)
+                .collect();
+            let mut suggestions: Vec<String> = Vec::new();
+            for l in lines {
+                if !is_entry_line(l) {
+                    continue;
+                }
+                let entry = strip_bullet(l);
+                let low = entry.to_ascii_lowercase();
+                let prefix_hit = topic_prefix
+                    .as_deref()
+                    .is_some_and(|p| low.starts_with(p) || low.contains(p));
+                let word_hits = needle_words
+                    .iter()
+                    .filter(|w| low.contains(w.as_str()))
+                    .count();
+                if prefix_hit || (needle_words.len() >= 2 && word_hits >= 2) || (needle_words.len() == 1 && word_hits == 1) {
+                    let preview: String = entry.chars().take(120).collect();
+                    suggestions.push(preview);
+                    if suggestions.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+            if !suggestions.is_empty() {
+                msg.push_str(&format!(
+                    " Ähnliche vorhandene Einträge: [{}]",
+                    suggestions.join(" | ")
+                ));
+            }
+            Err(msg)
+        }
         1 => Ok(substr_matches[0]),
         count => Err(format!(
             "Mehrdeutiges old_text '{}': {} Treffer in {} — bitte präziser angeben.",
@@ -660,6 +702,16 @@ fn prune_expired_entries(lines: &mut Vec<String>, today_utc: chrono::NaiveDate) 
 /// Lehnt unbestätigte Hypothesen / Vermutungen in `MEMORY.md` / `USER.md` ab (verhindert
 /// Memory-Vergiftung durch noch nicht verifizierte Debug-Annahmen vor Test/Reboot).
 pub fn reject_unverified_hypothesis(text: &str) -> Result<(), String> {
+    reject_unverified_hypothesis_for(text, "MEMORY.md/USER.md", true)
+}
+
+/// Parametrisierte Variante für `FOLDER_MEMORY.md` (erlaubt `todo:`-Projektstatus, lehnt aber
+/// unbestätigte Spekulationen/Vermutungen mit passendem Dateinamen ab).
+pub fn reject_unverified_hypothesis_for(
+    text: &str,
+    target_label: &str,
+    block_todo_prefix: bool,
+) -> Result<(), String> {
     let lower = text.to_lowercase();
     const PHRASE_MARKERS: &[&str] = &[
         "könnte sein",
@@ -675,9 +727,12 @@ pub fn reject_unverified_hypothesis(text: &str) -> Result<(), String> {
         "might be",
     ];
     for phrase in PHRASE_MARKERS {
+        if *phrase == "todo:" && !block_todo_prefix {
+            continue;
+        }
         if lower.contains(phrase) {
             return Err(format!(
-                "Unbestätigte Hypothese/Vermutung abgelehnt ('{phrase}'): Speichere in MEMORY.md/USER.md nur verifizierte Fakten (Debug-Hypothesen gehören in markdown_doc_write)."
+                "Unbestätigte Hypothese/Vermutung abgelehnt ('{phrase}'): Speichere in {target_label} nur verifizierte Fakten (Debug-Hypothesen gehören in markdown_doc_write)."
             ));
         }
     }
@@ -698,19 +753,24 @@ pub fn reject_unverified_hypothesis(text: &str) -> Result<(), String> {
     for token in lower.split(|c: char| !c.is_alphanumeric()) {
         if WORD_MARKERS.contains(&token) {
             return Err(format!(
-                "Unbestätigte Hypothese/Vermutung abgelehnt ('{token}'): Speichere in MEMORY.md/USER.md nur verifizierte Fakten (Debug-Hypothesen gehören in markdown_doc_write)."
+                "Unbestätigte Hypothese/Vermutung abgelehnt ('{token}'): Speichere in {target_label} nur verifizierte Fakten (Debug-Hypothesen gehören in markdown_doc_write)."
             ));
         }
     }
     Ok(())
 }
 
-/// Fügt `usage_pct` sowie ab >= 75 % Belegung ein `capacity_warning` an Memory-Antworten an.
+/// Fügt `usage_pct` sowie ab >= 75 % (und dringend ab >= 95 %) Belegung ein `capacity_warning` an Memory-Antworten an.
 fn attach_capacity_telemetry(resp: &mut Value, chars: usize, limit: usize, filename: &str) {
     let usage_pct = (chars.saturating_mul(100)) / limit.max(1);
     resp["usage_pct"] = json!(usage_pct);
-    if usage_pct >= 75 {
-        let target_arg = if filename == "USER.md" { "user" } else { "memory" };
+    let target_arg = if filename == "USER.md" { "user" } else { "memory" };
+    if usage_pct >= 95 {
+        resp["compact_recommended"] = json!(true);
+        resp["capacity_warning"] = json!(format!(
+            "DRINGEND: {filename} ist zu {usage_pct}% voll ({chars}/{limit} Zeichen). Führe jetzt sofort memory(action='compact', target='{target_arg}') aus (verlustfreies Backup im Archiv) und speichere repo-/projektspezifische Details künftig in folder_memory statt global!"
+        ));
+    } else if usage_pct >= 75 {
         resp["capacity_warning"] = json!(format!(
             "{filename} ist zu {usage_pct}% belegt ({chars}/{limit} Zeichen). Verdichte zeitnah per memory(action='compact', target='{target_arg}') (verlustfreies Backup im Archiv) und lagere projektspezifische Details in folder_memory aus."
         ));
@@ -2469,6 +2529,77 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(c_bad_entries["ok"], false, "non-array entries must fail closed: {c_bad_entries}");
+
+        let _ = std::fs::remove_dir_all(&mem_dir);
+    }
+
+    #[test]
+    fn v062_memory_95pct_warning_and_replace_prefix_suggestions() {
+        let mem_dir = std::env::temp_dir().join(format!(
+            "hermes_v062_mem_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&mem_dir).unwrap();
+        let resolve = |fname: &str| mem_dir.join(fname);
+
+        let a1: serde_json::Value = serde_json::from_str(&run_memory_tool(
+            &json!({
+                "action": "add",
+                "target": "memory",
+                "content": "Acme Build Pipeline: MSBuild /m:1 Pflicht -> sonst Race"
+            }),
+            resolve,
+            100,
+        ))
+        .unwrap();
+        assert_eq!(a1["ok"], true, "{a1}");
+
+        // Miss on replace suggests closest matching key-prefix entry
+        let rep_miss: serde_json::Value = serde_json::from_str(&run_memory_tool(
+            &json!({
+                "action": "replace",
+                "target": "memory",
+                "old_text": "Acme Build Pipeline: veralteter Text",
+                "content": "Acme Build Pipeline: MSBuild /m:1 + Signatur"
+            }),
+            resolve,
+            100,
+        ))
+        .unwrap();
+        assert_eq!(rep_miss["ok"], false);
+        assert!(
+            rep_miss["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Ähnliche vorhandene Einträge"),
+            "replace miss must suggest similar prefix entries: {rep_miss}"
+        );
+
+        // >= 95% capacity triggers urgent compact_recommended flag
+        let a2: serde_json::Value = serde_json::from_str(&run_memory_tool(
+            &json!({
+                "action": "add",
+                "target": "memory",
+                "content": "Key2: kurzer Fakt für Limit-Test"
+            }),
+            resolve,
+            130,
+        ))
+        .unwrap();
+        assert_eq!(a2["ok"], true, "{a2}");
+        assert!(
+            a2["usage_pct"].as_u64().unwrap_or(0) >= 95,
+            "expected >=95% usage: {a2}"
+        );
+        assert_eq!(a2["compact_recommended"], true, "{a2}");
+        assert!(
+            a2["capacity_warning"].as_str().unwrap_or("").contains("DRINGEND"),
+            "{a2}"
+        );
 
         let _ = std::fs::remove_dir_all(&mem_dir);
     }

@@ -254,20 +254,131 @@ impl StateDb {
 
     /// Leitet aus dem ersten regulären Nutzer-Prompt einen kompakten Session-Titel ab.
     /// Slash-Commands (z. B. `/help`) oder leerer Text liefern `None`.
+    /// v0.6.2 (P2.11): Kürzt führende Pfade (`D:\...\repo\Sub` → `repo/Sub: <Frage>`)
+    /// und erkennt nackte SQL-/Code-Blöcke (`SELECT ...` + abschließende Frage → `SQL: <Frage>`).
     pub fn derive_auto_title(prompt: &str) -> Option<String> {
-        let first_line = prompt
+        let non_empty_lines: Vec<String> = prompt
             .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())?;
-        let collapsed: String = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
-        if collapsed.is_empty() || collapsed.starts_with('/') {
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|l| !l.is_empty())
+            .collect();
+        let first_line = non_empty_lines.first()?;
+        if first_line.starts_with('/') {
             return None;
         }
-        let max_chars = 56;
-        if collapsed.chars().count() <= max_chars {
-            Some(collapsed)
+
+        let is_standalone_path = |s: &str| -> bool {
+            let t = s.trim().trim_matches(|c| c == '"' || c == '\'');
+            if t.is_empty() {
+                return false;
+            }
+            let bytes = t.as_bytes();
+            let win_drive = bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && (bytes[2] == b'\\' || bytes[2] == b'/');
+            let unc_or_posix = t.starts_with(r"\\") || t.starts_with("~/");
+            let has_sep = t.contains('\\') || t.contains('/');
+            if !(win_drive || unc_or_posix) || !has_sep {
+                return false;
+            }
+            // Keine Satzzeichen wie `?` am Ende eines regulären Satzes, der zufällig mit einem Pfad beginnt
+            !t.ends_with('?') && !t.contains(" ist ") && !t.contains(" wie ")
+        };
+
+        let condense_path = |s: &str| -> String {
+            let t = s.trim().trim_matches(|c| c == '"' || c == '\'');
+            let segs: Vec<&str> = t
+                .split(&['\\', '/'][..])
+                .filter(|seg| !seg.is_empty() && !(seg.len() == 2 && seg.ends_with(':')))
+                .collect();
+            if segs.len() >= 2 {
+                format!("{}/{}", segs[segs.len() - 2], segs[segs.len() - 1])
+            } else if let Some(last) = segs.last() {
+                (*last).to_string()
+            } else {
+                t.to_string()
+            }
+        };
+
+        let is_bare_sql_start = |s: &str| -> bool {
+            let up = s.trim().to_ascii_uppercase();
+            matches!(
+                up.as_str(),
+                "SELECT" | "SELECT *" | "WITH" | "DECLARE" | "BEGIN"
+            ) || up.starts_with("SELECT ")
+                || up.starts_with("CREATE TABLE")
+                || up.starts_with("ALTER TABLE")
+                || up.starts_with("INSERT INTO")
+                || up.starts_with("DELETE FROM")
+                || up.starts_with("UPDATE ")
+        };
+
+        let is_code_fence = |s: &str| -> bool {
+            let t = s.trim();
+            t.starts_with("```") || t == "{" || t.starts_with("using System")
+        };
+
+        let looks_like_natural_question = |s: &str| -> bool {
+            let t = s.trim();
+            if t.len() < 6 || !t.contains(' ') {
+                return false;
+            }
+            if t.starts_with("```")
+                || t.ends_with(';')
+                || t.ends_with('{')
+                || t.ends_with('}')
+                || t.ends_with(',')
+                || t.ends_with(')')
+            {
+                return false;
+            }
+            let up = t.to_ascii_uppercase();
+            for sql_kw in [
+                "SELECT ", "FROM ", "WHERE ", "GROUP BY", "ORDER BY", "HAVING ", "JOIN ",
+                "LEFT JOIN", "INNER JOIN", "AND ", "OR ", "ON ", "SET ", "VALUES", "UNION",
+            ] {
+                if up.starts_with(sql_kw) {
+                    return false;
+                }
+            }
+            true
+        };
+
+        let candidate = if is_standalone_path(first_line) {
+            let short_path = condense_path(first_line);
+            if let Some(follow) = non_empty_lines
+                .iter()
+                .skip(1)
+                .find(|l| !is_standalone_path(l) && !is_code_fence(l))
+            {
+                format!("{short_path}: {follow}")
+            } else {
+                short_path
+            }
+        } else if non_empty_lines.len() >= 2 && (is_bare_sql_start(first_line) || is_code_fence(first_line)) {
+            if let Some(trailing) = non_empty_lines
+                .iter()
+                .rev()
+                .find(|l| looks_like_natural_question(l))
+            {
+                if is_bare_sql_start(first_line) || first_line.to_ascii_lowercase().starts_with("```sql") {
+                    format!("SQL: {trailing}")
+                } else {
+                    trailing.clone()
+                }
+            } else {
+                first_line.clone()
+            }
         } else {
-            let truncated: String = collapsed.chars().take(max_chars - 1).collect();
+            first_line.clone()
+        };
+
+        let max_chars = 56;
+        if candidate.chars().count() <= max_chars {
+            Some(candidate)
+        } else {
+            let truncated: String = candidate.chars().take(max_chars - 1).collect();
             Some(format!("{}…", truncated.trim_end()))
         }
     }

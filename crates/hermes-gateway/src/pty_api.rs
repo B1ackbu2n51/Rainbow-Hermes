@@ -467,12 +467,35 @@ impl PtyRegistry {
         out
     }
 
-    /// v0.6.1: Liest ANSI-bereinigte Zeilen aus dem Replay-Puffer der zuletzt aktiven offenen
-    /// In-App-PTY-Session (Fallback für `read_terminal`, falls die SPA noch keinen Snapshot pushte).
+    /// v0.6.1 + v0.6.2 (P1.6): Liest ANSI-bereinigte Zeilen aus dem Replay-Puffer der zuletzt
+    /// aktiven offenen In-App-PTY-Session. Bei gesetzter `chat_session_id` werden strikt NUR
+    /// PTY-Sessions dieser Chat-Session berücksichtigt (verhindert Cross-Session-Leaks!).
     pub fn read_latest_session_lines(&self) -> Option<Vec<String>> {
+        self.read_latest_session_lines_for_chat(None)
+    }
+
+    pub fn read_latest_session_lines_for_chat(
+        &self,
+        chat_session_id: Option<&str>,
+    ) -> Option<Vec<String>> {
+        let filter_sid = match chat_session_id {
+            Some(raw) => {
+                let t = raw.trim();
+                // Audit HIGH-4: Leere `Some("")` muss Fail-Closed abbrechen (kein Wildcard-Leak!)
+                if t.is_empty() {
+                    return None;
+                }
+                Some(t)
+            }
+            None => None,
+        };
         let latest = {
             let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             map.values()
+                .filter(|s| match filter_sid {
+                    Some(sid) => s.chat_session_id.as_deref() == Some(sid),
+                    None => true,
+                })
                 .max_by(|a, b| {
                     a.created_at
                         .partial_cmp(&b.created_at)

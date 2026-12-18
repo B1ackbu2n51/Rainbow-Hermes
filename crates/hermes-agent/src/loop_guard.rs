@@ -349,7 +349,7 @@ impl LoopGuard {
         }
     }
 
-    fn reset_window(&mut self) {
+    pub(crate) fn reset_window(&mut self) {
         self.last_error_sig = None;
         self.consecutive_error_repeats = 0;
         self.consecutive_any_errors = 0;

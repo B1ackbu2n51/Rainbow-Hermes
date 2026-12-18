@@ -113,14 +113,15 @@ impl AgentLoop {
                 "type": "function",
                 "function": {
                     "name": "fs_write",
-                    "description": "Schreibt oder modifiziert eine lokale Datei.",
+                    "description": "Schreibt oder modifiziert eine lokale Datei. Alternativ zu `content` kopiert `source_path` (z. B. `/sandbox/datei.cs` oder `/attachments/datei.cs`) Rohbytes verlustfrei 1:1 inkl. UTF-8-BOM & CRLF.",
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "path": { "type": "string" },
-                            "content": { "type": "string" }
+                            "path": { "type": "string", "description": "Zielpfad der Datei" },
+                            "content": { "type": "string", "description": "Zu schreibender Textinhalt (erforderlich, sofern `source_path` nicht gesetzt ist)" },
+                            "source_path": { "type": "string", "description": "Optionaler Quellpfad für verlustfreies 1:1-Byte-Kopieren (z. B. '/sandbox/out.cs' -> Projektordner) ohne `content` neu zu generieren" }
                         },
-                        "required": ["path", "content"]
+                        "required": ["path"]
                     }
                 }
             }),
@@ -174,6 +175,10 @@ impl AgentLoop {
                                 "type": "array",
                                 "items": { "type": "string" },
                                 "description": "Optionale Ausschluss-Globs für Ordner/Dateien (z. B. ['Deploy/**', '_backup_*', '*.min.js'])"
+                            },
+                            "case_insensitive": {
+                                "type": "boolean",
+                                "description": "Optional (nur target=content): true ignoriert Groß-/Kleinschreibung im Regex-Pattern (Standard: false)."
                             },
                             "limit": {
                                 "type": "integer",
@@ -267,7 +272,7 @@ impl AgentLoop {
                 "type": "function",
                 "function": {
                     "name": "execute_code",
-                    "description": "Führt Python-Code in einem persistenten Kernel aus (Zustand wie Variablen und Imports bleibt zwischen Aufrufen erhalten). Für Berechnungen, Datenverarbeitung und mehrzeilige Logik. Mit reset=true startet der Kernel frisch.",
+                    "description": "Führt Python-Code in einem persistenten lokalen Host-Python-Kernel aus (NICHT im Docker-/WSL-Container!). Für `/sandbox`- oder `/attachments`-Dateien in Python immer `os.environ['HERMES_SANDBOX_DIR']` bzw. `os.environ['HERMES_ATTACHMENTS_DIR']` nutzen (nicht literal '/sandbox') — oder direkt `fs_read`/`fs_write(source_path=...)` verwenden. Mit reset=true startet der Kernel frisch.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -616,11 +621,12 @@ impl AgentLoop {
                             "action": {"type": "string", "description": "spawn (Default) | status | wait | result | list | stop"},
                             "goal": {"type": "string", "description": "Selbstständige, vollständige Aufgabenbeschreibung für den Subagenten (Pflicht bei spawn)."},
                             "context": {"type": "string", "description": "Hintergrund, den der Subagent braucht: Pfade, Fehlermeldungen, Constraints, erwartetes Ausgabeformat."},
-                            "role": {"type": "string", "description": "Optionale Aufgaben-Rolle aus der Subagenten-Matrix (z. B. 'lesen', 'analyse', 'coding', 'review')."},
+                            "role": {"type": "string", "description": "Optionale Aufgaben-Rolle aus der Subagenten-Matrix (z. B. 'lesen', 'analyse', 'coding', 'review', 'web')."},
+                            "cwd": {"type": "string", "description": "Optionales Start-Arbeitsverzeichnis für den Subagenten (muss innerhalb der für den Subagenten erlaubten Lese-Ordner liegen, z. B. ein konfiguriertes Projekt-/Arbeitsverzeichnis)."},
                             "profile": {"type": "string", "description": "Optionales Ziel-Profil für diesen Subagenten (überschreibt Matrix-Zuordnung; z. B. 'default' oder ein angelegtes Profil)."},
                             "id": {"type": "string", "description": "Delegation-ID (für status/wait/result/stop)."},
                             "wait": {"type": "boolean", "description": "Empfohlen bei spawn (seriell): wartet synchron bis zu wait_seconds auf das Subagent-Ergebnis."},
-                            "wait_seconds": {"type": "integer", "description": "Wartezeit in Sekunden für action=wait oder spawn mit wait=true (1-300, Default 60)."},
+                            "wait_seconds": {"type": "integer", "description": "Wartezeit in Sekunden für action=wait oder spawn mit wait=true (1-300, Default 180 bei spawn wait=true)."},
                             "offset": {"type": "integer", "description": "Zeichen-Offset für action=result (Standard: 0)."},
                             "limit": {"type": "integer", "description": "Max. Zeichen für action=result (1-32000, Standard: 16000)."}
                         }
@@ -777,8 +783,8 @@ impl AgentLoop {
                             },
                             "mode": {
                                 "type": "string",
-                                "enum": ["overwrite", "append"],
-                                "description": "overwrite (Standard: vollständigen aktuellen Stand schreiben) oder append (zeitgestempelten Fortschrittsabschnitt anhängen)."
+                                "enum": ["overwrite", "append", "list", "read"],
+                                "description": "overwrite (Standard: vollständigen Stand schreiben), append (zeitgestempelten Fortschrittsabschnitt an bestehendes Dokument anhängen), list (vorhandene `.hermes-docs/*.md` auflisten, nur lesend) oder read (ein Dokument lesen, nur lesend)."
                             },
                             "path": {
                                 "type": "string",
@@ -791,10 +797,10 @@ impl AgentLoop {
                             },
                             "target_dir": {
                                 "type": "string",
-                                "description": "Optionaler expliziter schreibbarer Ziel-Projektordner (z. B. Kunden-Repo), wenn der aktive Standard-Workspace davon abweicht."
+                                "description": "Optionaler expliziter Ziel-Projektordner (z. B. Kunden-Repo), wenn der aktive Standard-Workspace davon abweicht."
                             }
                         },
-                        "required": ["title", "content"]
+                        "required": []
                     }
                 }
             }),

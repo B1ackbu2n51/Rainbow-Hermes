@@ -392,7 +392,13 @@ pub fn classify_risk(
                 _ => RiskLevel::Mutating,
             }
         }
-        "markdown_doc_write" => RiskLevel::Mutating,
+        "markdown_doc_write" => {
+            let mode = args["mode"].as_str().unwrap_or("write").to_ascii_lowercase();
+            match mode.as_str() {
+                "read" | "list" => RiskLevel::Safe,
+                _ => RiskLevel::Mutating,
+            }
+        }
         // Autonome Goals: list/get sind Safe, Mutationen sind Mutating
         "goal_manage" => {
             let action = args["action"].as_str().unwrap_or("list").to_ascii_lowercase();

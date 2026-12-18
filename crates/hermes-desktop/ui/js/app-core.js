@@ -2584,29 +2584,24 @@
                 }
                 const mime = file.type || '';
                 const isImage = mime.startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp)$/i.test(file.name || '');
+                const isTextLike = !isImage && isTextAttachmentFile(file);
                 const reader = new FileReader();
-                if (!isImage && isTextAttachmentFile(file)) {
-                    reader.onload = function(ev) {
-                        addAttachment({
-                            name: file.name || 'datei.txt',
-                            mime: mime || 'text/plain',
-                            size: file.size || String(ev.target.result || '').length,
-                            textContent: String(ev.target.result || ''),
-                            dataUrl: ''
-                        });
-                    };
-                    reader.readAsText(file);
-                } else {
-                    reader.onload = function(ev) {
-                        addAttachment({
-                            name: file.name || (isImage ? 'bild.png' : 'datei.bin'),
-                            mime: mime || (isImage ? 'image/png' : 'application/octet-stream'),
-                            size: file.size || undefined,
-                            dataUrl: String(ev.target.result || '')
-                        });
-                    };
-                    reader.readAsDataURL(file);
-                }
+                // v0.6.2 (P1.7a + Audit MEDIUM-7): Immer Rohbytes via readAsDataURL übertragen (auch für Textdateien),
+                // damit UTF-8-BOM (`EF BB BF`), Legacy-CP1252-Bytes und 0-Byte-Dateien 1:1 in `/attachments` erhalten bleiben!
+                const effMime = mime || (isImage ? 'image/png' : (isTextLike ? 'text/plain' : 'application/octet-stream'));
+                reader.onload = function(ev) {
+                    let dataUrl = String(ev.target.result || '');
+                    if (dataUrl === '' || dataUrl === 'data:') {
+                        dataUrl = `data:${effMime};base64,`;
+                    }
+                    addAttachment({
+                        name: file.name || (isImage ? 'bild.png' : (isTextLike ? 'datei.txt' : 'datei.bin')),
+                        mime: effMime,
+                        size: typeof file.size === 'number' ? file.size : undefined,
+                        dataUrl
+                    });
+                };
+                reader.readAsDataURL(file);
             }
         }
 

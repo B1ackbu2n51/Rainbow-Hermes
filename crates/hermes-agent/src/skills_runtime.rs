@@ -1171,16 +1171,36 @@ fn tokenize_for_skill_match(text: &str) -> std::collections::HashSet<String> {
         alnum_buf.push(c);
     }
 
-    // v0.6.1: Bindestrich-Komposita vor dem Split normalisieren (`e-invoice` -> `einvoice`,
-    // `e-rechnung` -> `erechnung`, `tl-15`/`tl-16` -> `tl15`/`tl16`).
+    // v0.6.1 + v0.6.2 (Item 14): Bindestrich-Komposita & häufige Tippfehler vor dem Split normalisieren
     let pre_norm = text
         .to_ascii_lowercase()
         .replace("e-invoice", "einvoice")
+        .replace("e-inovice", "einvoice")
         .replace("e-rechnung", "erechnung")
+        .replace("x-rechnung", "xrechnung")
+        .replace("factur-x", "facturx")
+        .replace("z-ugferd", "zugferd")
         .replace("tl-15", "tl15")
         .replace("tl-16", "tl16")
         .replace("tl-13", "tl13")
         .replace("tl-14", "tl14");
+
+    // v0.6.2: Eingebettete Versions-Marker wie `TLCustomV16` / `E3V13` / `TL15` erhalten,
+    // die sonst beim CamelCase+Ziffern-Split (`V 16`) das einbuchstabige `v` verlieren würden!
+    for ver in ["12", "13", "14", "15", "16", "17"] {
+        let v_pat = format!("v{ver}");
+        let tl_pat = format!("tl{ver}");
+        if pre_norm.contains(&v_pat) {
+            out.insert(v_pat);
+            out.insert(ver.to_string());
+        }
+        if pre_norm.contains(&tl_pat) {
+            out.insert(tl_pat);
+            out.insert(format!("v{ver}"));
+            out.insert(ver.to_string());
+            out.insert("timeline".to_string());
+        }
+    }
 
     for raw_seg in [text, pre_norm.as_str(), alnum_buf.as_str(), camel_buf.as_str()] {
         for piece in raw_seg.split(|c: char| !c.is_alphanumeric()) {
@@ -1210,16 +1230,17 @@ fn tokenize_for_skill_match(text: &str) -> std::collections::HashSet<String> {
                 if t == "tl16" {
                     out.insert("timeline".to_string());
                 }
-            } else if t.starts_with("anpassung") || t.contains("customiz") || t == "tlcustom" {
+            } else if t.starts_with("anpassung") || t.contains("customiz") || t == "tlcustom" || t == "tlcustomv" {
                 out.insert("customizing".to_string());
                 out.insert("customization".to_string());
                 out.insert("custom".to_string());
-                if t == "tlcustom" {
+                if t.starts_with("tlcustom") {
                     out.insert("timeline".to_string());
                 }
             } else if t.contains("rechnung")
                 || t == "zugferd"
                 || t == "xrechnung"
+                || t == "facturx"
                 || t == "einvoice"
                 || t == "invoice"
             {
@@ -1236,6 +1257,13 @@ fn tokenize_for_skill_match(text: &str) -> std::collections::HashSet<String> {
             } else if t == "strukturanalyse" || t == "graphify" || t == "knowledgebase" {
                 out.insert("strukturanalyse".to_string());
                 out.insert("graph".to_string());
+            }
+        }
+    }
+    if out.contains("timeline") {
+        for ver in ["12", "13", "14", "15", "16", "17"] {
+            if out.contains(ver) {
+                out.insert(format!("v{ver}"));
             }
         }
     }
@@ -1349,10 +1377,108 @@ pub fn select_and_preload_skills_for_turn(
         .map(tokenize_for_skill_match)
         .unwrap_or_default();
     let mut query_tokens = prompt_tokens.clone();
-    // Versionserkennung darf Prompt + CWD nutzen (z. B. `TLCustom16`), aber generische CWD-Tokens
-    // treiben keinen isolierten Preload ohne Prompt-Anker.
+    // v0.6.2 (Item 14 + Audit LOW-3): Rohe SQL-Snippets (`SELECT ... FROM ...`) nur bei echter
+    // Reihenfolge (`select` vor `from` innerhalb von 40 Wörtern) + konkretem SQL-Indikator erkennen,
+    // damit normale englische Sätze ("select an option from the menu") keinen Fehlalarm auslösen.
+    let has_raw_sql_query = {
+        let raw_words: Vec<&str> = prompt_lower
+            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '.' && c != '*')
+            .filter(|w| !w.is_empty())
+            .collect();
+        let select_pos = raw_words.iter().position(|w| *w == "select");
+        let from_after = select_pos.and_then(|sp| {
+            raw_words[sp + 1..]
+                .iter()
+                .take(40)
+                .position(|w| *w == "from")
+                .map(|rel| sp + 1 + rel)
+        });
+        if let (Some(sp), Some(fp)) = (select_pos, from_after) {
+            let has_sql_cue = prompt_lower.contains(';')
+                || raw_words[sp..].iter().take(60).any(|w| {
+                    matches!(
+                        *w,
+                        "*" | "where"
+                            | "join"
+                            | "inner"
+                            | "left"
+                            | "right"
+                            | "group"
+                            | "order"
+                            | "distinct"
+                            | "top"
+                            | "having"
+                            | "union"
+                            | "as"
+                    ) || (w.contains('.')
+                        && w.split('.').all(|seg| {
+                            !seg.is_empty() && seg.chars().all(|c| c.is_alphanumeric() || c == '_')
+                        }))
+                });
+            fp > sp && has_sql_cue
+        } else {
+            false
+        }
+    };
+    if has_raw_sql_query {
+        query_tokens.insert("sql".to_string());
+    }
+    // Versionserkennung nutzt Prompt + CWD sowie Projekt-Marker (`.dsd`/`.dataset`/`global.props`)
+    // AUSSCHLIESSLICH im bereits validierten `workspace_cwd` (Audit HIGH-2: niemals beliebige
+    // Pfade aus dem ungeprüften `user_prompt` auf dem Host-Dateisystem proben oder `parent()` verlassen!).
     let mut version_tokens = prompt_tokens.clone();
     version_tokens.extend(cwd_tokens.iter().cloned());
+    if let Some(c) = cwd_trimmed {
+        let dir = std::path::Path::new(c);
+        let dir_safe = std::fs::symlink_metadata(dir)
+            .is_ok_and(|m| m.is_dir() && !hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(dir, &m));
+        if dir_safe {
+            let mut has_dsd = false;
+            let mut has_dataset = false;
+            let global_props_path = dir.join("global.props");
+            let has_global_props = std::fs::symlink_metadata(&global_props_path).is_ok_and(|m| {
+                m.is_file()
+                    && !hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(&global_props_path, &m)
+            });
+            let datasets_dir = dir.join("DataSets");
+            let mut check_dirs = vec![dir.to_path_buf()];
+            if std::fs::symlink_metadata(&datasets_dir).is_ok_and(|m| {
+                m.is_dir()
+                    && !hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(&datasets_dir, &m)
+            }) {
+                check_dirs.push(datasets_dir);
+            }
+            for cd in check_dirs {
+                let Ok(rd) = std::fs::read_dir(&cd) else {
+                    continue;
+                };
+                for e in rd.flatten().take(128) {
+                    let fname = e.file_name().to_string_lossy().to_ascii_lowercase();
+                    if fname.ends_with(".dsd") || fname.ends_with(".dsql") {
+                        has_dsd = true;
+                    } else if fname.ends_with(".dataset") {
+                        has_dataset = true;
+                    }
+                }
+            }
+            let detected_ver = if has_dsd && !has_dataset {
+                Some("v13")
+            } else if has_dataset && has_global_props {
+                Some("v16")
+            } else if has_dataset {
+                Some("v15")
+            } else {
+                None
+            };
+            if let Some(ver) = detected_ver {
+                version_tokens.insert("timeline".to_string());
+                version_tokens.insert(ver.to_string());
+                if let Some(num) = ver.strip_prefix('v') {
+                    version_tokens.insert(num.to_string());
+                }
+            }
+        }
+    }
 
     let mentions_v12_7 = version_tokens.contains("v12")
         || prompt_lower.contains("12.7")
@@ -1518,10 +1644,15 @@ pub fn select_and_preload_skills_for_turn(
             } else if nt.len() >= 5
                 && !nt.chars().any(|c| c.is_ascii_digit())
                 && query_tokens.iter().any(|qt| {
-                    qt.len() >= 5
-                        && !qt.chars().any(|c| c.is_ascii_digit())
-                        && qt.len().abs_diff(nt.len()) <= 1
-                        && damerau_levenshtein_bounded(qt, nt, 1) <= 1
+                    if qt.len() < 5
+                        || qt.chars().any(|c| c.is_ascii_digit())
+                        || qt.chars().next() != nt.chars().next()
+                    {
+                        return false;
+                    }
+                    let max_d = if qt.len() >= 8 && nt.len() >= 8 { 2 } else { 1 };
+                    qt.len().abs_diff(nt.len()) <= max_d
+                        && damerau_levenshtein_bounded(qt, nt, max_d) <= max_d
                 })
             {
                 score += 14;
@@ -1566,17 +1697,19 @@ pub fn select_and_preload_skills_for_turn(
             score += 4;
         }
 
-        // 5. Treffer auf YAML-Beschreibung (v0.6.1: Beschreibung allein ohne Name-/Tag-Anker darf
-        //    niemals über die Preload-Schwelle 22 springen — verhindert Fehlalarme wie `struktur-analyse`
-        //    auf generische Sätze wie "Erstelle mir einen Plan…").
-        let has_strong_anchor = exact_name_hit || fuzzy_slug_hit || name_hits >= 1 || tag_hits >= 2;
+        // 5. Treffer auf YAML-Beschreibung (v0.6.1 + v0.6.2: 3-Zeichen-Fachtokens wie `sql`/`dms`/`xml`/`who`/`dsd` zulassen)
+        let has_strong_anchor = exact_name_hit
+            || fuzzy_slug_hit
+            || name_hits >= 1
+            || tag_hits >= 2
+            || (has_raw_sql_query && name_tokens.iter().any(|t| t == "sql"));
         let desc_text = meta.description.as_deref().or(desc_opt.as_deref()).unwrap_or("");
         if !desc_text.is_empty() {
             let desc_tokens = tokenize_for_skill_match(desc_text);
             let desc_cap = if has_strong_anchor { 30 } else { 12 };
             let mut desc_bonus = 0i32;
             for dt in desc_tokens {
-                if dt.len() >= 4 && query_tokens.contains(&dt) {
+                if dt.len() >= 3 && !is_skill_stopword(&dt) && query_tokens.contains(&dt) {
                     desc_bonus += 6;
                     push_term(&dt);
                     if desc_bonus >= desc_cap {
@@ -1609,14 +1742,10 @@ pub fn select_and_preload_skills_for_turn(
     scored.sort_by(|a, b| b.0.score.cmp(&a.0.score).then_with(|| a.0.name.cmp(&b.0.name)));
 
     const MAX_CHARS_PER_SKILL: usize = 8_000;
+    const MAX_CHARS_HUB_INCLUDE_SKILL: usize = 20_000;
     const MAX_CHARS_EXACT_SKILL: usize = 20_000;
-    let has_exact_hit = scored.iter().any(|(_, exact)| *exact);
-    let base_total = max_preload.saturating_mul(6000).clamp(12_000, 32_000);
-    let max_total_chars: usize = if has_exact_hit {
-        base_total.max(22_000)
-    } else {
-        base_total
-    };
+    let base_total = max_preload.saturating_mul(8_000).clamp(16_000, 32_000);
+    let max_total_chars: usize = base_total.max(28_000);
 
     let mut plan = SkillPreloadPlan::default();
     let mut used_chars = 0usize;
@@ -1632,7 +1761,7 @@ pub fn select_and_preload_skills_for_turn(
             && let Ok(raw) = std::fs::read_to_string(&candidate.path)
         {
             let remaining = max_total_chars.saturating_sub(used_chars);
-            let per_skill_cap = if is_exact {
+            let per_skill_cap = if is_exact || root_preloads == 0 {
                 MAX_CHARS_EXACT_SKILL
             } else {
                 MAX_CHARS_PER_SKILL
@@ -1668,13 +1797,22 @@ pub fn select_and_preload_skills_for_turn(
                         6,
                     )
                 {
-                    for (sub_name, sub_path, sub_raw, _depth) in bundle.items.into_iter().skip(1) {
+                    for (sub_idx, (sub_name, sub_path, sub_raw, _depth)) in
+                        bundle.items.into_iter().skip(1).enumerate()
+                    {
                         let sub_lower = sub_name.to_ascii_lowercase();
                         if !preloaded_lower.insert(sub_lower) {
                             continue;
                         }
                         let rem = max_total_chars.saturating_sub(used_chars);
-                        let sub_budget = rem.min(MAX_CHARS_PER_SKILL);
+                        // v0.6.2 (Item 14): Primärer Hub-Include (z. B. `timeline-16-net4-coding`, ~19 KB)
+                        // darf bis 20.000 Zeichen vorladen, damit Pflicht-Workflows nicht bei 42 % abbrechen!
+                        let sub_cap = if sub_idx == 0 {
+                            MAX_CHARS_HUB_INCLUDE_SKILL
+                        } else {
+                            MAX_CHARS_PER_SKILL
+                        };
+                        let sub_budget = rem.min(sub_cap);
                         if sub_budget < 400 {
                             break;
                         }

@@ -1050,7 +1050,8 @@
                     answeredCount += 1;
                 }
             } else if (selected.length > 0 && custom) {
-                answers[qid] = `${selected[0]} — ${custom}`;
+                const cleanSel = selected[0].replace(/\s*\((?:Recommended|Empfohlen)\)\s*$/i, '').trim();
+                answers[qid] = `${cleanSel} — ${custom}`;
                 answeredCount += 1;
             } else if (selected.length > 0) {
                 answers[qid] = selected[0];

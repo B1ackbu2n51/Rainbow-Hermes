@@ -6,9 +6,9 @@ use crate::delegation::{
     track_session_delegation, try_reserve_tree_spawn,
 };
 use crate::delegation_matrix::{
-    apply_subagent_policy_overrides, load_profile_delegation_overrides, normalize_approval_policy,
-    normalize_sandbox_policy, normalize_workspace_scope, parse_delegation_matrix,
-    resolve_delegation_matrix_rule,
+    apply_subagent_policy_overrides, effective_delegation_matrix, infer_toolset_from_role,
+    load_profile_delegation_overrides, normalize_approval_policy, normalize_sandbox_policy,
+    normalize_workspace_scope, resolve_delegation_matrix_rule,
 };
 use crate::shell_session::{
     IsolatedCommand, TerminalBackendConfig, build_isolated_terminal_command,
@@ -473,7 +473,11 @@ fn parse_subagent_policy_prompt_choice(
     opt_live_lease: &str,
     opt_ask_always: &str,
 ) -> SessionSubagentPolicy {
-    let clean = picked.trim();
+    let stripped = hermes_tools::clarify::strip_recommended(picked);
+    let clean = stripped
+        .split_once(" — ")
+        .map(|(l, _)| l.trim())
+        .unwrap_or(stripped.trim());
     if clean == opt_inherit {
         SessionSubagentPolicy {
             workspace_scope: "inherit".to_string(),
@@ -1019,8 +1023,18 @@ async fn execute_tool_guarded_inner(
                     false
                 }
             } else if matches!(name, "markdown_doc_write" | "folder_memory") {
-                let is_mutating_fm = name == "markdown_doc_write"
-                    || !matches!(
+                let is_mutating_fm = if name == "markdown_doc_write" {
+                    !matches!(
+                        args["mode"]
+                            .as_str()
+                            .unwrap_or("write")
+                            .trim()
+                            .to_ascii_lowercase()
+                            .as_str(),
+                        "read" | "list"
+                    )
+                } else {
+                    !matches!(
                         args["action"]
                             .as_str()
                             .unwrap_or("read")
@@ -1028,7 +1042,8 @@ async fn execute_tool_guarded_inner(
                             .to_ascii_lowercase()
                             .as_str(),
                         "read" | "list" | "get"
-                    );
+                    )
+                };
                 // Audit H-3: Explizites `target_dir` überschreibt `scope` und zielt auf einen
                 // Host-Ordner — darf daher NIEMALS über die isolierte Sandbox-Zone auto-freigegeben werden.
                 let has_explicit_target_dir = args["target_dir"]
@@ -1194,6 +1209,39 @@ async fn execute_tool_guarded_inner(
             // Confused-Deputy-Reinterpretation, z. B. RO-`project_dir="/shared"` -> virtuelles RW `/shared`).
             if let Err(e) = eff_guardrails.write_allowed_host(&resolved_write_target) {
                 audit_guardrail_block(db, session_id, name, "mutating", &e);
+                return (name.to_string(), e);
+            }
+        }
+        // Audit MEDIUM-2: Auch `source_path` vor dem Freigabe-Dialog vollständig validieren & Konflikt mit `content` ablehnen.
+        if name == "fs_write"
+            && let Some(src_raw) = args["source_path"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            if args.get("content").and_then(Value::as_str).is_some() {
+                let msg = "Fehler: Gib bei `fs_write` entweder `content` ODER `source_path` an — nicht beides gleichzeitig.".to_string();
+                audit_guardrail_block(db, session_id, name, "mutating", &msg);
+                return (name.to_string(), msg);
+            }
+            let resolved_src = match eff_guardrails.resolve_virtual_path(src_raw, false) {
+                Ok(Some(real_p)) => real_p.to_string_lossy().into_owned(),
+                Ok(None) => resolve_relative_against_project_mode(src_raw, eff_guardrails, false),
+                Err(e) => {
+                    audit_guardrail_block(db, session_id, name, "read", &e);
+                    return (name.to_string(), e);
+                }
+            };
+            let normalized_src =
+                hermes_tools::GuardrailConfig::normalize_host_path_input(&resolved_src);
+            if let Err(e) = validate_windows_unsafe_path(&resolved_src)
+                .and_then(|_| validate_windows_unsafe_path(&normalized_src))
+            {
+                audit_guardrail_block(db, session_id, name, "dangerous", &e);
+                return (name.to_string(), e);
+            }
+            if let Err(e) = eff_guardrails.read_allowed_host(&resolved_src) {
+                audit_guardrail_block(db, session_id, name, "read", &e);
                 return (name.to_string(), e);
             }
         }
@@ -1947,7 +1995,25 @@ async fn execute_tool_guarded_inner(
                                         Some(eff_guardrails),
                                     );
                                 }
-                                let clipped = ToolExecutor::clip_tool_output(&out.output, max_bytes);
+                                let mut output_text = out.output;
+                                #[cfg(windows)]
+                                if out.exit_code != 0 {
+                                    let out_low = output_text.to_ascii_lowercase();
+                                    let is_dev_null_err = out_low.contains("\\dev\\null")
+                                        && (out_low.contains("directorynotfoundexception")
+                                            || out_low.contains("konnte nicht gefunden werden")
+                                            || out_low.contains("could not find a part of the path"));
+                                    let is_posix_cmd_err = out_low.contains("commandnotfoundexception")
+                                        && (raw_cmd.contains("grep")
+                                            || raw_cmd.contains("| head")
+                                            || raw_cmd.contains("2>/dev/null"));
+                                    if is_dev_null_err || is_posix_cmd_err {
+                                        output_text.push_str(
+                                            "\n[Hinweis: Befehl lief in Windows PowerShell 5.1 — nutze '2>$null' statt '2>/dev/null', 'Select-Object -First' statt 'head', 'Select-String' statt 'grep' bzw. bevorzugt native Tools wie search_files/fs_read/fs_list.]",
+                                        );
+                                    }
+                                }
+                                let clipped = ToolExecutor::clip_tool_output(&output_text, max_bytes);
                                 (
                                     format!("Befehl: {} (Exit-Code: {})", raw_cmd, out.exit_code),
                                     clipped,
@@ -2507,13 +2573,88 @@ async fn execute_tool_guarded_inner(
         }
         "fs_write" => {
             let path = args["path"].as_str().map(str::trim).unwrap_or("");
-            let resolved_path = resolve_relative_against_project_mode(path, eff_guardrails, true);
-            // M-03: Code-Kernel-Patch wird jetzt tatsächlich angewendet (früher toter Code)
-            let content =
-                ToolExecutor::recover_escaped_newlines(args["content"].as_str().unwrap_or(""));
-            if let Some(degen_err) = hermes_tools::detect_code_token_degeneration(path, &content) {
-                return (format!("fs_write: {}", path), degen_err);
+            let source_path_opt = args["source_path"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let has_content_arg = args.get("content").and_then(Value::as_str).is_some();
+            if path.is_empty() || (!has_content_arg && source_path_opt.is_none()) {
+                return (
+                    format!("fs_write: {}", path),
+                    "Fehler: 'path' sowie 'content' oder 'source_path' sind erforderlich.".to_string(),
+                );
             }
+            if has_content_arg && source_path_opt.is_some() {
+                return (
+                    format!("fs_write: {}", path),
+                    "Fehler: Gib bei `fs_write` entweder `content` ODER `source_path` an — nicht beides gleichzeitig.".to_string(),
+                );
+            }
+            let resolved_path = resolve_relative_against_project_mode(path, eff_guardrails, true);
+            // v0.6.2 (P0.5c + Audit MEDIUM-2): Verlustfreie 1:1-Byte-Kopie via `source_path` mit Fail-Closed-Auflösung
+            let copied_raw_bytes: Option<Vec<u8>> = if let Some(src_raw) = source_path_opt {
+                let resolved_src = match eff_guardrails.resolve_virtual_path(src_raw, false) {
+                    Ok(Some(real_p)) => real_p.to_string_lossy().into_owned(),
+                    Ok(None) => resolve_relative_against_project_mode(src_raw, eff_guardrails, false),
+                    Err(e) => {
+                        audit_guardrail_block(db, session_id, name, "read", &e);
+                        return (format!("fs_write: {} <- {}", path, src_raw), e);
+                    }
+                };
+                let normalized_src =
+                    hermes_tools::GuardrailConfig::normalize_host_path_input(&resolved_src);
+                if let Err(e) = validate_windows_unsafe_path(&resolved_src)
+                    .and_then(|_| validate_windows_unsafe_path(&normalized_src))
+                {
+                    audit_guardrail_block(db, session_id, name, "dangerous", &e);
+                    return (format!("fs_write: {} <- {}", path, src_raw), e);
+                }
+                if let Err(e) = eff_guardrails.read_allowed_host(&resolved_src) {
+                    audit_guardrail_block(db, session_id, name, "read", &e);
+                    return (format!("fs_write: {} <- {}", path, src_raw), e);
+                }
+                use std::io::Read;
+                const MAX_COPY_BYTES: u64 = 20 * 1024 * 1024;
+                let f = match hermes_tools::file_ops::open_file_read_no_symlink(
+                    std::path::Path::new(&resolved_src),
+                ) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        return (
+                            format!("fs_write: {} <- {}", path, src_raw),
+                            format!("Fehler beim Lesen von source_path '{}': {}", src_raw, e),
+                        );
+                    }
+                };
+                let mut buf = Vec::new();
+                if let Err(e) = f.take(MAX_COPY_BYTES + 1).read_to_end(&mut buf) {
+                    return (
+                        format!("fs_write: {} <- {}", path, src_raw),
+                        format!("Fehler beim Lesen von source_path '{}': {}", src_raw, e),
+                    );
+                }
+                if buf.len() as u64 > MAX_COPY_BYTES {
+                    return (
+                        format!("fs_write: {} <- {}", path, src_raw),
+                        format!("Fehler: source_path '{}' überschreitet das 20-MiB-Kopierlimit.", src_raw),
+                    );
+                }
+                Some(buf)
+            } else {
+                None
+            };
+            // M-03: Code-Kernel-Patch wird jetzt tatsächlich angewendet (früher toter Code)
+            let content = if copied_raw_bytes.is_none() {
+                let c = ToolExecutor::recover_escaped_newlines(
+                    args["content"].as_str().unwrap_or(""),
+                );
+                if let Some(degen_err) = hermes_tools::detect_code_token_degeneration(path, &c) {
+                    return (format!("fs_write: {}", path), degen_err);
+                }
+                c
+            } else {
+                String::new()
+            };
             if live_lease_host_open
                 && let Err(e) = db.record_audit_event(
                     Some(session_id),
@@ -2566,16 +2707,23 @@ async fn execute_tool_guarded_inner(
                 }
             }
             let target_p = std::path::Path::new(&resolved_path);
-            let write_bytes: std::borrow::Cow<'_, [u8]> = {
+            let write_bytes: std::borrow::Cow<'_, [u8]> = if let Some(raw_copy) = copied_raw_bytes {
+                std::borrow::Cow::Owned(raw_copy)
+            } else {
                 let is_ps1 = target_p
                     .extension()
                     .and_then(|s| s.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("ps1"));
                 let (existing_has_bom, existing_uses_crlf) =
                     detect_existing_file_style_no_symlink(target_p);
+                // v0.6.2 (P1.8b): `\r\r\n` und gemischte Zeilenenden konsistent bereinigen
                 let final_text: std::borrow::Cow<'_, str> =
-                    if existing_uses_crlf && content.contains('\n') && !content.contains("\r\n") {
-                        std::borrow::Cow::Owned(content.replace('\n', "\r\n"))
+                    if content.contains('\r') || (existing_uses_crlf && content.contains('\n')) {
+                        let target_crlf = existing_uses_crlf || content.contains("\r\n");
+                        std::borrow::Cow::Owned(hermes_tools::file_ops::sanitize_line_endings(
+                            &content,
+                            target_crlf,
+                        ))
                     } else {
                         std::borrow::Cow::Borrowed(&content)
                     };
@@ -2727,8 +2875,10 @@ async fn execute_tool_guarded_inner(
             } else {
                 Vec::new()
             };
+            let case_insensitive = args["case_insensitive"].as_bool().unwrap_or(false);
             let ext = hermes_tools::SearchExtOptions {
                 exclude,
+                case_insensitive,
                 ..Default::default()
             };
             let output = match hermes_tools::search_files_with_guardrails_ext(
@@ -4334,7 +4484,8 @@ async fn execute_tool_guarded_inner(
         }
 
         "read_terminal" => {
-            let output = hermes_tools::desktop_ui::run_read_terminal(&args);
+            let output =
+                hermes_tools::desktop_ui::run_read_terminal_for_session(&args, Some(session_id));
             (
                 "read_terminal".to_string(),
                 ToolExecutor::clip_tool_output(&output, max_bytes),
@@ -4744,7 +4895,12 @@ async fn execute_tool_guarded_inner(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
-                    let matrix_rules = parse_delegation_matrix(&configs);
+                    let explicit_cwd = args["cwd"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let matrix_rules = effective_delegation_matrix(&configs);
                     let matched_rule = resolve_delegation_matrix_rule(
                         &matrix_rules,
                         explicit_role.as_deref(),
@@ -4759,7 +4915,7 @@ async fn execute_tool_guarded_inner(
                     let assigned_role = matched_rule
                         .as_ref()
                         .map(|r| r.task.clone())
-                        .or(explicit_role);
+                        .or_else(|| explicit_role.clone());
 
                     let parent_session_cwd = db
                         .get_session_cwd(session_id)
@@ -4919,117 +5075,9 @@ async fn execute_tool_guarded_inner(
                         rule_ap_explicit.unwrap_or(&session_policy.approval_policy),
                     );
 
-                    if try_reserve_tree_spawn(&root_session_id, max_total_spawns).is_err() {
-                        return (
-                            name.to_string(),
-                            format!(
-                                "Delegations-Baumlimit erreicht (max. {} Subagent-Spawns pro Root-Session, delegation.max_total_spawns_per_tree). Bearbeite verbleibende Schritte direkt.",
-                                max_total_spawns
-                            ),
-                        );
-                    }
-                    let max_children: usize = configs
-                        .get("delegation.max_concurrent_children")
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .filter(|n| *n >= 1)
-                        .unwrap_or(1);
-                    let child_timeout_secs: u64 = configs
-                        .get("delegation.child_timeout_seconds")
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .filter(|n| *n > 0)
-                        .unwrap_or(300);
-
-                    // Globaler Concurrency-Cap (Standard 1 = seriell zum Schutz des lokalen GPU-KV-Caches;
-                    // bei verschachtelter Delegation mindestens 1 Slot Reserve gegen Wait-Deadlocks)
-                    let effective_cap = if current_depth >= 1 {
-                        max_children.saturating_sub(1).max(1)
-                    } else {
-                        max_children
-                    };
-                    if DELEGATION_RUNNING.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                        >= effective_cap
-                    {
-                        DELEGATION_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                        release_tree_spawn_on_error(&root_session_id);
-                        return (
-                            name.to_string(),
-                            format!(
-                                "Delegations-Limit erreicht (max. {} aktiv; serieller Modus zum Schutz des lokalen GPU-KV-Caches). Warte zuerst per delegate_task(action=\"wait\", id=\"...\") auf den laufenden Subagenten, bevor du den nächsten startest!",
-                                effective_cap
-                            ),
-                        );
-                    }
-
-                    let id = uuid::Uuid::new_v4().to_string();
-                    let child_session_id = if current_depth >= 1 {
-                        format!("subagent_d2_{}", &id[..8])
-                    } else {
-                        format!("subagent_{}", &id[..8])
-                    };
-                    if db
-                        .create_session(&child_session_id, "delegation", None)
-                        .is_err()
-                    {
-                        DELEGATION_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                        release_tree_spawn_on_error(&root_session_id);
-                        return (
-                            name.to_string(),
-                            "Fehler: Subagent-Session konnte nicht angelegt werden.".to_string(),
-                        );
-                    }
-                    if let Err(e) = db.set_session_parent(&child_session_id, Some(session_id)) {
-                        hermes_state::runtime_log::append_log(
-                            "WARN",
-                            "delegation",
-                            &format!(
-                                "set_session_parent('{child_session_id}' -> '{session_id}') fehlgeschlagen: {e}"
-                            ),
-                        );
-                    }
-                    let child_title =
-                        build_subagent_session_title(assigned_role.as_deref(), goal);
-                    if let Err(e) = db.update_session_title(&child_session_id, &child_title) {
-                        hermes_state::runtime_log::append_log(
-                            "WARN",
-                            "delegation",
-                            &format!(
-                                "update_session_title('{child_session_id}') fehlgeschlagen: {e}"
-                            ),
-                        );
-                    }
-                    if let Some(ref pcwd) = parent_session_cwd {
-                        if let Err(e) = db.update_session_cwd(&child_session_id, pcwd) {
-                            hermes_state::runtime_log::append_log(
-                                "WARN",
-                                "delegation",
-                                &format!(
-                                    "update_session_cwd('{child_session_id}', '{pcwd}') fehlgeschlagen: {e}"
-                                ),
-                            );
-                        }
-                        crate::shell_session::set_session_shell_cwd(
-                            &child_session_id,
-                            Some(pcwd.as_str()),
-                        );
-                    }
-                    if let Err(err) = db.create_delegation(
-                        &id,
-                        session_id,
-                        &child_session_id,
-                        goal,
-                        context_owned.as_deref(),
-                    ) {
-                        DELEGATION_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                        release_tree_spawn_on_error(&root_session_id);
-                        return (
-                            name.to_string(),
-                            format!(
-                                "Fehler: Delegation konnte nicht in der Datenbank registriert werden: {err}"
-                            ),
-                        );
-                    }
-                    register_child_root(&child_session_id, &root_session_id);
-
+                    // Audit HIGH-1: Child-Overrides und optionales `cwd` VOLLSTÄNDIG VOR dem Anlegen
+                    // der Child-Session / Delegation / Baum-Reservierung validieren (keine verwaisten DB-Zeilen,
+                    // keine RO->RW-Eskalation auf `/shared` oder Ausbruch aus `parent_cwd_only`/`readonly_parent`!).
                     let mut overrides: std::collections::HashMap<String, String> =
                         if let Some(ref tp) = target_profile {
                             load_profile_delegation_overrides(tp)
@@ -5070,12 +5118,17 @@ async fn execute_tool_guarded_inner(
                     let matched_toolset_lower = matched_rule
                         .as_ref()
                         .map(|r| r.toolset.trim().to_ascii_lowercase())
-                        .unwrap_or_default();
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| {
+                            infer_toolset_from_role(explicit_role.as_deref()).to_string()
+                        });
                     let mut is_readonly_subagent = matched_toolset_lower == "readonly";
-                    if let Some(ref rule) = matched_rule {
-                        if !rule.model.trim().is_empty() {
-                            overrides.insert("model".to_string(), rule.model.trim().to_string());
-                        }
+                    if let Some(ref rule) = matched_rule
+                        && !rule.model.trim().is_empty()
+                    {
+                        overrides.insert("model".to_string(), rule.model.trim().to_string());
+                    }
+                    if !matched_toolset_lower.is_empty() {
                         match matched_toolset_lower.as_str() {
                             "" => {}
                             "readonly" => {
@@ -5269,6 +5322,217 @@ async fn execute_tool_guarded_inner(
                         overrides.insert("permissions.max_tool_loops".to_string(), mi.clone());
                         overrides.insert("agent.max_turns".to_string(), mi.clone());
                     }
+
+                    let mut validated_explicit_cwd: Option<String> = None;
+                    if let Some(ref req_cwd_raw) = explicit_cwd {
+                        if parent_is_external {
+                            return (
+                                name.to_string(),
+                                "Fehler: Subagent `cwd` abgelehnt — Benutzerdefiniertes `cwd` ist in externen Protokoll-Sessions nicht erlaubt."
+                                    .to_string(),
+                            );
+                        }
+                        let mut child_merged_cfgs = all_configs.clone();
+                        for (k, v) in &overrides {
+                            child_merged_cfgs.insert(k.clone(), v.clone());
+                        }
+                        let mut child_guard =
+                            hermes_tools::GuardrailConfig::from_configs(&child_merged_cfgs);
+                        if child_merged_cfgs
+                            .get("security.inherit_parent_live_lease_session")
+                            .is_some_and(|v| !v.trim().is_empty())
+                        {
+                            let root_lease =
+                                hermes_state::sync_scope_profile_db(Arc::clone(db), || {
+                                    approval::live_lease_status(&root_session_id)
+                                });
+                            if root_lease.lease_active && root_lease.lease_scope == "full_host" {
+                                child_guard.sandbox_mode = "unrestricted".to_string();
+                            }
+                        }
+                        let canon_cwd = match resolve_explicit_markdown_target_dir_readonly(
+                            req_cwd_raw,
+                            &child_guard,
+                        ) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                return (
+                                    name.to_string(),
+                                    format!("Fehler: Subagent `cwd` abgelehnt — {e}"),
+                                );
+                            }
+                        };
+                        let canon_norm = hermes_tools::GuardrailConfig::normalize_path(
+                            &canon_cwd.to_string_lossy(),
+                        );
+                        // Audit HIGH-1: Strikte Workspace-Root-Eingrenzung — verhindert RO->RW-Eskalation
+                        // auf `/shared` (`always_mount_dir`), `%TEMP%`/`scratch` oder Ausbruch aus
+                        // `parent_cwd_only`/`readonly_parent` (auch unter `home`/`unrestricted` oder leerem `project_dir`).
+                        if matches!(
+                            effective_workspace_scope,
+                            "parent_cwd_only" | "readonly_parent"
+                        ) {
+                            let Some(parent_proj) = child_guard
+                                .project_dir
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            else {
+                                return (
+                                    name.to_string(),
+                                    "Fehler: Subagent `cwd` abgelehnt — kein Eltern-Projektordner für `parent_cwd_only`/`readonly_parent` gesetzt."
+                                        .to_string(),
+                                );
+                            };
+                            let parent_proj_canon =
+                                hermes_tools::GuardrailConfig::canonical_or_normalized(parent_proj);
+                            if !hermes_tools::GuardrailConfig::path_within_root(
+                                &canon_norm,
+                                &parent_proj_canon,
+                            ) {
+                                return (
+                                    name.to_string(),
+                                    format!(
+                                        "Fehler: Subagent `cwd` abgelehnt — '{}' liegt außerhalb des erlaubten Eltern-Ordners '{}' (Policy: {}).",
+                                        req_cwd_raw, parent_proj, effective_workspace_scope
+                                    ),
+                                );
+                            }
+                        } else if !child_guard.sandbox_mode.eq_ignore_ascii_case("unrestricted") {
+                            let allowed_ws = child_guard.all_workspace_dirs();
+                            let within_ws = !allowed_ws.is_empty()
+                                && allowed_ws.iter().any(|r| {
+                                    let rc = hermes_tools::GuardrailConfig::canonical_or_normalized(r);
+                                    hermes_tools::GuardrailConfig::path_within_root(&canon_norm, &rc)
+                                });
+                            if !within_ws {
+                                return (
+                                    name.to_string(),
+                                    format!(
+                                        "Fehler: Subagent `cwd` abgelehnt — '{}' liegt nicht in den freigegebenen Projekt-/Arbeitsordnern (kein RO-Mount/Temp/Scratch als primäres `cwd`).",
+                                        req_cwd_raw
+                                    ),
+                                );
+                            }
+                        }
+                        let canon_cwd_str = canon_cwd.to_string_lossy().into_owned();
+                        overrides.insert("terminal.cwd".to_string(), canon_cwd_str.clone());
+                        validated_explicit_cwd = Some(canon_cwd_str);
+                    }
+
+                    if try_reserve_tree_spawn(&root_session_id, max_total_spawns).is_err() {
+                        return (
+                            name.to_string(),
+                            format!(
+                                "Delegations-Baumlimit erreicht (max. {} Subagent-Spawns pro Root-Session, delegation.max_total_spawns_per_tree). Bearbeite verbleibende Schritte direkt.",
+                                max_total_spawns
+                            ),
+                        );
+                    }
+                    let max_children: usize = configs
+                        .get("delegation.max_concurrent_children")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .filter(|n| *n >= 1)
+                        .unwrap_or(1);
+                    let child_timeout_secs: u64 = configs
+                        .get("delegation.child_timeout_seconds")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .filter(|n| *n > 0)
+                        .unwrap_or(300);
+
+                    // Globaler Concurrency-Cap (Standard 1 = seriell zum Schutz des lokalen GPU-KV-Caches;
+                    // bei verschachtelter Delegation mindestens 1 Slot Reserve gegen Wait-Deadlocks)
+                    let effective_cap = if current_depth >= 1 {
+                        max_children.saturating_sub(1).max(1)
+                    } else {
+                        max_children
+                    };
+                    if DELEGATION_RUNNING.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                        >= effective_cap
+                    {
+                        DELEGATION_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        release_tree_spawn_on_error(&root_session_id);
+                        return (
+                            name.to_string(),
+                            format!(
+                                "Delegations-Limit erreicht (max. {} aktiv; serieller Modus zum Schutz des lokalen GPU-KV-Caches). Warte zuerst per delegate_task(action=\"wait\", id=\"...\") auf den laufenden Subagenten, bevor du den nächsten startest!",
+                                effective_cap
+                            ),
+                        );
+                    }
+
+                    let id = uuid::Uuid::new_v4().to_string();
+                    let child_session_id = if current_depth >= 1 {
+                        format!("subagent_d2_{}", &id[..8])
+                    } else {
+                        format!("subagent_{}", &id[..8])
+                    };
+                    if db
+                        .create_session(&child_session_id, "delegation", None)
+                        .is_err()
+                    {
+                        DELEGATION_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        release_tree_spawn_on_error(&root_session_id);
+                        return (
+                            name.to_string(),
+                            "Fehler: Subagent-Session konnte nicht angelegt werden.".to_string(),
+                        );
+                    }
+                    if let Err(e) = db.set_session_parent(&child_session_id, Some(session_id)) {
+                        hermes_state::runtime_log::append_log(
+                            "WARN",
+                            "delegation",
+                            &format!(
+                                "set_session_parent('{child_session_id}' -> '{session_id}') fehlgeschlagen: {e}"
+                            ),
+                        );
+                    }
+                    let title_role = explicit_role.as_deref().or(assigned_role.as_deref());
+                    let child_title = build_subagent_session_title(title_role, goal);
+                    if let Err(e) = db.update_session_title(&child_session_id, &child_title) {
+                        hermes_state::runtime_log::append_log(
+                            "WARN",
+                            "delegation",
+                            &format!(
+                                "update_session_title('{child_session_id}') fehlgeschlagen: {e}"
+                            ),
+                        );
+                    }
+                    let effective_child_cwd = validated_explicit_cwd
+                        .as_deref()
+                        .or(parent_session_cwd.as_deref());
+                    if let Some(ecwd) = effective_child_cwd {
+                        if let Err(e) = db.update_session_cwd(&child_session_id, ecwd) {
+                            hermes_state::runtime_log::append_log(
+                                "WARN",
+                                "delegation",
+                                &format!(
+                                    "update_session_cwd('{child_session_id}', '{ecwd}') fehlgeschlagen: {e}"
+                                ),
+                            );
+                        }
+                        crate::shell_session::set_session_shell_cwd(
+                            &child_session_id,
+                            Some(ecwd),
+                        );
+                    }
+                    if let Err(err) = db.create_delegation(
+                        &id,
+                        session_id,
+                        &child_session_id,
+                        goal,
+                        context_owned.as_deref(),
+                    ) {
+                        DELEGATION_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        release_tree_spawn_on_error(&root_session_id);
+                        return (
+                            name.to_string(),
+                            format!(
+                                "Fehler: Delegation konnte nicht in der Datenbank registriert werden: {err}"
+                            ),
+                        );
+                    }
+                    register_child_root(&child_session_id, &root_session_id);
                     let assigned_model = overrides.get("model").cloned();
 
                     emit_agent_event(json!({
@@ -5340,7 +5604,7 @@ async fn execute_tool_guarded_inner(
                         .as_u64()
                         .unwrap_or_else(|| {
                             if args["wait"].as_bool() == Some(true) {
-                                60
+                                180
                             } else {
                                 0
                             }
@@ -6475,12 +6739,349 @@ fn resolve_explicit_markdown_target_dir(
     Ok(canon_p)
 }
 
+/// v0.6.2 (P1.9 / P0.3): Lese-Variante von `resolve_explicit_markdown_target_dir` —
+/// identische Symlink-, Junction-, Traversal- & Blocked-Segment-Prüfung, prüft aber `read_allowed_host`.
+fn resolve_explicit_markdown_target_dir_readonly(
+    td_raw: &str,
+    eff_guardrails: &hermes_tools::GuardrailConfig,
+) -> Result<std::path::PathBuf, String> {
+    let raw_trimmed = td_raw.trim();
+    if raw_trimmed.is_empty() {
+        return Err("target_dir darf nicht leer sein.".to_string());
+    }
+    validate_windows_unsafe_path(raw_trimmed)?;
+    let normalized_td = hermes_tools::GuardrailConfig::normalize_host_path_input(raw_trimmed);
+    validate_windows_unsafe_path(&normalized_td)?;
+    let strip_trailing_seps = |s: &str| -> String {
+        let mut t = s.to_string();
+        while t.len() > 1 && (t.ends_with('\\') || t.ends_with('/')) {
+            let bytes = t.as_bytes();
+            if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                break;
+            }
+            t.pop();
+        }
+        t
+    };
+    let cleaned_td = strip_trailing_seps(&normalized_td);
+    let raw_path = std::path::PathBuf::from(&cleaned_td);
+    let candidate_path = if raw_path.is_absolute() {
+        raw_path
+    } else {
+        let Some(proj) = eff_guardrails
+            .project_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(
+                "Relatives Verzeichnis ohne aktives Projektverzeichnis wird abgelehnt."
+                    .to_string(),
+            );
+        };
+        std::path::PathBuf::from(proj).join(raw_path)
+    };
+    let candidate_clean = std::path::PathBuf::from(strip_trailing_seps(
+        &candidate_path.to_string_lossy(),
+    ));
+    let mut prefix = std::path::PathBuf::new();
+    for comp in candidate_clean.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                return Err("Pfad darf keine '..'-Segmente enthalten.".to_string());
+            }
+            std::path::Component::Normal(os_seg) => {
+                let seg_str = os_seg.to_string_lossy();
+                if is_forbidden_markdown_dir_segment(&seg_str.to_ascii_lowercase()) {
+                    return Err(format!(
+                        "Geschütztes Verzeichnis '{seg_str}' ist gesperrt."
+                    ));
+                }
+                prefix.push(comp);
+                let Ok(meta) = std::fs::symlink_metadata(&prefix) else {
+                    return Err(format!(
+                        "Verzeichnis existiert nicht oder ist nicht lesbar: '{td_raw}'"
+                    ));
+                };
+                if hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(&prefix, &meta)
+                    || !meta.is_dir()
+                {
+                    return Err(
+                        "Ziel muss ein existierendes reales Verzeichnis sein (kein Symlink/Junction)."
+                            .to_string(),
+                    );
+                }
+            }
+            _ => {
+                prefix.push(comp);
+            }
+        }
+    }
+    let canon_raw = std::fs::canonicalize(&candidate_clean)
+        .map_err(|e| format!("Verzeichnis konnte nicht kanonisch aufgelöst werden: {e}"))?;
+    let canon_s_raw = canon_raw.to_string_lossy();
+    let canon_s = canon_s_raw
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&canon_s_raw)
+        .to_string();
+    validate_windows_unsafe_path(&canon_s)?;
+    let canon_p = std::path::PathBuf::from(&canon_s);
+    if canon_p.parent().is_none() {
+        return Err("Laufwerks-/System-Wurzelverzeichnis ist gesperrt.".to_string());
+    }
+    for comp in canon_p.components() {
+        if let std::path::Component::Normal(os_seg) = comp {
+            let seg_str = os_seg.to_string_lossy();
+            if is_forbidden_markdown_dir_segment(&seg_str.to_ascii_lowercase()) {
+                return Err(format!(
+                    "Geschütztes Verzeichnis '{seg_str}' ist gesperrt."
+                ));
+            }
+        }
+    }
+    if eff_guardrails.path_blocked(&canon_s)
+        || eff_guardrails.is_path_in_attachments_area(&canon_s)
+        || eff_guardrails.is_path_in_skills_area(&canon_s)
+    {
+        return Err("Verzeichnis ist gesperrt (blocked_paths / Attachments / Skills).".to_string());
+    }
+    eff_guardrails.read_allowed_host(&canon_s)?;
+    Ok(canon_p)
+}
+
+/// Listet sichere `.hermes-docs/*.md` Dateinamen unter einem Root (keine Symlinks/Junctions).
+fn list_safe_hermes_docs_under_root(
+    root: &std::path::Path,
+    eff_guardrails: &hermes_tools::GuardrailConfig,
+) -> Vec<String> {
+    let docs_dir = root.join(".hermes-docs");
+    let root_s = root.to_string_lossy();
+    let docs_s = docs_dir.to_string_lossy();
+    if eff_guardrails.path_blocked(&docs_s)
+        || hermes_tools::GuardrailConfig::has_symlink_component_at_or_below(&docs_s, &root_s)
+    {
+        return Vec::new();
+    }
+    let Ok(dm) = std::fs::symlink_metadata(&docs_dir) else {
+        return Vec::new();
+    };
+    if hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(&docs_dir, &dm) || !dm.is_dir() {
+        return Vec::new();
+    }
+    let Ok(rd) = std::fs::read_dir(&docs_dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            let pm = std::fs::symlink_metadata(&p).ok()?;
+            if hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(&p, &pm) || !pm.is_file() {
+                return None;
+            }
+            let fname = e.file_name().to_string_lossy().to_string();
+            if fname.to_ascii_lowercase().ends_with(".md")
+                && !fname.eq_ignore_ascii_case("FOLDER_MEMORY.md")
+            {
+                Some(fname)
+            } else {
+                None
+            }
+        })
+        .collect();
+    out.sort();
+    out.truncate(32);
+    out
+}
+
+/// v0.6.2 (P1.9b): Erkennt typische vereinzelte CJK-Token-Glitches in überwiegend lateinischem
+/// Text (z. B. `zu脆弱`, `同日`), ohne reguläre chinesische/japanische Texte abzulehnen.
+fn detect_stray_cjk_token_glitch(text: &str) -> Option<String> {
+    let mut latin_chars = 0usize;
+    let mut cjk_chars: Vec<char> = Vec::new();
+    for ch in text.chars() {
+        if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
+            cjk_chars.push(ch);
+        } else if ch.is_ascii_alphabetic()
+            || matches!(ch, 'ä' | 'ö' | 'ü' | 'Ä' | 'Ö' | 'Ü' | 'ß')
+        {
+            latin_chars += 1;
+        }
+    }
+    if !cjk_chars.is_empty() && cjk_chars.len() <= 8 && latin_chars >= 20 && latin_chars >= cjk_chars.len() * 5 {
+        let sample: String = cjk_chars.into_iter().take(6).collect();
+        Some(format!(
+            "Verdächtiger Fremdsprachen-Token-Glitch ('{sample}') im lateinischen Text erkannt — bitte korrigieren und sauber auf Deutsch/Englisch erneut speichern."
+        ))
+    } else {
+        None
+    }
+}
+
 fn run_markdown_doc_write(
     args: &Value,
     eff_guardrails: &hermes_tools::GuardrailConfig,
     db: &hermes_state::StateDb,
     session_id: &str,
 ) -> String {
+    let mode_raw = args["mode"]
+        .as_str()
+        .unwrap_or("overwrite")
+        .trim()
+        .to_ascii_lowercase();
+    let explicit_target_dir = args["target_dir"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // v0.6.2 (P1.9c): Read-Only `list` & `read` Modi für `.hermes-docs/*.md` (kein Schreib-Lease nötig!)
+    if matches!(mode_raw.as_str(), "list" | "read") {
+        let mut roots: Vec<(String, std::path::PathBuf)> = Vec::new();
+        if let Some(td_raw) = explicit_target_dir {
+            match resolve_explicit_markdown_target_dir_readonly(td_raw, eff_guardrails) {
+                Ok(p) => roots.push(("target_dir".to_string(), p)),
+                Err(e) => return json!({ "ok": false, "error": e }).to_string(),
+            }
+        } else {
+            let mut seen_canons = std::collections::HashSet::new();
+            let mut push_root = |lbl: &str, path_str: &str| {
+                let p = std::path::PathBuf::from(path_str);
+                let canon = hermes_tools::GuardrailConfig::canonical_or_normalized(path_str);
+                if seen_canons.insert(canon) {
+                    roots.push((lbl.to_string(), p));
+                }
+            };
+            if let Some(proj) = eff_guardrails
+                .project_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                push_root("project", proj);
+            }
+            for extra in &eff_guardrails.extra_workspace_dirs {
+                let t = extra.trim();
+                if !t.is_empty() {
+                    push_root("workspace", t);
+                }
+            }
+            if let Some(sb) = eff_guardrails
+                .session_sandbox_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                push_root("sandbox", sb);
+            }
+        }
+        if mode_raw == "list" {
+            let mut docs: Vec<Value> = Vec::new();
+            for (scope_lbl, root) in &roots {
+                for fname in list_safe_hermes_docs_under_root(root, eff_guardrails) {
+                    let display = if scope_lbl == "sandbox" {
+                        format!("/sandbox/.hermes-docs/{fname}")
+                    } else {
+                        root.join(".hermes-docs").join(&fname).to_string_lossy().into_owned()
+                    };
+                    docs.push(json!({
+                        "scope": scope_lbl,
+                        "name": fname,
+                        "path": display,
+                    }));
+                }
+            }
+            return json!({ "ok": true, "mode": "list", "docs": docs }).to_string();
+        }
+        // mode == "read"
+        let req_path = args["path"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let req_title = args["title"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let rel_candidates: Vec<Vec<String>> = if let Some(rp) = req_path {
+            match validate_relative_markdown_path(rp) {
+                Ok(segs) => {
+                    // Audit MEDIUM-3: `markdown_doc_write(mode="read")` strikt auf `.hermes-docs/` begrenzen!
+                    if segs.first().map(String::as_str) != Some(".hermes-docs") {
+                        return json!({
+                            "ok": false,
+                            "error": "Für mode='read' muss 'path' innerhalb von '.hermes-docs/' liegen (z. B. '.hermes-docs/plan-xyz.md')."
+                        })
+                        .to_string();
+                    }
+                    vec![segs]
+                }
+                Err(e) => return json!({ "ok": false, "error": e }).to_string(),
+            }
+        } else if let Some(t) = req_title {
+            let slug = slugify_md_doc_name(t);
+            ["plan", "progress", "analysis", "handoff", "debug", "note"]
+                .iter()
+                .map(|k| vec![".hermes-docs".to_string(), format!("{k}-{slug}.md")])
+                .collect()
+        } else {
+            return json!({
+                "ok": false,
+                "error": "Für mode='read' muss 'path' oder 'title' angegeben werden."
+            })
+            .to_string();
+        };
+        for (scope_lbl, root) in &roots {
+            if let Ok(rm) = std::fs::symlink_metadata(root)
+                && hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(root, &rm)
+            {
+                continue;
+            }
+            let Ok(root_real_pb) = std::fs::canonicalize(root) else {
+                continue;
+            };
+            let root_real_s = hermes_tools::GuardrailConfig::normalize_path(&root_real_pb.to_string_lossy());
+            let root_s = root.to_string_lossy();
+            for rel_segs in &rel_candidates {
+                let mut cand = root.clone();
+                for s in rel_segs {
+                    cand.push(s);
+                }
+                let cand_s = cand.to_string_lossy();
+                if eff_guardrails.path_blocked(&cand_s)
+                    || hermes_tools::GuardrailConfig::has_symlink_component_at_or_below(&cand_s, &root_s)
+                {
+                    continue;
+                }
+                let Ok(cand_real_pb) = std::fs::canonicalize(&cand) else {
+                    continue;
+                };
+                let cand_real_s = hermes_tools::GuardrailConfig::normalize_path(&cand_real_pb.to_string_lossy());
+                if !hermes_tools::GuardrailConfig::path_within_root(&cand_real_s, &root_real_s)
+                    || eff_guardrails.path_blocked(&cand_real_s)
+                    || eff_guardrails.is_path_in_attachments_area(&cand_real_s)
+                    || eff_guardrails.is_path_in_skills_area(&cand_real_s)
+                {
+                    continue;
+                }
+                if let Some(content) =
+                    read_file_bounded_no_symlink(&cand, MAX_MARKDOWN_DOC_BYTES / 2, false)
+                {
+                    let display = if scope_lbl == "sandbox" {
+                        format!("/sandbox/{}", rel_segs.join("/"))
+                    } else {
+                        cand_s.into_owned()
+                    };
+                    return json!({
+                        "ok": true,
+                        "mode": "read",
+                        "scope": scope_lbl,
+                        "path": display,
+                        "content": content,
+                    })
+                    .to_string();
+                }
+            }
+        }
+        return json!({
+            "ok": false,
+            "error": "Kein passendes Markdown-Dokument unter .hermes-docs gefunden."
+        })
+        .to_string();
+    }
+
     let title = args["title"].as_str().map(str::trim).unwrap_or("");
     let content = args["content"].as_str().unwrap_or("");
     if title.is_empty() || content.trim().is_empty() {
@@ -6490,7 +7091,7 @@ fn run_markdown_doc_write(
         })
         .to_string();
     }
-    let kind = match args["kind"]
+    let mut kind = match args["kind"]
         .as_str()
         .unwrap_or("progress")
         .trim()
@@ -6504,21 +7105,11 @@ fn run_markdown_doc_write(
         "note" => "note",
         _ => "progress",
     };
-    let mode = match args["mode"]
-        .as_str()
-        .unwrap_or("overwrite")
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
+    let mode = match mode_raw.as_str() {
         "append" => "append",
         _ => "overwrite",
     };
     let req_scope = args["scope"].as_str().unwrap_or("auto");
-    let explicit_target_dir = args["target_dir"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
     let (scope_name, root) = if let Some(td_raw) = explicit_target_dir {
         match resolve_explicit_markdown_target_dir(
             td_raw,
@@ -6534,7 +7125,7 @@ fn run_markdown_doc_write(
             Err(e) => return json!({ "ok": false, "error": e }).to_string(),
         }
     };
-    let rel_segments = if let Some(raw_p) = args["path"]
+    let mut rel_segments = if let Some(raw_p) = args["path"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -6547,6 +7138,39 @@ fn run_markdown_doc_write(
         let slug = slugify_md_doc_name(title);
         vec![".hermes-docs".to_string(), format!("{kind}-{slug}.md")]
     };
+    // v0.6.2 (P1.9c): Bei `mode="append"` ohne explizites `path`: falls `{kind}-{slug}.md` noch
+    // nicht existiert, ein eindeutig vorhandenes `{other_kind}-{slug}.md` weiterführen statt ein
+    // verwaistes Duplikat anzulegen!
+    if mode == "append"
+        && args["path"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+    {
+        let primary_cand = root.join(&rel_segments[0]).join(&rel_segments[1]);
+        if !primary_cand.exists() {
+            let slug = slugify_md_doc_name(title);
+            let mut alt_hits: Vec<(&'static str, String)> = Vec::new();
+            for alt_kind in ["plan", "progress", "analysis", "handoff", "debug", "note"] {
+                if alt_kind == kind {
+                    continue;
+                }
+                let fname = format!("{alt_kind}-{slug}.md");
+                let p = root.join(".hermes-docs").join(&fname);
+                if let Ok(m) = std::fs::symlink_metadata(&p)
+                    && !hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(&p, &m)
+                    && m.is_file()
+                {
+                    alt_hits.push((alt_kind, fname));
+                }
+            }
+            if alt_hits.len() == 1 {
+                kind = alt_hits[0].0;
+                rel_segments = vec![".hermes-docs".to_string(), alt_hits[0].1.clone()];
+            }
+        }
+    }
 
     let now_utc = chrono::Utc::now().format("%Y-%m-%d %H:%M UTC").to_string();
     // Audit HIGH-2: Zielpfad VOR einem eventuellen Append-Read vollständig gegen Symlinks/Junctions,
@@ -6715,47 +7339,104 @@ fn run_folder_memory(
         .trim()
         .to_ascii_lowercase();
 
-    let mut read_locations: Vec<(&'static str, std::path::PathBuf, std::path::PathBuf)> = Vec::new();
-    if let Some(proj) = eff_guardrails
-        .project_dir
-        .as_deref()
+    let explicit_read_target = args["target_dir"]
+        .as_str()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty());
+    let mut read_locations: Vec<(&'static str, std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+    let mut seen_read_roots = std::collections::HashSet::new();
+    let mut push_root_pair =
+        |scope_lbl: &'static str, docs_lbl: &'static str, root_pb: std::path::PathBuf| {
+            let key = hermes_tools::GuardrailConfig::canonical_or_normalized(
+                &root_pb.to_string_lossy(),
+            );
+            if seen_read_roots.insert(key) {
+                read_locations.push((scope_lbl, root_pb.clone(), root_pb.join("FOLDER_MEMORY.md")));
+                read_locations.push((
+                    docs_lbl,
+                    root_pb.clone(),
+                    root_pb.join(".hermes-docs").join("FOLDER_MEMORY.md"),
+                ));
+            }
+        };
+
+    if matches!(action.as_str(), "read" | "list" | "get")
+        && let Some(td_raw) = explicit_read_target
     {
-        let p = std::path::PathBuf::from(proj);
-        read_locations.push(("project", p.clone(), p.join("FOLDER_MEMORY.md")));
-        read_locations.push((
-            "project_docs",
-            p.clone(),
-            p.join(".hermes-docs").join("FOLDER_MEMORY.md"),
-        ));
-    }
-    let am_mode = hermes_tools::guardrails::parse_always_mount_mode(
-        &eff_guardrails.always_mount_mode,
-    );
-    if matches!(am_mode, "ro" | "rw")
-        && let Some(am_dir) = eff_guardrails
-            .always_mount_dir
+        // v0.6.2 (P1.9a): `target_dir` auch für `read`/`list`/`get` unterstützen (Fail-Closed!)
+        match resolve_explicit_markdown_target_dir_readonly(td_raw, eff_guardrails) {
+            Ok(td_root) => push_root_pair("target_dir", "target_dir_docs", td_root),
+            Err(e) => return json!({ "ok": false, "error": e }).to_string(),
+        }
+    } else {
+        if let Some(proj) = eff_guardrails
+            .project_dir
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-    {
-        let a = std::path::PathBuf::from(am_dir);
-        read_locations.push(("shared", a.clone(), a.join("FOLDER_MEMORY.md")));
-    }
-    if let Some(sb) = eff_guardrails
-        .session_sandbox_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let s = std::path::PathBuf::from(sb);
-        read_locations.push(("sandbox", s.clone(), s.join("FOLDER_MEMORY.md")));
+        {
+            push_root_pair("project", "project_docs", std::path::PathBuf::from(proj));
+        }
+        // v0.6.2 (P1.9a): Auch `extra_workspace_dirs` beim Lesen/Auflisten durchsuchen
+        for extra in &eff_guardrails.extra_workspace_dirs {
+            let t = extra.trim();
+            if !t.is_empty() {
+                push_root_pair("workspace", "workspace_docs", std::path::PathBuf::from(t));
+            }
+        }
+        let am_mode = hermes_tools::guardrails::parse_always_mount_mode(
+            &eff_guardrails.always_mount_mode,
+        );
+        if matches!(am_mode, "ro" | "rw")
+            && let Some(am_dir) = eff_guardrails
+                .always_mount_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let a = std::path::PathBuf::from(am_dir);
+            let key = hermes_tools::GuardrailConfig::canonical_or_normalized(am_dir);
+            if seen_read_roots.insert(key) {
+                read_locations.push(("shared", a.clone(), a.join("FOLDER_MEMORY.md")));
+            }
+        }
+        if let Some(sb) = eff_guardrails
+            .session_sandbox_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let s = std::path::PathBuf::from(sb);
+            read_locations.push(("sandbox", s.clone(), s.join("FOLDER_MEMORY.md")));
+        }
     }
 
     if matches!(action.as_str(), "read" | "list" | "get") {
         let mut entries: Vec<Value> = Vec::new();
+        let mut docs_found: Vec<Value> = Vec::new();
+        let mut seen_doc_roots = std::collections::HashSet::new();
         for (scope_lbl, root_dir, path) in &read_locations {
+            let root_key = hermes_tools::GuardrailConfig::canonical_or_normalized(
+                &root_dir.to_string_lossy(),
+            );
+            if seen_doc_roots.insert(root_key) {
+                for fname in list_safe_hermes_docs_under_root(root_dir, eff_guardrails) {
+                    let doc_disp = if *scope_lbl == "sandbox" {
+                        format!("/sandbox/.hermes-docs/{fname}")
+                    } else {
+                        root_dir
+                            .join(".hermes-docs")
+                            .join(&fname)
+                            .to_string_lossy()
+                            .into_owned()
+                    };
+                    docs_found.push(json!({
+                        "scope": scope_lbl,
+                        "name": fname,
+                        "path": doc_disp,
+                    }));
+                }
+            }
             let p_str = path.to_string_lossy();
             let root_str = root_dir.to_string_lossy();
             // Audit HIGH-1: Intermediate Symlinks/Junctions (z. B. `.hermes-docs` als NTFS-Junction)
@@ -6811,6 +7492,7 @@ fn run_folder_memory(
             "action": action,
             "writable_target_scope": writable_target,
             "entries": entries,
+            "docs": docs_found,
         })
         .to_string();
     }
@@ -6833,6 +7515,25 @@ fn run_folder_memory(
         return json!({
             "ok": false,
             "error": "Parameter 'content' darf für upsert/append nicht leer sein."
+        })
+        .to_string();
+    }
+    // v0.6.2 (P1.9b + Audit LOW-6): Qualitäts- & Hygiene-Guards für `folder_memory` (`todo:` erlaubt, Zielname korrekt)
+    if let Err(hyp_err) =
+        hermes_tools::memory::reject_unverified_hypothesis_for(content, "FOLDER_MEMORY.md", false)
+    {
+        return json!({ "ok": false, "error": hyp_err }).to_string();
+    }
+    if let Some(cjk_err) = detect_stray_cjk_token_glitch(content) {
+        return json!({ "ok": false, "error": cjk_err }).to_string();
+    }
+    if let Some(long_line) = content.lines().find(|l| l.trim().chars().count() > 500) {
+        return json!({
+            "ok": false,
+            "error": format!(
+                "Stichpunkt in folder_memory zu lang ({} Zeichen, max. 500; empfohlen <= 300 Zeichen/Punkt). Bitte in kompakte Telegramm-Stichpunkte aufteilen (lange Analysen gehören in markdown_doc_write).",
+                long_line.trim().chars().count()
+            )
         })
         .to_string();
     }

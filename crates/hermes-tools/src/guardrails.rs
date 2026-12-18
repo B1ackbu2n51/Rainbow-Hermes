@@ -1948,6 +1948,278 @@ impl GuardrailConfig {
         })
     }
 
+    /// v0.6.2 (P2.13): Erlaubt rekursives Aufräumen (`Remove-Item -Recurse` / `rm -rf`)
+    /// AUSSCHLIESSLICH für einen einzelnen, nicht-verketteten Befehl auf ein konkretes
+    /// Unterverzeichnis innerhalb des kanonisierten eigenen Hermes-Scratch-Ordners
+    /// (`%LOCALAPPDATA%\rusty-hermes\scratch\<subdir>` bzw. `~/.local/share/rusty-hermes/scratch/<subdir>`).
+    /// Jede Befehlsverkettung, Wildcard, `..`-Traversal, Symlink/Reparse-Point oder der
+    /// Scratch-Root selbst werden Fail-Closed abgelehnt.
+    pub fn is_safe_hermes_scratch_cleanup_only(cmd: &str) -> bool {
+        let trimmed = cmd.trim();
+        if trimmed.is_empty()
+            || trimmed.contains("$(")
+            || trimmed.contains("..")
+            || trimmed.chars().any(|c| {
+                matches!(
+                    c,
+                    ';' | '|'
+                        | '&'
+                        | '`'
+                        | '\n'
+                        | '\r'
+                        | '\0'
+                        | '>'
+                        | '<'
+                        | '*'
+                        | '?'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | ','
+                        | '@'
+                        | '#'
+                        | '!'
+                )
+            })
+        {
+            return false;
+        }
+        // Strikter Tokenizer: jedes Token ist entweder komplett unquoted (ohne jegliche Quotes)
+        // oder exakt einmal außen mit '…' / "…" umschlossen (keine gemischten/internen Quotes).
+        let mut tokens: Vec<String> = Vec::new();
+        let chars: Vec<char> = trimmed.chars().collect();
+        let mut idx = 0usize;
+        while idx < chars.len() {
+            while idx < chars.len() && chars[idx].is_whitespace() {
+                idx += 1;
+            }
+            if idx >= chars.len() {
+                break;
+            }
+            if chars[idx] == '\'' || chars[idx] == '"' {
+                let q = chars[idx];
+                idx += 1;
+                let mut cur = String::new();
+                let mut closed = false;
+                while idx < chars.len() {
+                    let ch = chars[idx];
+                    if ch == q {
+                        idx += 1;
+                        closed = true;
+                        break;
+                    }
+                    // Keine verschachtelten Fremd-Quotes im Token zulassen
+                    if ch == '\'' || ch == '"' {
+                        return false;
+                    }
+                    cur.push(ch);
+                    idx += 1;
+                }
+                if !closed || (idx < chars.len() && !chars[idx].is_whitespace()) {
+                    return false;
+                }
+                tokens.push(cur);
+            } else {
+                let mut cur = String::new();
+                while idx < chars.len() && !chars[idx].is_whitespace() {
+                    let ch = chars[idx];
+                    if ch == '\'' || ch == '"' {
+                        return false;
+                    }
+                    cur.push(ch);
+                    idx += 1;
+                }
+                if !cur.is_empty() {
+                    tokens.push(cur);
+                }
+            }
+        }
+        if tokens.len() < 2 {
+            return false;
+        }
+        let head = tokens[0].to_ascii_lowercase();
+        let is_ps_rm = matches!(head.as_str(), "remove-item" | "ri");
+        // Auf Windows ist `rm` ein PowerShell-Alias für Remove-Item — nur auf Unix/POSIX zulassen.
+        let is_posix_rm = !cfg!(windows) && head == "rm";
+        if !is_ps_rm && !is_posix_rm {
+            return false;
+        }
+        let mut target_tokens: Vec<String> = Vec::new();
+        let mut i = 1usize;
+        while i < tokens.len() {
+            let t = &tokens[i];
+            let tl = t.to_ascii_lowercase();
+            if is_ps_rm {
+                if matches!(
+                    tl.as_str(),
+                    "-recurse" | "-r" | "-force" | "-f" | "-confirm:$false"
+                ) {
+                    i += 1;
+                    continue;
+                }
+                if matches!(tl.as_str(), "-path" | "-literalpath") {
+                    i += 1;
+                    if i < tokens.len() {
+                        target_tokens.push(tokens[i].clone());
+                        i += 1;
+                        continue;
+                    }
+                    return false;
+                }
+                if matches!(tl.as_str(), "-erroraction" | "-ea") {
+                    i += 1;
+                    if i >= tokens.len() {
+                        return false;
+                    }
+                    let val = tokens[i].to_ascii_lowercase();
+                    if !matches!(
+                        val.as_str(),
+                        "silentlycontinue" | "ignore" | "continue" | "stop" | "inquire"
+                    ) {
+                        return false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if tl.starts_with('-') {
+                    return false;
+                }
+                target_tokens.push(t.clone());
+                i += 1;
+            } else {
+                if tl.starts_with('-')
+                    && tl.len() > 1
+                    && tl[1..].chars().all(|c| matches!(c, 'r' | 'f' | 'v' | 'd'))
+                {
+                    i += 1;
+                    continue;
+                }
+                if tl.starts_with('-') {
+                    return false;
+                }
+                target_tokens.push(t.clone());
+                i += 1;
+            }
+        }
+        if target_tokens.len() != 1 {
+            return false;
+        }
+        let mut raw_target = target_tokens[0].clone();
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            let trimmed_la = local_app.trim_end_matches(&['\\', '/'][..]);
+            for pat in ["$env:LOCALAPPDATA", "$env:localappdata", "%LOCALAPPDATA%", "%localappdata%"] {
+                if raw_target.starts_with(pat) {
+                    raw_target = format!("{trimmed_la}{}", &raw_target[pat.len()..]);
+                    break;
+                }
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed_h = home.trim_end_matches(&['\\', '/'][..]);
+            for pat in ["$HOME", "~"] {
+                if raw_target.starts_with(pat)
+                    && raw_target[pat.len()..].starts_with(&['/', '\\'][..])
+                {
+                    raw_target = format!("{trimmed_h}{}", &raw_target[pat.len()..]);
+                    break;
+                }
+            }
+        }
+        // Verbleibende unexpandierte Shell-Variablen strikt ablehnen
+        if raw_target.contains('$') || raw_target.contains('%') {
+            return false;
+        }
+        let scratch_root = if cfg!(windows) {
+            std::env::var("LOCALAPPDATA")
+                .ok()
+                .map(|la| std::path::PathBuf::from(la).join("rusty-hermes").join("scratch"))
+        } else {
+            std::env::var("HOME").ok().map(|h| {
+                std::path::PathBuf::from(h)
+                    .join(".local")
+                    .join("share")
+                    .join("rusty-hermes")
+                    .join("scratch")
+            })
+        };
+        let Some(scratch_root) = scratch_root else {
+            return false;
+        };
+        if !scratch_root.is_dir() {
+            return false;
+        }
+        if std::fs::symlink_metadata(&scratch_root)
+            .is_ok_and(|m| Self::is_symlink_or_reparse_at(&scratch_root, &m))
+        {
+            return false;
+        }
+        let Ok(scratch_canon_pb) = std::fs::canonicalize(&scratch_root) else {
+            return false;
+        };
+        let scratch_canon = Self::normalize_path(&scratch_canon_pb.to_string_lossy());
+
+        let target_clean = raw_target.trim_end_matches(&['\\', '/'][..]);
+        if target_clean.is_empty() {
+            return false;
+        }
+        let target_path = std::path::PathBuf::from(target_clean);
+        if !target_path.is_absolute() {
+            return false;
+        }
+        // Ziel und sämtliche Zwischensegmente dürfen keine Symlinks/Junctions sein
+        if let Ok(meta) = std::fs::symlink_metadata(&target_path)
+            && Self::is_symlink_or_reparse_at(&target_path, &meta)
+        {
+            return false;
+        }
+        let target_canon = if target_path.exists() {
+            let Ok(c) = std::fs::canonicalize(&target_path) else {
+                return false;
+            };
+            // Verschachtelte Symlinks/NTFS-Junctions im Ziel-Unterbaum (PowerShell 5.1 Remove-Item -Recurse Hazard!)
+            if c.is_dir() {
+                const MAX_INSPECT_ENTRIES: usize = 4096;
+                let mut seen = 0usize;
+                for entry_res in walkdir::WalkDir::new(&c).follow_links(false) {
+                    seen += 1;
+                    if seen > MAX_INSPECT_ENTRIES {
+                        return false;
+                    }
+                    let Ok(entry) = entry_res else {
+                        return false;
+                    };
+                    let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                        return false;
+                    };
+                    if Self::is_symlink_or_reparse_at(entry.path(), &meta) {
+                        return false;
+                    }
+                }
+            }
+            Self::normalize_path(&c.to_string_lossy())
+        } else if let (Some(parent), Some(fname)) = (target_path.parent(), target_path.file_name()) {
+            if std::fs::symlink_metadata(parent)
+                .is_ok_and(|m| Self::is_symlink_or_reparse_at(parent, &m))
+            {
+                return false;
+            }
+            let Ok(pc) = std::fs::canonicalize(parent) else {
+                return false;
+            };
+            Self::normalize_path(&pc.join(fname).to_string_lossy())
+        } else {
+            return false;
+        };
+        if Self::has_symlink_component_at_or_below(target_clean, &scratch_canon) {
+            return false;
+        }
+        // Strikter Nachkomme: niemals den scratch-Root selbst löschen!
+        target_canon != scratch_canon && Self::path_within_root(&target_canon, &scratch_canon)
+    }
+
     /// Some(Grund), wenn der Befehl ein OS-Credential-Store-Dump ist (immer hart blockiert)
     /// oder destruktiv ist und `prevent_destructive` aktiv ist.
     pub fn destructive_block_reason(&self, cmd: &str) -> Option<String> {
@@ -1961,8 +2233,11 @@ impl GuardrailConfig {
         if self.prevent_destructive
             && let Some(pattern_label) = destructive_pattern_reason(cmd)
         {
+            if Self::is_safe_hermes_scratch_cleanup_only(cmd) {
+                return None;
+            }
             Some(format!(
-                "Befehl blockiert (permissions.prevent_destructive): destruktives Pattern erkannt — {} ({})",
+                "Befehl blockiert (permissions.prevent_destructive): destruktives Pattern erkannt — {} ({}) — Hinweis: Führe nicht-destruktive Teile des Befehls (z. B. Build/Test) sofort separat ohne den rekursiven Löschbefehl aus, statt den Turn abzubrechen.",
                 pattern_label,
                 cmd.chars().take(120).collect::<String>()
             ))
@@ -7068,5 +7343,70 @@ mod tests {
         g_unr.sandbox_mode = "unrestricted".to_string();
         assert!(g_unr.resolve_virtual_path("/shared/out.txt", true).is_ok());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn v062_prevent_destructive_hint_and_scoped_scratch_cleanup_blocks_chaining() {
+        let g = GuardrailConfig::default();
+        // 1. Chained Remove-Item -Recurse must remain blocked and include actionable recovery hint
+        let chained = r#"Build-All.ps1; Remove-Item "$env:TEMP\demo" -Recurse -Force"#;
+        let reason = g.destructive_block_reason(chained).expect("chained destructive command must be blocked");
+        assert!(reason.contains("permissions.prevent_destructive"), "{reason}");
+        assert!(reason.contains("separat ohne den rekursiven Löschbefehl"), "{reason}");
+
+        // 2. Scoped scratch cleanup allows ONLY single non-chained descendant inside rusty-hermes/scratch
+        let scratch_root = if cfg!(windows) {
+            std::env::var("LOCALAPPDATA")
+                .ok()
+                .map(|la| std::path::PathBuf::from(la).join("rusty-hermes").join("scratch"))
+        } else {
+            std::env::var("HOME").ok().map(|h| {
+                std::path::PathBuf::from(h)
+                    .join(".local")
+                    .join("share")
+                    .join("rusty-hermes")
+                    .join("scratch")
+            })
+        };
+        if let Some(sr) = scratch_root {
+            let child = sr.join(format!("v062_test_cleanup_{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&child);
+            let single_cmd = format!("Remove-Item -Recurse -Force \"{}\"", child.display());
+            assert!(
+                GuardrailConfig::is_safe_hermes_scratch_cleanup_only(&single_cmd),
+                "single descendant scratch cleanup must be allowed: {single_cmd}"
+            );
+            assert!(
+                g.destructive_block_reason(&single_cmd).is_none(),
+                "single descendant scratch cleanup must pass prevent_destructive"
+            );
+            // Scratch root itself MUST be rejected
+            let root_cmd = format!("Remove-Item -Recurse -Force \"{}\"", sr.display());
+            assert!(!GuardrailConfig::is_safe_hermes_scratch_cleanup_only(&root_cmd));
+            // Chaining MUST be rejected
+            let smuggle = format!("Remove-Item -Recurse -Force \"{}\"; Remove-Item -Recurse C:\\important", child.display());
+            assert!(!GuardrailConfig::is_safe_hermes_scratch_cleanup_only(&smuggle));
+            // Traversal MUST be rejected
+            let trav = format!("Remove-Item -Recurse -Force \"{}\\..\\..\\important\"", child.display());
+            assert!(!GuardrailConfig::is_safe_hermes_scratch_cleanup_only(&trav));
+            // Audit CRITICAL-1: PowerShell expression in -ErrorAction MUST be rejected
+            let ea_rce = format!(
+                "Remove-Item -Recurse -Force -ErrorAction ([IO.Directory]::Delete('C:\\important',1)) \"{}\"",
+                child.display()
+            );
+            assert!(!GuardrailConfig::is_safe_hermes_scratch_cleanup_only(&ea_rce));
+            // Valid -ErrorAction SilentlyContinue MUST still work
+            let ea_ok = format!(
+                "Remove-Item -Recurse -Force -ErrorAction SilentlyContinue \"{}\"",
+                child.display()
+            );
+            assert!(GuardrailConfig::is_safe_hermes_scratch_cleanup_only(&ea_ok));
+            // Audit CRITICAL-2: Comma-array path smuggling & bracket wildcards MUST be rejected
+            let comma_smuggle = format!("Remove-Item -Recurse -Force \"{}\",.", child.display());
+            assert!(!GuardrailConfig::is_safe_hermes_scratch_cleanup_only(&comma_smuggle));
+            let bracket_glob = format!("Remove-Item -Recurse -Force \"{}\\foo[a-z]\"", sr.display());
+            assert!(!GuardrailConfig::is_safe_hermes_scratch_cleanup_only(&bracket_glob));
+            let _ = std::fs::remove_dir_all(&child);
+        }
     }
 }

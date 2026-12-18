@@ -587,6 +587,63 @@ pub fn is_tool_error_output(out: &str) -> bool {
     false
 }
 
+/// v0.6.2 (P0.4b): Prüft, ob ein `terminal_exec`-Befehl mit regulärem Exit-Code 1 ein
+/// Diff-/Suchwerkzeug war (`git diff`, `diff`, `fc.exe`, `rg`, `grep`, `select-string`),
+/// bei dem Exit-Code 1 regulär "Unterschiede gefunden" bzw. "0 Treffer" bedeutet (kein Pfadfehler!).
+fn is_non_error_exit_1_diff_or_search(summary: &str, out: &str) -> bool {
+    let cmd_part = summary
+        .strip_prefix("Befehl: ")
+        .unwrap_or(summary)
+        .to_ascii_lowercase();
+    // Audit MEDIUM-6: Verkettete Befehle (`;`, `&&`, `||`, Mehrzeiler) niemals von Exit-Code-1 ausnehmen,
+    // damit echte Build-/Test-Fehler nach einem `git diff` nie verschluckt werden.
+    if cmd_part.contains(';')
+        || cmd_part.contains("&&")
+        || cmd_part.contains("||")
+        || cmd_part.contains('\n')
+        || cmd_part.contains('\r')
+    {
+        return false;
+    }
+    let is_diff_or_search_cmd = cmd_part.contains("git diff")
+        || (cmd_part.contains("git -c") && cmd_part.contains(" diff "))
+        || cmd_part.starts_with("diff ")
+        || cmd_part.contains(" diff ")
+        || cmd_part.contains("fc.exe")
+        || cmd_part.starts_with("fc ")
+        || cmd_part.starts_with("rg ")
+        || cmd_part.contains(" rg ")
+        || cmd_part.starts_with("grep ")
+        || cmd_part.contains(" grep ")
+        || cmd_part.contains("select-string");
+    if !is_diff_or_search_cmd {
+        return false;
+    }
+    let out_low = out.to_ascii_lowercase();
+    for hard_err in [
+        "fatal:",
+        "parsererror",
+        "commandnotfoundexception",
+        "parameterbindingexception",
+        "itemnotfoundexception",
+        "directorynotfoundexception",
+        "no such file or directory",
+        "cannot find path",
+        "pfad wurde nicht gefunden",
+        "cannot open",
+        "kann nicht geöffnet werden",
+        "kann nicht geoeffnet werden",
+        "error cs",
+        "error[e",
+        "build failed",
+    ] {
+        if out_low.contains(hard_err) {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn is_tool_failure(summary: &str, out: &str) -> bool {
     if summary.trim_start().starts_with("Fehler:") || is_tool_error_output(out) {
         return true;
@@ -598,6 +655,9 @@ pub fn is_tool_failure(summary: &str, out: &str) -> bool {
         if let Ok(code) = code_str.parse::<i32>()
             && code != 0
         {
+            if code == 1 && is_non_error_exit_1_diff_or_search(summary, out) {
+                return false;
+            }
             return true;
         }
     }
@@ -885,19 +945,48 @@ pub(crate) fn build_step_budget_hint(step: usize, max_steps: usize) -> Option<St
 }
 
 pub fn tool_batch_signature(tool_calls: &[(String, String, String)]) -> String {
-    let mut joined = String::new();
+    use sha2::{Digest, Sha256};
+    let mut prefix = String::new();
+    let mut prefix_chars = 0usize;
+    let mut total_chars = 0usize;
+    let mut hasher = Sha256::new();
     for (idx, (_, name, args)) in tool_calls.iter().enumerate() {
         if idx > 0 {
-            joined.push('|');
+            hasher.update(b"|");
+            total_chars += 1;
+            if prefix_chars < 500 {
+                prefix.push('|');
+                prefix_chars += 1;
+            }
         }
-        joined.push_str(name.trim());
-        joined.push(':');
-        joined.push_str(args.trim());
-        if joined.chars().count() >= 500 {
-            break;
+        let nt = name.trim();
+        let at = args.trim();
+        hasher.update(nt.as_bytes());
+        hasher.update(b":");
+        hasher.update(at.as_bytes());
+        for part in [nt, ":", at] {
+            for ch in part.chars() {
+                total_chars += 1;
+                if prefix_chars < 500 {
+                    prefix.push(ch);
+                    prefix_chars += 1;
+                }
+            }
         }
     }
-    joined.chars().take(500).collect()
+    // v0.6.2 (P0.4a): Kurze Calls (<=500 Zeichen, inkl. `delegate_task:{"action":"wait",...}`)
+    // bleiben unverändert; längere Calls tragen einen Voll-SHA-256-Suffix gegen Präfix-Kollisionen!
+    if total_chars > 500 {
+        let digest = hasher.finalize();
+        let mut hex16 = String::with_capacity(16);
+        for b in &digest[..8] {
+            use std::fmt::Write as _;
+            let _ = write!(hex16, "{b:02x}");
+        }
+        format!("{prefix}#sha256:{hex16}")
+    } else {
+        prefix
+    }
 }
 
 pub(super) fn audit_guardrail_block(
@@ -1217,7 +1306,7 @@ pub(super) async fn request_live_host_one_shot_approval(
                 Some("dangerous"),
                 input_summary,
             );
-            Err("Aktion abgelehnt: Die Wartezeit für die Livesystem-Freigabe ist abgelaufen.".to_string())
+            Err("Aktion abgelehnt: Die Wartezeit für die Livesystem-Freigabe ist abgelaufen. Führe keinen weiteren Live-PC-Befehl ohne Rücksprache aus — nutze falls möglich native Lese-Tools (fs_read/fs_list/search_files) oder frage den Nutzer im Chat.".to_string())
         }
     }
 }

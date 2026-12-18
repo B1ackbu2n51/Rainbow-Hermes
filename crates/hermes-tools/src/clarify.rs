@@ -29,22 +29,38 @@ pub struct ClarifyQuestion {
     pub multi_select: bool,
 }
 
-/// Entfernt das Recommended-Label, damit Präsentation nicht in die Antwort gelangt.
-pub fn strip_recommended(text: &str) -> String {
+/// Entfernt ein einzelnes trailing `(Recommended)` / `(Empfohlen)`-Label (char-sicher).
+fn strip_recommended_suffix(text: &str) -> String {
     let stripped = text.trim();
-    let label_lower = RECOMMENDED_LABEL.to_lowercase();
-    let tail_len = label_lower.chars().count();
-    if stripped.len() >= label_lower.len() {
-        // Char-sichere Endprüfung (Label ist ASCII, Text kann Unicode enthalten)
-        let char_starts: Vec<usize> = stripped.char_indices().map(|(i, _)| i).collect();
-        if char_starts.len() >= tail_len {
-            let real_start = char_starts[char_starts.len() - tail_len];
-            if stripped[real_start..].to_lowercase() == label_lower {
-                return stripped[..real_start].trim_end().to_string();
+    for label in [RECOMMENDED_LABEL, "(Empfohlen)"] {
+        let label_lower = label.to_lowercase();
+        let tail_len = label_lower.chars().count();
+        if stripped.len() >= label_lower.len() {
+            let char_starts: Vec<usize> = stripped.char_indices().map(|(i, _)| i).collect();
+            if char_starts.len() >= tail_len {
+                let real_start = char_starts[char_starts.len() - tail_len];
+                if stripped[real_start..].to_lowercase() == label_lower {
+                    return stripped[..real_start].trim_end().to_string();
+                }
             }
         }
     }
     stripped.to_string()
+}
+
+/// Entfernt das Recommended-Label (auch vor `" — "` bei Choice+Freitext-Antworten),
+/// damit Präsentation nicht in die Antwort gelangt (v0.6.2).
+pub fn strip_recommended(text: &str) -> String {
+    let trimmed = text.trim();
+    if let Some((left, right)) = trimmed.split_once(" — ") {
+        let clean_left = strip_recommended_suffix(left);
+        let clean_right = strip_recommended_suffix(right);
+        if clean_right.is_empty() {
+            return clean_left;
+        }
+        return format!("{clean_left} — {clean_right}");
+    }
+    strip_recommended_suffix(trimmed)
 }
 
 /// Markiert die erste Option als empfohlen (nur ab 2 Optionen; idempotent).
@@ -207,12 +223,31 @@ pub fn format_result(
             Some(_) => ("skipped", Value::Null),
             None => ("unanswered", Value::Null),
         };
-        responses.push(json!({
+        let mut entry = json!({
             "question": q.question,
             "choices_offered": q.choices_offered,
             "status": status,
             "user_response": user_response,
-        }));
+        });
+        if status == "unanswered" {
+            entry["hint"] = json!(
+                "Nicht vom Nutzer beantwortet — bleibe strikt beim minimalen vom Nutzer explizit angeforderten Umfang (keine ungefragten Zusatz-Features)."
+            );
+        } else if !q.multi_select
+            && let Some(ans_str) = entry["user_response"].as_str().map(str::to_string)
+            && let Some((left, right)) = ans_str.split_once(" — ")
+            && let Some(ref offered) = q.choices_offered
+        {
+            let clean_left = strip_recommended_suffix(left);
+            if offered
+                .iter()
+                .any(|c| strip_recommended_suffix(c).eq_ignore_ascii_case(&clean_left))
+            {
+                entry["selected_choice"] = json!(clean_left);
+                entry["custom_note"] = json!(right.trim());
+            }
+        }
+        responses.push(entry);
     }
 
     let mut result = json!({
@@ -316,5 +351,36 @@ mod tests {
             serde_json::from_str(&format_result(&norm2, &a2, "submitted", Some("ok"))).unwrap();
         assert_eq!(out2["responses"][0]["user_response"], json!(["a", "b"]));
         assert_eq!(out2["notice"], "ok");
+    }
+
+    #[test]
+    fn v062_clarify_strips_mid_recommended_and_splits_choice_note() {
+        assert_eq!(
+            strip_recommended("Option A (Recommended) — Feldname_Neu"),
+            "Option A — Feldname_Neu"
+        );
+        let q = json!([
+            {"question": "Name?", "choices": ["Option A", "Option B"]},
+            {"question": "Details?", "choices": ["Minimal", "Erweitert"]}
+        ]);
+        let norm = normalize_questions(&q).unwrap();
+        let mut answers: HashMap<String, Value> = HashMap::new();
+        answers.insert(
+            "q0".to_string(),
+            json!("Option A (Recommended) — Feldname_Neu"),
+        );
+        let out: Value =
+            serde_json::from_str(&format_result(&norm, &answers, "submitted", None)).unwrap();
+        assert_eq!(out["responses"][0]["user_response"], "Option A — Feldname_Neu");
+        assert_eq!(out["responses"][0]["selected_choice"], "Option A");
+        assert_eq!(out["responses"][0]["custom_note"], "Feldname_Neu");
+        assert_eq!(out["responses"][1]["status"], "unanswered");
+        assert!(
+            out["responses"][1]["hint"]
+                .as_str()
+                .unwrap_or("")
+                .contains("minimalen"),
+            "unanswered question must carry minimal-scope hint: {out}"
+        );
     }
 }

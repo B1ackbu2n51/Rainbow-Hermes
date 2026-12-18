@@ -207,6 +207,15 @@ pub trait DesktopUiBridge: Send + Sync {
     fn act(&self, payload: &Value) -> Result<Option<String>, String>;
     /// `terminal.read` round-trip (read_terminal).
     fn read_terminal_pane(&self, start: i64, count: i64) -> Result<Option<String>, String>;
+    /// v0.6.2 (P1.6): Session-isolierte `terminal.read`-Variante (verhindert Cross-Session-Leaks).
+    fn read_terminal_pane_for_session(
+        &self,
+        _session_id: Option<&str>,
+        start: i64,
+        count: i64,
+    ) -> Result<Option<String>, String> {
+        self.read_terminal_pane(start, count)
+    }
     /// `preview.read` round-trip (desktop_preview action=read; agent-level callback upstream).
     fn read_preview_pane(&self, start: i64, count: i64) -> Result<Option<String>, String>;
     /// `preview.read` with optional target `url` so reading an earlier preview tab works too.
@@ -592,11 +601,17 @@ pub fn run_drive_preview(args: &Value) -> String {
 
 /// Upstream `read_terminal_tool.py` — read the in-app terminal pane (xterm.js buffer).
 pub fn run_read_terminal(args: &Value) -> String {
+    run_read_terminal_for_session(args, None)
+}
+
+/// v0.6.2 (P1.6): Session-isolierte Variante von [`run_read_terminal`], damit niemals
+/// Terminal-Ausgaben aus anderen Chat-Sessions oder von Subagenten gelesen werden.
+pub fn run_read_terminal_for_session(args: &Value, session_id: Option<&str>) -> String {
     const ERRS: (&str, &str, &str, &str) = (
         "read_terminal is only available in the Hermes desktop app.",
         "start_line and count must be integers.",
         "Failed to read terminal: ",
-        "No in-app terminal answered: nothing is open, or the bridge timed out. If the terminal pane IS open, the desktop app may be older than this backend — update it and retry.",
+        "No in-app terminal answered for this session: nothing is open for this chat, or the bridge timed out. Do NOT use read_terminal for file/repo inspection — use fs_read/fs_list/search_files or terminal_exec instead.",
     );
     let Some(bridge) = active_bridge() else {
         return tool_error(ERRS.0, None);
@@ -623,7 +638,7 @@ pub fn run_read_terminal(args: &Value) -> String {
         .find(|(k, _)| k == "count")
         .map(|(_, v)| *v)
         .unwrap_or(1);
-    match bridge.read_terminal_pane(start, count) {
+    match bridge.read_terminal_pane_for_session(session_id, start, count) {
         Ok(Some(raw)) if !raw.is_empty() => passthrough_json(&raw),
         Ok(_) => tool_error(ERRS.3, None),
         Err(e) => tool_error(&format!("{}{e}", ERRS.2), None),
@@ -1122,7 +1137,7 @@ pub fn drive_preview_schema() -> Value {
 pub fn read_terminal_schema() -> Value {
     json!({
         "name": "read_terminal",
-        "description": "Read the in-app terminal pane beside this chat. NUR aufrufen, wenn der Nutzer ausdrücklich auf ein geöffnetes In-App-Terminal verweist (NICHT zum Ausführen eigener Befehle oder ohne Anlass — dafür immer terminal_exec nutzen!). No args = visible screen + total_lines; page scrollback with start_line (0 = oldest) + count.",
+        "description": "Liest ausschließlich das vom Nutzer geöffnete GUI-Terminal-Panel (xterm.js) der AKTUELLEN Session. NUR aufrufen, wenn der Nutzer ausdrücklich auf sein geöffnetes In-App-Terminal verweist — NIEMALS für Datei-/Repo-Inspektion oder eigene Shell-Befehle nutzen (dafür immer fs_read/fs_list/search_files bzw. terminal_exec verwenden!). No args = visible screen + total_lines; page scrollback with start_line (0 = oldest) + count.",
         "parameters": {
             "type": "object",
             "properties": {

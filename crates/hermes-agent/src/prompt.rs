@@ -1,5 +1,5 @@
 use crate::AgentLoop;
-use crate::delegation_matrix::parse_delegation_matrix;
+use crate::delegation_matrix::effective_delegation_matrix;
 use crate::skills_runtime::primary_skills_dir;
 use hermes_state::StateDb;
 use serde_json::Value;
@@ -313,7 +313,8 @@ impl AgentLoop {
                  - **2. `USER.md` (`target='user'`):** NUR dauerhafte Benutzer-Präferenzen und Arbeitsstil.\n\
                  - **3. `FOLDER_MEMORY.md` (`folder_memory`):** ALLE repo-/projektspezifischen Details (Architektur, Dateien, Build-Fallen, gelöste Bugs).\n\
                  - **4. `.hermes-docs/*.md` (`markdown_doc_write`):** Lange Analysen, Pläne, Übergaben und offene Debug-Hypothesen.\n\
-                 - **Pflicht-Stil:** Kürzest mögliche verständliche Telegrammform (`Key/Thema: Fakt → Regel`, max. 280 Zeichen, keine Prosa/Füllwörter). **NIEMALS** unbestätigte Hypothesen vor Test/Reboot speichern! Für zeitgebundene Stände `kind='state'` (`ttl_days`), zum Aufräumen/Verdichten `action='compact'` (sichert Altstand verlustfrei in `MEMORY_ARCHIVE.md`).",
+                 - **Pflicht-Stil:** Kürzest mögliche verständliche Telegrammform (`Key/Thema: Fakt → Regel`, max. 280 Zeichen, keine Prosa/Füllwörter). **NIEMALS** unbestätigte Hypothesen vor Test/Reboot speichern! Für zeitgebundene Stände `kind='state'` (`ttl_days`), zum Aufräumen/Verdichten `action='compact'` (sichert Altstand verlustfrei in `MEMORY_ARCHIVE.md`).\n\
+                 - **Zielordner-Treue:** Wenn der Nutzer einen konkreten Projekt-/Zielordner nennt, durchsuche KEINE fremden Kunden- oder Versionspfade aus `MEMORY.md` ohne Rückfrage.",
             );
         }
 
@@ -376,9 +377,9 @@ impl AgentLoop {
             .get("delegation.allow_nested")
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
         if target_profile_override.is_none() && (!is_subagent || allow_nested_subagent) {
-            let matrix_rules = parse_delegation_matrix(&cfg_map);
+            let matrix_rules = effective_delegation_matrix(&cfg_map);
+            soul.push_str("\n\n# Subagenten-Delegation & Kontext-Hygiene (`delegate_task`)\nStarte Subagenten **SERIELL nacheinander** (bevorzugt direkt mit `wait=true` — Standardlimit: 1 aktiver Subagent zum Schutz des lokalen GPU-KV-Caches, NICHT mehrere gleichzeitig spawnen). **Wann delegieren:** Lagere umfangreiche Nur-Lese-Recherchen (>5 Dateien, Ordner-/Versions-Diffs, große Standard-Source-/DLL-/SQL-Analysen) frühzeitig an einen `readonly`-Subagenten (`role=\"lesen\"` oder `role=\"analyse\"`, optional mit `cwd`) aus, damit dein Haupt-Kontextfenster schlank und präzise bleibt.\n");
             if !matrix_rules.is_empty() {
-                soul.push_str("\n\n# Subagenten-Matrix (`delegate_task`)\nStarte Subagenten **SERIELL nacheinander** (bevorzugt direkt mit `wait=true` oder erst nach Abschluss des vorherigen — Standardlimit: 1 aktiver Subagent zum Schutz des lokalen GPU-KV-Caches, NICHT mehrere gleichzeitig spawnen). Wähle `role` (oder `profile`) passend zur Aufgabe:\n");
                 for r in matrix_rules.iter().take(12) {
                     let prof_lbl = if r.profile.trim().is_empty() { "aktuell" } else { r.profile.trim() };
                     let model_lbl = if r.model.trim().is_empty() { String::new() } else { format!(", Modell `{}`", r.model.trim()) };
@@ -449,6 +450,26 @@ impl AgentLoop {
                 }
             }
             let fm_guard = hermes_tools::GuardrailConfig::from_configs(&cfg_map);
+            for extra_dir in fm_guard.extra_workspace_dirs.iter().take(4) {
+                let ep = std::path::PathBuf::from(extra_dir);
+                if workspace_dir.as_ref().is_some_and(|w| w == &ep) {
+                    continue;
+                }
+                let lbl_tail = ep
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(extra_dir.as_str());
+                fm_candidates.push((
+                    format!("Workspace({lbl_tail}) FOLDER_MEMORY.md"),
+                    ep.clone(),
+                    ep.join("FOLDER_MEMORY.md"),
+                ));
+                fm_candidates.push((
+                    format!("Workspace({lbl_tail}) .hermes-docs/FOLDER_MEMORY.md"),
+                    ep.clone(),
+                    ep.join(".hermes-docs").join("FOLDER_MEMORY.md"),
+                ));
+            }
             for (label, root_dir, cand) in fm_candidates {
                 let root_s = root_dir.to_string_lossy();
                 let cand_s = cand.to_string_lossy();
@@ -495,10 +516,96 @@ impl AgentLoop {
                     break;
                 }
             }
+            // v0.6.2 (P1.9): Vorhandene `.hermes-docs/*.md` Dateinamen kurz sichtbar machen (nur Namen, kein Dateiinhalt)
+            {
+                let mut doc_roots: Vec<std::path::PathBuf> = Vec::new();
+                if let Some(ws) = &workspace_dir {
+                    doc_roots.push(ws.clone());
+                }
+                for extra_dir in fm_guard.extra_workspace_dirs.iter().take(4) {
+                    let ep = std::path::PathBuf::from(extra_dir);
+                    if !doc_roots.contains(&ep) {
+                        doc_roots.push(ep);
+                    }
+                }
+                let sanitize_prompt_segment = |raw: &str| -> String {
+                    raw.chars()
+                        .filter(|c| !c.is_control() && !matches!(c, '`' | '#' | '<' | '>'))
+                        .take(96)
+                        .collect()
+                };
+                let mut listed_docs: Vec<String> = Vec::new();
+                for dr in doc_roots {
+                    let dr_s = dr.to_string_lossy();
+                    if fm_guard.path_blocked(&dr_s) {
+                        continue;
+                    }
+                    if let Ok(rm) = std::fs::symlink_metadata(&dr)
+                        && hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(&dr, &rm)
+                    {
+                        continue;
+                    }
+                    let docs_dir = dr.join(".hermes-docs");
+                    let docs_dir_s = docs_dir.to_string_lossy();
+                    if fm_guard.path_blocked(&docs_dir_s) {
+                        continue;
+                    }
+                    if let Ok(dm) = std::fs::symlink_metadata(&docs_dir)
+                        && !hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(&docs_dir, &dm)
+                        && dm.is_dir()
+                        && let Ok(rd) = std::fs::read_dir(&docs_dir)
+                    {
+                        let mut names: Vec<String> = rd
+                            .flatten()
+                            .filter_map(|e| {
+                                let p = e.path();
+                                let m = std::fs::symlink_metadata(&p).ok()?;
+                                if hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(&p, &m)
+                                    || !m.is_file()
+                                {
+                                    return None;
+                                }
+                                let n = e.file_name().to_string_lossy().to_string();
+                                if n.to_ascii_lowercase().ends_with(".md")
+                                    && !n.eq_ignore_ascii_case("FOLDER_MEMORY.md")
+                                {
+                                    Some(n)
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        names.sort();
+                        if !names.is_empty() {
+                            let root_disp = sanitize_prompt_segment(
+                                dr.file_name().and_then(|n| n.to_str()).unwrap_or("."),
+                            );
+                            for n in names.into_iter().take(12) {
+                                let safe_n = sanitize_prompt_segment(&n);
+                                if !safe_n.is_empty() {
+                                    listed_docs.push(format!("`{root_disp}/.hermes-docs/{safe_n}`"));
+                                }
+                                if listed_docs.len() >= 12 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if listed_docs.len() >= 12 {
+                        break;
+                    }
+                }
+                if !listed_docs.is_empty() {
+                    soul.push_str(&format!(
+                        "\n\n# Vorhandene `.hermes-docs`-Dokumente (lesbar via `fs_read` oder `markdown_doc_write(mode=\"read\"|\"list\")`)\n- {}",
+                        listed_docs.join(", ")
+                    ));
+                }
+            }
             if !is_readonly_subagent {
                 soul.push_str(
                     "\n\nMARKDOWN-DOKUMENTATION, ÜBERGABE-PROTOKOLL & FOLDER-MEMORY (`markdown_doc_write`, `folder_memory`):\n\
-                     - Nutze `markdown_doc_write` als fortlaufende Agent-Dokumentation, potenzielles Übergabe-Protokoll (`kind=\"handoff\"`) und Nachschlagewerk für spätere Fehlersuche (`kind=\"debug\"`): halte größere Arbeitsschritte, Analysen, Pläne, Checklisten (`- [x]` / `- [ ]`), verworfene Sackgassen, Ursachen und Lösungen strukturiert in Markdown fest.\n\
+                     - Nutze `markdown_doc_write` als fortlaufende Agent-Dokumentation, potenzielles Übergabe-Protokoll (`kind=\"handoff\"`) und Nachschlagewerk für spätere Fehlersuche (`kind=\"debug\"`): halte größere Arbeitsschritte, Analysen, Pläne, Checklisten (`- [x]` / `- [ ]`), verworfene Sackgassen, Ursachen und Lösungen strukturiert in Markdown fest (`mode=\"list\"`/`\"read\"` zum Prüfen bestehender Docs).\n\
                      - Zielort wird automatisch sauber gewählt (optional explizit `target_dir` für Kunden-Repos): Projektordner wenn schreibbar, sonst RW `/shared` oder `/sandbox/.hermes-docs/`.\n\
                      - Halte `FOLDER_MEMORY.md` über `folder_memory` im knappen Telegrammstil aktuell: alle ordner-/projektspezifischen Details (Architektur, Dateien, Build-/Test-Fallen, gelöste Bugs, aktueller Stand) gehören hierher statt ins globale `MEMORY.md`.",
                 );
@@ -618,14 +725,32 @@ impl AgentLoop {
             .get("terminal.sandbox_always_mount_dir")
             .map(|s| s.trim())
             .filter(|s| !s.is_empty());
-        let mut sb_zone_hint = String::from(
-            "\n- **Isolierter Session-Sandbox-Ordner (`/sandbox`, Env `$HERMES_SANDBOX_DIR`):** Immer RW & session-persistent — primärer Zielordner für neue HTML-Demos, Testskripte, Berichte und Entwürfe (direkt im UI vorschau-, download- und übernahmefähig).\n- **Skill-Assets (`/skills`, Env `$HERMES_SKILLS_DIR`, `:ro`):** Installierte Skill-Templates, Skripte und Assets liegen schreibgeschützt unter `/skills/<skill>/...` (in Container-/bwrap-Sandboxes; im Host-OS-Backend via `$HERMES_SKILLS_DIR` sowie immer direkt per `fs_read(\"/skills/...\")` / `fs_list(\"/skills\")`).",
-        );
+        let sb_backend_raw = cfg_map
+            .get("permissions.sandbox_backend")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_windows_native_os_shell =
+            cfg!(windows) && !matches!(sb_backend_raw.as_str(), "docker" | "podman" | "wsl_bwrap" | "wsl" | "bwrap" | "bubblewrap");
+        let mut sb_zone_hint = if is_windows_native_os_shell {
+            String::from(
+                "\n- **Isolierter Session-Sandbox-Ordner (`/sandbox` in `fs_read`/`fs_write`/`fs_list`; in Windows PowerShell `$env:HERMES_SANDBOX_DIR`):** Immer RW & session-persistent — primärer Zielordner für neue HTML-Demos, Testskripte, Berichte und Entwürfe (direkt im UI vorschau-, download- und übernahmefähig).\n- **Skill-Assets (`/skills` in `fs_read`/`fs_list`; in Windows PowerShell `$env:HERMES_SKILLS_DIR`, `:ro`):** Installierte Skill-Templates, Skripte und Assets liegen schreibgeschützt im Skills-Ordner.",
+            )
+        } else {
+            String::from(
+                "\n- **Isolierter Session-Sandbox-Ordner (`/sandbox`, Env `$HERMES_SANDBOX_DIR`):** Immer RW & session-persistent — primärer Zielordner für neue HTML-Demos, Testskripte, Berichte und Entwürfe (direkt im UI vorschau-, download- und übernahmefähig).\n- **Skill-Assets (`/skills`, Env `$HERMES_SKILLS_DIR`, `:ro`):** Installierte Skill-Templates, Skripte und Assets liegen schreibgeschützt unter `/skills/<skill>/...` (in Container-/bwrap-Sandboxes; im Host-OS-Backend via `$HERMES_SKILLS_DIR` sowie immer direkt per `fs_read(\"/skills/...\")` / `fs_list(\"/skills\")`).",
+            )
+        };
         if ws_ro_default {
             if writable_ws_dirs.is_empty() {
-                sb_zone_hint.push_str(
-                    "\n- **Projekt-/Arbeitsverzeichnisse (RO-Normalfall):** Ohne aktiven Lease sind `/workspace` und `/workspaces/N` schreibgeschützt (`:ro`). Entwürfe/Tests nach `/sandbox` schreiben; für direkte Projektänderungen Stufe-1 Arbeitsverzeichnisse-Lease (oder pro-Ordner RW-Freigabe) anfragen.",
-                );
+                if is_windows_native_os_shell {
+                    sb_zone_hint.push_str(
+                        "\n- **Projekt-/Arbeitsverzeichnisse (RO-Normalfall):** Ohne aktiven Lease sind die konfigurierten Projekt-/Arbeitsverzeichnisse schreibgeschützt (`:ro` — unter Windows-OS-Shell gelten echte Host-Pfade wie `D:\\...`, KEINE Linux-Containerpfade `/workspace`!). Entwürfe/Tests nach `/sandbox` (`$env:HERMES_SANDBOX_DIR`) schreiben; für direkte Projektänderungen Stufe-1 Arbeitsverzeichnisse-Lease (oder pro-Ordner RW-Freigabe) anfragen.",
+                    );
+                } else {
+                    sb_zone_hint.push_str(
+                        "\n- **Projekt-/Arbeitsverzeichnisse (RO-Normalfall):** Ohne aktiven Lease sind `/workspace` und `/workspaces/N` schreibgeschützt (`:ro`). Entwürfe/Tests nach `/sandbox` schreiben; für direkte Projektänderungen Stufe-1 Arbeitsverzeichnisse-Lease (oder pro-Ordner RW-Freigabe) anfragen.",
+                    );
+                }
             } else {
                 let rw_list = writable_ws_dirs
                     .iter()
@@ -1244,15 +1369,15 @@ pub fn format_runtime_os_block_with_sandbox(
     let (os_label, shell_line) = match target_os.to_ascii_lowercase().as_str() {
         "windows" if backend_norm == "wsl_bwrap" => (
             format!("Windows ({arch}) | terminal_exec-Sandbox: WSL2 Bubblewrap (Linux /bin/bash)"),
-            "- `terminal_exec`: Läuft in der Standard-Sandbox isoliert in Linux `/bin/bash` (WSL2 Bubblewrap) — nutze POSIX/Linux-Befehle (`python3`, `ls`, `grep`, `cat`, `rg`) und `/mnt/c/...`-Pfade. Führe darin KEINE Windows-PowerShell-Cmdlets (`Get-CimInstance`, `Get-Item`, `powershell.exe`, `cmd`) aus! Für native Windows-Befehle `execution_target: \"live_host\"` (mit einmaliger Nutzerfreigabe) nutzen — niemals blockierte Shell-Berechtigungen still über `execute_code`/`subprocess` umgehen.",
+            "- `terminal_exec`: Läuft in der Standard-Sandbox isoliert in Linux `/bin/bash` (WSL2 Bubblewrap) — nutze POSIX/Linux-Befehle (`python3`, `ls`, `grep`, `cat`, `rg`) und `/mnt/c/...`-Pfade. Führe darin KEINE Windows-PowerShell-Cmdlets (`Get-CimInstance`, `Get-Item`, `powershell.exe`, `cmd`) aus! ACHTUNG: Sobald `execution_target: \"live_host\"` oder ein Stufe-2 Live-PC-Lease aktiv ist, wechselt `terminal_exec` automatisch auf **Windows PowerShell 5.1** (dann KEIN `2>/dev/null`, `grep`, `head`, `&&` — sondern `2>$null`, `Select-Object -First`, `;`, und für Verzeichnis-/Dateisuchen immer bevorzugt `fs_list`/`search_files`/`fs_read` ohne Shell!). Niemals blockierte Berechtigungen still über `execute_code`/`subprocess` umgehen.",
         ),
         "windows" if matches!(backend_norm, "docker" | "podman") => (
             format!("Windows ({arch}) | terminal_exec-Sandbox: Linux-Container ({backend_norm}, /bin/sh)"),
-            "- `terminal_exec`: Läuft isoliert in einem Linux-Container (`/bin/sh`/`/bin/bash`, Workspace unter `/workspace`) — nutze POSIX/Linux-Befehle, KEINE Windows-PowerShell- oder `cmd`-Befehle. Für native Windows-Befehle `execution_target: \"live_host\"` (mit Nutzerfreigabe) nutzen — niemals blockierte Berechtigungen still über `execute_code`/`subprocess` umgehen.",
+            "- `terminal_exec`: Läuft isoliert in einem Linux-Container (`/bin/sh`/`/bin/bash`, Workspace unter `/workspace`) — nutze POSIX/Linux-Befehle, KEINE Windows-PowerShell- oder `cmd`-Befehle. ACHTUNG: Sobald `execution_target: \"live_host\"` oder ein Stufe-2 Live-PC-Lease aktiv ist, wechselt `terminal_exec` automatisch auf **Windows PowerShell 5.1** (dann KEIN `2>/dev/null`, `grep`, `head`, `&&` — sondern `2>$null`, `Select-Object -First`, `;`, und für Verzeichnis-/Dateisuchen immer bevorzugt `fs_list`/`search_files`/`fs_read`!). Niemals blockierte Berechtigungen still über `execute_code`/`subprocess` umgehen.",
         ),
         "windows" => (
             format!("Windows ({arch}) | Shell: PowerShell (UTF-8)"),
-            "- `terminal_exec`: Führt `cmd` direkt in Windows PowerShell (UTF-8) aus — nutze native Windows-Pfade (`D:\\...`) und PowerShell-Cmdlets (KEINE Linux-Pfade `/mnt/d/...` oder `/d/...` und kein `cat ... | head`) und verpacke Befehle NIEMALS erneut in `powershell -Command \"...\"` (sonst werden `$`-Variablen verschluckt).",
+            "- `terminal_exec`: Führt `cmd` direkt in Windows PowerShell (UTF-8), Version 5.1 aus — nutze native Windows-Pfade (`D:\\...`, `$env:HERMES_SANDBOX_DIR`) und PowerShell-Cmdlets (KEINE Linux-Pfade `/workspace`, `/mnt/d/...`, `/d/...`, kein `2>/dev/null`, kein `cat ... | head` / `grep`) und verpacke Befehle NIEMALS erneut in `powershell -Command \"...\"` (sonst werden `$`-Variablen verschluckt). Mische kein `Write-Host` mit unpiped `Select-Object`/`Format-Table` (Puffer-Reihenfolge!).",
         ),
         "linux" if matches!(backend_norm, "docker" | "podman") => (
             format!("Linux ({arch}) | terminal_exec-Sandbox: Linux-Container ({backend_norm}, /bin/sh)"),

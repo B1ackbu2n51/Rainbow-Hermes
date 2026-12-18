@@ -67,7 +67,8 @@ mod tests;
 pub use attachments::{clean_generated_session_title, extract_think_blocks, record_tool_outcome};
 pub use turn_loop::is_external_protocol_or_platform_session;
 pub use delegation_matrix::{
-    DelegationMatrixRule, load_profile_delegation_overrides, parse_delegation_matrix,
+    DelegationMatrixRule, default_delegation_matrix_rules, effective_delegation_matrix,
+    infer_toolset_from_role, load_profile_delegation_overrides, parse_delegation_matrix,
     resolve_delegation_matrix_rule,
 };
 pub use memory_extract::{parse_memory_extraction_json, score_memory_candidate};

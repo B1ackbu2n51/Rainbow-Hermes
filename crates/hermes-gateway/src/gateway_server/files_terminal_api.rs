@@ -652,6 +652,67 @@ impl GatewayServer {
         }))
     }
 
+    /// v0.6.2 (P0.5d): Prüft für einen erkannten Unterordner (z. B. `...\Projekt\Fibu`), ob innerhalb
+    /// von max. 2 Eltern-Ebenen ein eindeutiger Projekt-/Solution-Root (`.sln`, `.git`, `Cargo.toml`,
+    /// `package.json`, `pyproject.toml`, `Config\TLAppContent.xml`) liegt — und validiert diesen
+    /// streng gegen `validate_workspace_dir_candidate` (niemals Laufwerks-/Home-Wurzeln oder Symlinks).
+    pub(crate) fn promote_candidate_to_project_root(
+        guardrails: &hermes_tools::GuardrailConfig,
+        canon_dir: &str,
+    ) -> String {
+        let has_project_marker = |dir: &std::path::Path| -> bool {
+            if dir.join(".git").exists()
+                || dir.join("Cargo.toml").is_file()
+                || dir.join("package.json").is_file()
+                || dir.join("pyproject.toml").is_file()
+                || dir.join("Config").join("TLAppContent.xml").is_file()
+            {
+                return true;
+            }
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for e in rd.flatten().take(128) {
+                    if e.file_name()
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .ends_with(".sln")
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        let start = std::path::Path::new(canon_dir);
+        if has_project_marker(start) {
+            return canon_dir.to_string();
+        }
+        let mut cur = start;
+        for _ in 0..2 {
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            if parent.parent().is_none() {
+                break;
+            }
+            if std::fs::symlink_metadata(parent)
+                .is_ok_and(|m| hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(parent, &m))
+            {
+                break;
+            }
+            let parent_str = parent.to_string_lossy().into_owned();
+            // Audit LOW-4: Zuerst gegen Guardrails/blocked_paths prüfen, bevor `read_dir` auf `parent` läuft!
+            let Ok(valid_parent) = Self::validate_workspace_dir_candidate(guardrails, &parent_str)
+            else {
+                break;
+            };
+            if has_project_marker(parent) {
+                return valid_parent;
+            }
+            cur = parent;
+        }
+        canon_dir.to_string()
+    }
+
     /// v0.5.7 + v0.5.13: `POST /api/system/workspaces` — Mehrfachauswahl allgemeiner Arbeitsverzeichnisse
     /// (`add` / `remove` / `set` / `set_primary` / `set_writable` / `set_always_mount`),
     /// strikt gegen `blocked_paths`, UNC/Device, Symlinks & `is_dir()` validiert.
@@ -718,9 +779,10 @@ impl GatewayServer {
                     }));
                 }
                 for cand in raw_candidates.into_iter().take(8) {
-                    let Ok(canon) = Self::validate_workspace_dir_candidate(&guardrails, &cand) else {
+                    let Ok(raw_canon) = Self::validate_workspace_dir_candidate(&guardrails, &cand) else {
                         continue;
                     };
+                    let canon = Self::promote_candidate_to_project_root(&guardrails, &raw_canon);
                     if is_covered_by_roots(&canon, &cur_cwd_initial, &extra_dirs) {
                         if !already_covered.iter().any(|e| paths_same(e, &canon)) {
                             already_covered.push(canon);
@@ -785,19 +847,24 @@ impl GatewayServer {
                     })
                     .collect();
                 const MAX_AUTO_WORKSPACE_DIRS: usize = 32;
+                let mut first_valid_root_for_session: Option<String> = None;
                 for cand in raw_candidates.into_iter().take(8) {
-                    let canon = match Self::validate_workspace_dir_candidate(&guardrails, &cand) {
+                    let raw_canon = match Self::validate_workspace_dir_candidate(&guardrails, &cand) {
                         Ok(c) => c,
                         Err(_) => {
                             auto_skipped.push(cand);
                             continue;
                         }
                     };
-                    if dismissed_norms.iter().any(|d| paths_same(d, &canon)) {
+                    let canon = Self::promote_candidate_to_project_root(&guardrails, &raw_canon);
+                    if dismissed_norms.iter().any(|d| paths_same(d, &canon) || paths_same(d, &raw_canon)) {
                         auto_skipped.push(canon);
                         continue;
                     }
                     if is_covered_by_roots(&canon, &cur_cwd_initial, &extra_dirs) {
+                        if first_valid_root_for_session.is_none() {
+                            first_valid_root_for_session = Some(canon.clone());
+                        }
                         if !auto_already_covered.iter().any(|e| paths_same(e, &canon)) {
                             auto_already_covered.push(canon);
                         }
@@ -807,9 +874,30 @@ impl GatewayServer {
                         auto_skipped.push(canon);
                         continue;
                     }
+                    if first_valid_root_for_session.is_none() {
+                        first_valid_root_for_session = Some(canon.clone());
+                    }
                     if !extra_dirs.iter().any(|e| paths_same(e, &canon)) {
                         extra_dirs.push(canon.clone());
                         auto_added.push(canon);
+                    }
+                }
+                // v0.6.2 (P0.5d + Audit LOW-4): In frischen interaktiven Chat-Sessions ohne gesetztes `sessions.cwd`
+                // nur tatsächlich aktive/abgedeckte Projekt-Roots binden (keine Cap-übersprungenen Ordner, keine Cron/Kanban/Goal/Subagent/External-Sessions).
+                if let Some(ref sid_raw) = req.session_id
+                    && let Some(ref bound_root) = first_valid_root_for_session
+                {
+                    let sid = sid_raw.trim();
+                    let sid_low = sid.to_ascii_lowercase();
+                    let is_non_interactive_local = sid_low.starts_with("subagent_")
+                        || sid_low.starts_with("cron")
+                        || sid_low.starts_with("kanban")
+                        || sid_low.starts_with("goal");
+                    if !sid.is_empty()
+                        && !is_non_interactive_local
+                        && !hermes_agent::is_external_protocol_or_platform_session(sid)
+                    {
+                        let _ = db_cur.set_session_cwd_if_empty(sid, bound_root);
                     }
                 }
                 if auto_added.is_empty() {
@@ -2173,6 +2261,7 @@ mod tests {
                 dismissed_paths: None,
                 writable: None,
                 mode: None,
+                session_id: None,
             }),
         )
         .await;
@@ -2188,6 +2277,7 @@ mod tests {
                 dismissed_paths: None,
                 writable: Some(true),
                 mode: None,
+                session_id: None,
             }),
         )
         .await;
@@ -2203,6 +2293,7 @@ mod tests {
                 dismissed_paths: None,
                 writable: Some(true),
                 mode: None,
+                session_id: None,
             }),
         )
         .await;
@@ -2218,6 +2309,7 @@ mod tests {
                 dismissed_paths: None,
                 writable: None,
                 mode: None,
+                session_id: None,
             }),
         )
         .await;
@@ -2234,6 +2326,7 @@ mod tests {
                 dismissed_paths: None,
                 writable: Some(true),
                 mode: None,
+                session_id: None,
             }),
         )
         .await;
@@ -2249,6 +2342,7 @@ mod tests {
                 dismissed_paths: None,
                 writable: None,
                 mode: None,
+                session_id: None,
             }),
         )
         .await;
@@ -2268,6 +2362,7 @@ mod tests {
                 dismissed_paths: None,
                 writable: Some(true),
                 mode: None,
+                session_id: None,
             }),
         )
         .await;
@@ -2296,6 +2391,7 @@ mod tests {
                 dismissed_paths: None,
                 writable: None,
                 mode: Some("ro".into()),
+                session_id: None,
             }),
         )
         .await;
@@ -2311,6 +2407,7 @@ mod tests {
                 dismissed_paths: None,
                 writable: None,
                 mode: Some("off".into()),
+                session_id: None,
             }),
         )
         .await;
@@ -2331,6 +2428,7 @@ mod tests {
                 dismissed_paths: None,
                 writable: None,
                 mode: None,
+                session_id: None,
             }),
         )
         .await;
@@ -2385,6 +2483,7 @@ mod tests {
                 dismissed_paths: None,
                 writable: None,
                 mode: None,
+                session_id: None,
             }),
         )
         .await;
@@ -2424,6 +2523,7 @@ mod tests {
                 dismissed_paths: Some(vec![dismissed_canon]),
                 writable: None,
                 mode: None,
+                session_id: None,
             }),
         )
         .await;
@@ -2443,6 +2543,7 @@ mod tests {
                 dismissed_paths: None,
                 writable: None,
                 mode: None,
+                session_id: None,
             }),
         )
         .await;
@@ -2491,6 +2592,7 @@ mod tests {
                 dismissed_paths: None,
                 writable: None,
                 mode: None,
+                session_id: None,
             }),
         )
         .await;

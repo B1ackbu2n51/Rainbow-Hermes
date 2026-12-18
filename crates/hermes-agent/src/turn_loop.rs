@@ -581,7 +581,26 @@ impl SessionRuntimeStateSnapshot {
                 meta_parts.push(format!("ca. {mins} Min."));
             }
             let lcwd = Self::sanitize_runtime_field(&cur_snap.lease_cwd, 220);
-            if !lcwd.is_empty() {
+            if cur_snap.lease_scope == "workspace" {
+                let mut unlocked: Vec<String> = Vec::new();
+                if !lcwd.is_empty() {
+                    unlocked.push(format!("`{lcwd}`"));
+                }
+                for wd in &cur_snap.workspace_dirs {
+                    let clean_wd = Self::sanitize_runtime_field(wd, 220);
+                    if !clean_wd.is_empty()
+                        && !unlocked.iter().any(|u| u.eq_ignore_ascii_case(&format!("`{clean_wd}`")))
+                    {
+                        unlocked.push(format!("`{clean_wd}`"));
+                    }
+                    if unlocked.len() >= 8 {
+                        break;
+                    }
+                }
+                if !unlocked.is_empty() {
+                    meta_parts.push(format!("Ordner {}", unlocked.join(", ")));
+                }
+            } else if !lcwd.is_empty() {
                 meta_parts.push(format!("Ordner `{lcwd}`"));
             }
             if meta_parts.is_empty() {
@@ -603,15 +622,24 @@ impl SessionRuntimeStateSnapshot {
                 {
                     let meta = format_lease_meta(cur);
                     let desc = if cur.lease_active && cur.lease_scope == "full_host" {
+                        let shell_notice = if cfg!(windows) {
+                            " WICHTIG: `terminal_exec` läuft jetzt direkt auf dem Windows-Host in Windows PowerShell 5.1 (KEIN Linux-bash, kein `2>/dev/null` oder `grep`/`head`; nutze `2>$null`, `Select-Object -First` und mische kein `Write-Host` mit unpiped `Select-Object`!)."
+                        } else {
+                            ""
+                        };
                         format!(
-                            "Stufe 2 (Voller Live-PC-Lease) AKTIV{meta} — direkter Host-Zugriff gemäß Freigabemodus erlaubt (blocked_paths & Destruktiv-Schutz bleiben aktiv)."
+                            "Stufe 2 (Voller Live-PC-Lease) AKTIV{meta} — direkter Host-Zugriff gemäß Freigabemodus erlaubt (blocked_paths & Destruktiv-Schutz bleiben aktiv).{shell_notice}"
                         )
                     } else if cur.lease_active && cur.lease_scope == "workspace" {
                         format!(
-                            "Stufe 1 (Ordner-Lease) AKTIV{meta} — konfigurierte Projekt-/Arbeitsverzeichnisse sind jetzt schreibbar (RW); Rest des PCs bleibt isoliert."
+                            "Stufe 1 (Ordner-Lease) AKTIV{meta} — ALLE oben genannten bzw. konfigurierten Projekt-/Arbeitsverzeichnisse sind jetzt schreibbar (RW, inkl. `target_dir`); Rest des PCs bleibt isoliert."
                         )
                     } else if cur.allow_live_requests {
-                        "Live-PC-Anfragen je Befehl AKTIV (1-Shot) — Einzelbefehle auf dem Live-PC dürfen per Bestätigung angefragt werden.".to_string()
+                        if old.lease_active {
+                            "ACHTUNG: Zeitlich begrenzter Live-Lease ist ABGELAUFEN! Es ist nur noch die blockierende 1-Shot-Einzelbestätigung aktiv — nutze für Dateizugriffe bevorzugt `fs_read`/`fs_list`/`search_files` ohne Shell!".to_string()
+                        } else {
+                            "Live-PC-Anfragen je Befehl AKTIV (1-Shot) — Einzelbefehle auf dem Live-PC dürfen per Bestätigung angefragt werden.".to_string()
+                        }
                     } else {
                         "Kein aktiver Live-Lease (abgelaufen, widerrufen oder neuer Session-Fork/Branch) — zurück im isolierten Sandbox-Modus (/sandbox RW, Projektordner gemäß RO/RW-Regeln).".to_string()
                     };
@@ -2661,6 +2689,8 @@ impl AgentLoop {
             std::collections::HashSet::new();
         let mut blocked_terminal_permission: Option<(PermissionBlockKind, String)> = None;
         let mut consecutive_exec_code_syntax_errors: usize = 0;
+        let mut clarify_timed_out_in_turn: bool = false;
+        let mut approval_timed_out_in_turn: bool = false;
         let mut loop_guard =
             crate::loop_guard::LoopGuard::new(stagnation_enabled, max_recovery_attempts);
         let mut seen_turn_tool_outputs: std::collections::HashMap<(String, u64, u64), usize> =
@@ -2835,103 +2865,135 @@ impl AgentLoop {
                 && context_engine != "none"
                 && (last_prompt_tokens > effective_in_turn_threshold
                     || compression::estimate_api_messages_tokens(&api_messages) > effective_in_turn_threshold)
-                && let Some((head_end, tail_start, turns_text)) =
+                && let Some((head_end, raw_tail_start, raw_turns_text)) =
                     compression::plan_in_turn_api_compaction_with_observed(
                         &api_messages,
                         &comp_cfg,
                         Some(last_prompt_tokens as usize),
                     )
             {
-                let mut in_turn_comp_cancelled = false;
-                let summary_opt = if context_engine == "default" {
-                    None
-                } else {
-                    let comp_model = configs
-                        .get("compression.model")
-                        .filter(|m| !m.trim().is_empty())
-                        .cloned()
-                        .unwrap_or_else(|| active_model.clone());
-                    let prompt = if comp_mode == compression::CompressionMode::Fazit {
-                        compression::build_fazit_summary_prompt(None, &turns_text)
+                // v0.6.2: Aktuelle Turn-User-Nachricht (inkl. [AUTO-SKILL-PRELOAD] / großer Anhänge)
+                // darf während In-Turn-Compaction NIEMALS wegkomprimiert werden!
+                let current_user_idx = api_messages
+                    .iter()
+                    .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user"));
+                let tail_start = match current_user_idx {
+                    Some(u_idx) => raw_tail_start.min(u_idx),
+                    None => raw_tail_start,
+                };
+                if tail_start > head_end + 2 {
+                    let turns_text = if tail_start < raw_tail_start {
+                        api_messages[head_end..tail_start]
+                            .iter()
+                            .filter_map(|m| {
+                                let role = m.get("role").and_then(Value::as_str)?;
+                                let text = m.get("content").and_then(Value::as_str).unwrap_or("");
+                                if text.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(format!(
+                                        "{role}: {}",
+                                        compression::truncate_chars(text.trim(), 800)
+                                    ))
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
                     } else {
-                        compression::build_summary_prompt(None, &turns_text)
+                        raw_turns_text
                     };
-                    let comp_timeout_secs = Self::resolve_timeout_secs(
-                        &configs,
-                        &["auxiliary.compression.timeout", "compression.timeout", "agent.timeout"],
-                        120,
-                    );
-                    let comp_provider = InferenceProvider::new_with_timeout(
-                        base_url.clone(),
-                        api_key.clone(),
-                        comp_timeout_secs,
-                    );
+                    let mut in_turn_comp_cancelled = false;
+                    let summary_opt = if context_engine == "default" {
+                        None
+                    } else {
+                        let comp_model = configs
+                            .get("compression.model")
+                            .filter(|m| !m.trim().is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| active_model.clone());
+                        let prompt = if comp_mode == compression::CompressionMode::Fazit {
+                            compression::build_fazit_summary_prompt(None, &turns_text)
+                        } else {
+                            compression::build_summary_prompt(None, &turns_text)
+                        };
+                        let comp_timeout_secs = Self::resolve_timeout_secs(
+                            &configs,
+                            &["auxiliary.compression.timeout", "compression.timeout", "agent.timeout"],
+                            120,
+                        );
+                        let comp_provider = InferenceProvider::new_with_timeout(
+                            base_url.clone(),
+                            api_key.clone(),
+                            comp_timeout_secs,
+                        );
+                        emit_agent_event(json!({
+                            "type": "provider_wait",
+                            "session_id": session_id,
+                            "message": format!("🗜️ Zwischenschritte werden komprimiert ({})…", comp_model),
+                            "timestamp": chrono::Utc::now().to_rfc3339()
+                        }));
+                        match request_compression_summary(
+                            &comp_provider,
+                            &comp_model,
+                            &active_model,
+                            &prompt,
+                            2048,
+                            Some(&turn_handle),
+                        )
+                        .await
+                        {
+                            CompSummaryOutcome::Summary(text) => Some(text),
+                            CompSummaryOutcome::Cancelled => {
+                                in_turn_comp_cancelled = true;
+                                None
+                            }
+                            CompSummaryOutcome::Empty | CompSummaryOutcome::Failed(_) => None,
+                        }
+                    };
+                    if in_turn_comp_cancelled {
+                        aborted = true;
+                        break;
+                    }
+                    let summarized_count = tail_start.saturating_sub(head_end);
+                    let summary_block = match summary_opt {
+                        Some(s) => format!(
+                            "{}{}",
+                            compression::COMPACTION_MARKER,
+                            compression::truncate_chars(&s, comp_cfg.summary_max_chars)
+                        ),
+                        None => format!(
+                            "{}Zwischenschritte komprimiert ({} Nachrichten).\n{}",
+                            compression::COMPACTION_MARKER,
+                            summarized_count,
+                            Self::safe_preview(&turns_text, 1800)
+                        ),
+                    };
+                    let mut compacted =
+                        Vec::with_capacity(head_end + 1 + (api_messages.len() - tail_start));
+                    compacted.extend_from_slice(&api_messages[..head_end]);
+                    compacted.push(json!({ "role": "user", "content": summary_block }));
+                    compacted.extend_from_slice(&api_messages[tail_start..]);
+                    let before_tok = compression::estimate_api_messages_tokens(&api_messages);
+                    let after_tok = compression::estimate_api_messages_tokens(&compacted);
+                    api_messages = compacted;
+                    repair_dangling_tool_calls_in_api_messages(&mut api_messages);
+                    let configured_max_active_cap = configs
+                        .get("compression.max_active_tokens")
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                        .filter(|v| *v > 0);
                     emit_agent_event(json!({
-                        "type": "provider_wait",
+                        "type": "context_compressed",
                         "session_id": session_id,
-                        "message": format!("🗜️ Zwischenschritte werden komprimiert ({})…", comp_model),
+                        "trigger": "in_turn",
+                        "in_turn": true,
+                        "threshold_tokens": effective_in_turn_threshold,
+                        "effective_context_tokens": comp_cfg.context_length,
+                        "max_active_cap_tokens": configured_max_active_cap,
+                        "summarized_messages": summarized_count,
+                        "saved_tokens": before_tok.saturating_sub(after_tok),
                         "timestamp": chrono::Utc::now().to_rfc3339()
                     }));
-                    match request_compression_summary(
-                        &comp_provider,
-                        &comp_model,
-                        &active_model,
-                        &prompt,
-                        2048,
-                        Some(&turn_handle),
-                    )
-                    .await
-                    {
-                        CompSummaryOutcome::Summary(text) => Some(text),
-                        CompSummaryOutcome::Cancelled => {
-                            in_turn_comp_cancelled = true;
-                            None
-                        }
-                        CompSummaryOutcome::Empty | CompSummaryOutcome::Failed(_) => None,
-                    }
-                };
-                if in_turn_comp_cancelled {
-                    aborted = true;
-                    break;
                 }
-                let summarized_count = tail_start.saturating_sub(head_end);
-                let summary_block = match summary_opt {
-                    Some(s) => format!(
-                        "{}{}",
-                        compression::COMPACTION_MARKER,
-                        compression::truncate_chars(&s, comp_cfg.summary_max_chars)
-                    ),
-                    None => format!(
-                        "{}Zwischenschritte komprimiert ({} Nachrichten).\n{}",
-                        compression::COMPACTION_MARKER,
-                        summarized_count,
-                        Self::safe_preview(&turns_text, 1800)
-                    ),
-                };
-                let mut compacted = Vec::with_capacity(head_end + 1 + (api_messages.len() - tail_start));
-                compacted.extend_from_slice(&api_messages[..head_end]);
-                compacted.push(json!({ "role": "user", "content": summary_block }));
-                compacted.extend_from_slice(&api_messages[tail_start..]);
-                let before_tok = compression::estimate_api_messages_tokens(&api_messages);
-                let after_tok = compression::estimate_api_messages_tokens(&compacted);
-                api_messages = compacted;
-                repair_dangling_tool_calls_in_api_messages(&mut api_messages);
-                let configured_max_active_cap = configs
-                    .get("compression.max_active_tokens")
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-                    .filter(|v| *v > 0);
-                emit_agent_event(json!({
-                    "type": "context_compressed",
-                    "session_id": session_id,
-                    "trigger": "in_turn",
-                    "in_turn": true,
-                    "threshold_tokens": effective_in_turn_threshold,
-                    "effective_context_tokens": comp_cfg.context_length,
-                    "max_active_cap_tokens": configured_max_active_cap,
-                    "summarized_messages": summarized_count,
-                    "saved_tokens": before_tok.saturating_sub(after_tok),
-                    "timestamp": chrono::Utc::now().to_rfc3339()
-                }));
             }
             if is_final_summary_step && !force_summary_next_step {
                 hit_tool_loop_limit = true;
@@ -3645,7 +3707,8 @@ impl AgentLoop {
                             let mut step_error_sigs: Vec<String> = Vec::new();
                             let mut step_had_success = false;
                             let mut step_output_sigs: Vec<String> = Vec::new();
-                            let mut step_denied_calls: Vec<(String, String, Value)> = Vec::new();
+                            let mut step_denied_calls: Vec<(String, String, Value, bool)> =
+                                Vec::new();
                             let mut step_permission_blocks: Vec<(
                                 String,
                                 String,
@@ -3770,6 +3833,8 @@ impl AgentLoop {
                                                         func_name.clone(),
                                                         input_summary.clone(),
                                                         parsed_args,
+                                                        output.contains("Wartezeit für die Livesystem-Freigabe ist abgelaufen")
+                                                            || output.contains("Freigabe-Zeitüberschreitung"),
                                                     ));
                                                 } else if let Some(block_kind) =
                                                     classify_permission_block(&func_name, &output)
@@ -3982,7 +4047,51 @@ impl AgentLoop {
                                 };
                                 let (input_summary, mut output) = if let Some(pair) = anti_workaround_block {
                                     pair
+                                } else if func_name == "clarify" && clarify_timed_out_in_turn {
+                                    // v0.6.2 (P1.10b): Kein zweites 300s-blockierendes `clarify` im selben Turn,
+                                    // nachdem der Nutzer bereits bei einer vorherigen Rückfrage AFK war.
+                                    (
+                                        "clarify".to_string(),
+                                        json!({
+                                            "outcome": "skipped_after_timeout",
+                                            "hint": "Vorherige Rückfrage in diesem Turn lief bereits in ein Timeout (Nutzer aktuell nicht am Platz). Rufe clarify NICHT erneut blockierend auf — stelle offene Fragen direkt in deiner Abschlussantwort und beende den Turn."
+                                        })
+                                        .to_string(),
+                                    )
+                                } else if approval_timed_out_in_turn
+                                    && {
+                                        let parsed_args = serde_json::from_str::<Value>(&args_str)
+                                            .unwrap_or_else(|_| json!({}));
+                                        parsed_args
+                                            .get("execution_target")
+                                            .and_then(Value::as_str)
+                                            .is_some_and(|v| v.eq_ignore_ascii_case("live_host"))
+                                            || (func_name == "terminal_exec"
+                                                && crate::tool_dispatch::detect_windows_host_only_command(
+                                                    parsed_args["cmd"].as_str().unwrap_or(""),
+                                                    configs
+                                                        .get("permissions.sandbox_backend")
+                                                        .map(String::as_str)
+                                                        .unwrap_or("os"),
+                                                    std::env::consts::OS,
+                                                )
+                                                .is_some())
+                                    }
+                                {
+                                    // Audit MEDIUM-5: Nach einem Live-Approval-Timeout im selben Turn
+                                    // keine weiteren blockierenden Live-Host-Freigaben anstoßen.
+                                    (
+                                        func_name.to_string(),
+                                        "Fehler: Eine Live-Freigabe in diesem Turn lief bereits in ein Timeout (Nutzer aktuell nicht am Platz). Starte keine weiteren Live-PC-Shell-Befehle — nutze native Lese-Tools oder beende den Turn mit einer Zusammenfassung.".to_string(),
+                                    )
                                 } else {
+                                    // Audit MEDIUM-5: Nach einem Approval-Timeout im Turn auch für
+                                    // sonstige approval-pflichtige Tools nicht erneut 300s blockieren.
+                                    let eff_approval_timeout = if approval_timed_out_in_turn {
+                                        1
+                                    } else {
+                                        approval_timeout_secs
+                                    };
                                     execute_tool_guarded(
                                         func_name,
                                         &args_str,
@@ -3992,11 +4101,23 @@ impl AgentLoop {
                                         &self.db.current(),
                                         session_id,
                                         yolo,
-                                        approval_timeout_secs,
+                                        eff_approval_timeout,
                                         &guardrails,
                                     )
                                     .await
                                 };
+                                if func_name == "clarify"
+                                    && serde_json::from_str::<Value>(&output)
+                                        .ok()
+                                        .and_then(|v| {
+                                            v.get("outcome")
+                                                .and_then(Value::as_str)
+                                                .map(|s| s == "timed_out")
+                                        })
+                                        .unwrap_or(false)
+                                {
+                                    clarify_timed_out_in_turn = true;
+                                }
                                 if func_name == "execute_code" && output.contains("SyntaxError:") {
                                     consecutive_exec_code_syntax_errors += 1;
                                     if consecutive_exec_code_syntax_errors >= 2 {
@@ -4026,6 +4147,8 @@ impl AgentLoop {
                                             func_name.to_string(),
                                             input_summary.clone(),
                                             parsed_args,
+                                            output.contains("Wartezeit für die Livesystem-Freigabe ist abgelaufen")
+                                                || output.contains("Freigabe-Zeitüberschreitung"),
                                         ));
                                     } else if let Some(block_kind) =
                                         classify_permission_block(func_name, &output)
@@ -4212,11 +4335,27 @@ impl AgentLoop {
                                 }
                             }
 
-                            // Phase 3 (Teil 2d): Strukturierte HIL-Eskalation bei >= 2 Ablehnungen derselben Aktion
+                            // Phase 3 (Teil 2d) + v0.6.2 (P0.4c): Strukturierte HIL-Eskalation bei >= 2 Ablehnungen
+                            // derselben Aktion, sowie sofortiger Stopp-Hinweis beim 1. AFK-Timeout einer Live-Freigabe.
                             let mut hil_handled_denial = false;
-                            for (denied_tool, denied_summary, denied_args) in step_denied_calls {
+                            for (denied_tool, denied_summary, denied_args, is_approval_timeout) in
+                                step_denied_calls
+                            {
                                 let deny_cnt =
                                     loop_guard.record_approval_denial(&denied_tool, &denied_summary);
+                                if is_approval_timeout {
+                                    approval_timed_out_in_turn = true;
+                                    if deny_cnt == 1 {
+                                        hil_handled_denial = true;
+                                        api_messages.push(json!({
+                                            "role": "user",
+                                            "content": format!(
+                                                "[SYSTEM-HINWEIS: Die Live-Freigabe für `{denied_tool}` lief in ein Timeout (Nutzer aktuell nicht am Platz). Wiederhole KEINEN Live-PC-Shell-Befehl, sondern nutze falls möglich native Lese-Tools (`fs_read`/`fs_list`/`search_files`) oder beende den Turn mit einer klaren Zusammenfassung.]"
+                                            )
+                                        }));
+                                        break;
+                                    }
+                                }
                                 if deny_cnt == 2 {
                                     hil_handled_denial = true;
                                     let denied_risk = approval::classify_risk(
@@ -4269,6 +4408,7 @@ impl AgentLoop {
                                             .map(hermes_tools::clarify::strip_recommended)
                                             .unwrap_or_default();
                                         if outcome == "submitted" && can_offer_pattern && picked == pattern_opt {
+                                            loop_guard.reset_window();
                                             let pk = approval::pattern_key(&denied_tool, &denied_summary);
                                             let db_cur = self.db.current();
                                             hermes_state::sync_scope_profile_db(
@@ -4536,6 +4676,7 @@ impl AgentLoop {
                                             "timestamp": chrono::Utc::now().to_rfc3339()
                                         }));
                                         blocked_terminal_permission = None;
+                                        loop_guard.reset_window();
                                         api_messages.push(json!({
                                             "role": "user",
                                             "content": format!(
@@ -4575,6 +4716,7 @@ impl AgentLoop {
                                             "timestamp": chrono::Utc::now().to_rfc3339()
                                         }));
                                         blocked_terminal_permission = None;
+                                        loop_guard.reset_window();
                                         api_messages.push(json!({
                                             "role": "user",
                                             "content": "[BERECHTIGUNGS-FEEDBACK: Der Nutzer hat 1-Shot Live-PC-Anfragen für diesen Chat freigeschaltet. Schlage den benötigten Befehl jetzt sauber über `terminal_exec` mit `execution_target: \"live_host\"` vor (es erscheint automatisch eine rote Einmal-Bestätigung).]"
@@ -4623,6 +4765,7 @@ impl AgentLoop {
                                             "timestamp": chrono::Utc::now().to_rfc3339()
                                         }));
                                         blocked_terminal_permission = None;
+                                        loop_guard.reset_window();
                                         api_messages.push(json!({
                                             "role": "user",
                                             "content": format!(

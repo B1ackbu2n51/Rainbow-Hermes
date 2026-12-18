@@ -1413,6 +1413,8 @@ pub fn build_session_export_filtered(
         }
     }
     let metas = db.get_session_message_metas(id).unwrap_or_default();
+    let runtime_deltas = db.get_session_runtime_deltas(id).unwrap_or_default();
+    let turn_in_progress = hermes_agent::is_turn_active(id) && message_id.is_none();
     let session_summary = db.get_session_summary(id).ok().flatten();
     let title = session_summary
         .as_ref()
@@ -1423,9 +1425,21 @@ pub fn build_session_export_filtered(
         .as_ref()
         .and_then(|s| s.parent_session_id.clone())
         .filter(|p| !p.trim().is_empty());
-    let (in_tok, out_tok, last_pt, api_calls) = db
+    let (sess_in_tok, sess_out_tok, last_pt, sess_api_calls) = db
         .get_session_token_details(id)
         .unwrap_or((0, 0, 0, 0));
+    let (in_tok, out_tok, api_calls) = if let Some(mid) = message_id {
+        if let Some(mt) = metas.get(&mid) {
+            let pt = mt.prompt_tokens.unwrap_or(0).max(0);
+            let ct = mt.completion_tokens.unwrap_or(0).max(0);
+            let calls = if pt > 0 || ct > 0 { 1 } else { 0 };
+            (pt, ct, calls)
+        } else {
+            (0, 0, 0)
+        }
+    } else {
+        (sess_in_tok, sess_out_tok, sess_api_calls)
+    };
     let slug = sanitize_export_slug(&title);
     let sid6 = short_session_export_tag(id);
     let file_base = match (sid6.is_empty(), message_id) {
@@ -1471,7 +1485,10 @@ pub fn build_session_export_filtered(
             raw.to_string()
         }
     };
-    let clean_text = |raw: &str| -> String { maybe_redact(&normalize_export_newlines(raw)) };
+    let clean_text = |raw: &str| -> String {
+        let stripped = hermes_tools::ToolExecutor::sanitize_tool_text_output(raw);
+        maybe_redact(&normalize_export_newlines(&stripped))
+    };
 
     if format == "txt" {
         let mut txt = String::with_capacity(2048);
@@ -1482,9 +1499,13 @@ pub fn build_session_export_filtered(
             txt.push_str(&format!("Nachricht  : #{mid}\n"));
         }
         txt.push_str(&format!(
-            "Exportiert : {}\n\n",
+            "Exportiert : {}\n",
             exported_at.format("%Y-%m-%d %H:%M:%S UTC")
         ));
+        if turn_in_progress {
+            txt.push_str("Hinweis    : Export während laufendem Turn erstellt — noch streamende Antworten fehlen ggf.\n");
+        }
+        txt.push('\n');
         for (row_id, m) in &messages {
             if !opts.include_tools && m.role == hermes_types::Role::Tool {
                 continue;
@@ -1515,6 +1536,24 @@ pub fn build_session_export_filtered(
                 txt.push_str("--- Denkprozess ---\n");
                 txt.push_str(&clean_text(r.trim()));
                 txt.push_str("\n-------------------\n");
+            }
+            if m.role == hermes_types::Role::User
+                && let Some(atts) = &m.attachments
+                && !atts.is_empty()
+            {
+                let stubs: Vec<String> = atts
+                    .iter()
+                    .map(|a| {
+                        let aname = clean_text(a.name.as_deref().unwrap_or("Anhang"));
+                        let amime = clean_text(a.mime.as_deref().unwrap_or("unbekannt"));
+                        let asize = a
+                            .size
+                            .map(|b| format!(", {} KiB", b.div_ceil(1024)))
+                            .unwrap_or_default();
+                        format!("[Anhang: {} ({}{})]", aname, amime, asize)
+                    })
+                    .collect();
+                txt.push_str(&format!("{}\n", stubs.join(" · ")));
             }
             if let Some(c) = m.content.as_deref().filter(|s| !s.trim().is_empty()) {
                 let cleaned = if m.role == hermes_types::Role::Assistant && !opts.include_reasoning {
@@ -1548,6 +1587,7 @@ pub fn build_session_export_filtered(
             "session_id": id,
             "message_id": message_id,
             "filename": format!("{file_base}.txt"),
+            "turn_in_progress": turn_in_progress,
             "content": txt,
         }));
     }
@@ -1563,6 +1603,11 @@ pub fn build_session_export_filtered(
             exported_at.format("%Y-%m-%d %H:%M:%S UTC"),
             message_id.map(|m| format!("  |  Nachricht #{m}")).unwrap_or_default()
         ));
+        if turn_in_progress {
+            rtf.push_str(
+                "{\\i Hinweis: Export waehrend laufendem Turn erstellt -- noch streamende Antworten fehlen ggf.}\\par\\par\n",
+            );
+        }
         for (row_id, m) in &messages {
             if !opts.include_tools && m.role == hermes_types::Role::Tool {
                 continue;
@@ -1601,6 +1646,24 @@ pub fn build_session_export_filtered(
                     escape_rtf(&clean_text(r.trim()))
                 ));
             }
+            if m.role == hermes_types::Role::User
+                && let Some(atts) = &m.attachments
+                && !atts.is_empty()
+            {
+                let stubs: Vec<String> = atts
+                    .iter()
+                    .map(|a| {
+                        let aname = clean_text(a.name.as_deref().unwrap_or("Anhang"));
+                        let amime = clean_text(a.mime.as_deref().unwrap_or("unbekannt"));
+                        let asize = a
+                            .size
+                            .map(|b| format!(", {} KiB", b.div_ceil(1024)))
+                            .unwrap_or_default();
+                        format!("[Anhang: {} ({}{})]", aname, amime, asize)
+                    })
+                    .collect();
+                rtf.push_str(&format!("{{\\i {}}}\\par\n", escape_rtf(&stubs.join(" · "))));
+            }
             if let Some(c) = m.content.as_deref().filter(|s| !s.trim().is_empty()) {
                 let cleaned = if m.role == hermes_types::Role::Assistant && !opts.include_reasoning {
                     strip_inline_thinking_for_export(c)
@@ -1628,6 +1691,7 @@ pub fn build_session_export_filtered(
             "session_id": id,
             "message_id": message_id,
             "filename": format!("{file_base}.rtf"),
+            "turn_in_progress": turn_in_progress,
             "content": rtf,
         }));
     }
@@ -1668,11 +1732,25 @@ pub fn build_session_export_filtered(
                 } else {
                     None
                 };
+                let attachments_json = m.attachments.as_ref().map(|atts| {
+                    atts.iter()
+                        .map(|a| {
+                            json!({
+                                "name": a.name.as_deref().map(clean_text),
+                                "mime": a.mime.as_deref().map(clean_text),
+                                "size": a.size,
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                });
+                let rt_delta = runtime_deltas.get(&m.id).map(|d| clean_text(d));
                 json!({
                     "row_id": row_id,
                     "id": m.id,
                     "role": m.role,
                     "content": content,
+                    "attachments": attachments_json,
+                    "runtime_delta": rt_delta,
                     "reasoning": reasoning,
                     "tool_calls": tool_calls,
                     "tool_call_id": if opts.include_tools { m.tool_call_id.clone() } else { None },
@@ -1685,15 +1763,18 @@ pub fn build_session_export_filtered(
                 })
             })
             .collect();
+        let export_last_pt = if message_id.is_some() { in_tok } else { last_pt };
         let mut payload = json!({
             "session_id": id,
             "title": title,
+            "version": env!("CARGO_PKG_VERSION"),
+            "turn_in_progress": turn_in_progress,
             "exported_at": exported_at.to_rfc3339(),
             "usage": {
                 "input_tokens": in_tok,
                 "output_tokens": out_tok,
                 "total_tokens": in_tok.saturating_add(out_tok),
-                "last_prompt_tokens": last_pt,
+                "last_prompt_tokens": export_last_pt,
                 "api_calls": api_calls,
             },
             "messages": export_msgs,
@@ -1711,6 +1792,7 @@ pub fn build_session_export_filtered(
             "session_id": id,
             "message_id": message_id,
             "filename": format!("{file_base}.json"),
+            "turn_in_progress": turn_in_progress,
             "content": content,
         }));
     }
@@ -1751,7 +1833,14 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
 </style>\n</head>\n<body>\n<div class=\"wrap\">\n<header>\n",
         );
         html.push_str(&format!("<h1>{safe_title}</h1>\n<div class=\"meta-grid\">\n"));
+        html.push_str(&format!(
+            "<span>Rainbow Hermes: <code>v{}</code></span>\n",
+            env!("CARGO_PKG_VERSION")
+        ));
         html.push_str(&format!("<span>Session-ID: <code>{safe_sid}</code></span>\n"));
+        if let Some(mid) = message_id {
+            html.push_str(&format!("<span>Nachricht: <code>#{mid}</code></span>\n"));
+        }
         if let Some(ref pid) = parent_session_id {
             html.push_str(&format!(
                 "<span>Parent-Session: <code>{}</code></span>\n",
@@ -1767,6 +1856,11 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
             api_calls
         ));
         html.push_str("</div>\n</header>\n<main>\n");
+        if turn_in_progress {
+            html.push_str(
+                "<div class=\"fork-divider\">&#x26A0;&#xFE0F; Hinweis: Export w&auml;hrend eines laufenden Turns erstellt &mdash; noch streamende Antworten sind ggf. noch nicht enthalten.</div>\n",
+            );
+        }
 
         for (row_id, m) in &messages {
             if !opts.include_tools && m.role == hermes_types::Role::Tool {
@@ -1797,9 +1891,41 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
             ));
             match m.role {
                 hermes_types::Role::User => {
+                    if let Some(atts) = &m.attachments
+                        && !atts.is_empty()
+                    {
+                        let badges: Vec<String> = atts
+                            .iter()
+                            .map(|a| {
+                                let aname = escape_html(&clean_text(
+                                    a.name.as_deref().unwrap_or("Anhang"),
+                                ));
+                                let amime = escape_html(&clean_text(
+                                    a.mime.as_deref().unwrap_or("unbekannt"),
+                                ));
+                                let asize = a
+                                    .size
+                                    .map(|b| format!(", {} KiB", b.div_ceil(1024)))
+                                    .unwrap_or_default();
+                                format!(
+                                    "<span class=\"badge badge-tool\">&#x1F4CE; {aname} ({amime}{asize})</span>"
+                                )
+                            })
+                            .collect();
+                        html.push_str(&format!(
+                            "<div class=\"meta-grid\" style=\"margin-bottom:8px;\">{}</div>\n",
+                            badges.join(" ")
+                        ));
+                    }
                     if let Some(c) = m.content.as_deref() {
                         let safe = escape_html(&clean_text(c.trim()));
                         html.push_str(&format!("<div class=\"content\">{safe}</div>\n"));
+                    }
+                    if let Some(delta_raw) = runtime_deltas.get(&m.id) {
+                        let safe_d = escape_html(&clean_text(delta_raw.trim()));
+                        html.push_str(&format!(
+                            "<details><summary>&#x1F510; Laufzeit-/Berechtigungs-Update</summary><pre>{safe_d}</pre></details>\n"
+                        ));
                     }
                 }
                 hermes_types::Role::Assistant => {
@@ -1888,6 +2014,7 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
             "session_id": id,
             "message_id": message_id,
             "filename": format!("{file_base}.html"),
+            "turn_in_progress": turn_in_progress,
             "content": html,
         }));
     }
@@ -1924,17 +2051,26 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
     md.push_str(&format!("# {}\n\n", title));
     md.push_str(&format!("- **Rainbow Hermes:** `v{}`\n", env!("CARGO_PKG_VERSION")));
     md.push_str(&format!("- **Session-ID:** `{}`\n", id));
+    if let Some(mid) = message_id {
+        md.push_str(&format!("- **Nachricht:** `#{}`\n", mid));
+    }
     if let Some(ref pid) = parent_session_id {
         md.push_str(&format!("- **Parent-Session:** `{}`\n", pid));
     }
     md.push_str(&format!(
-        "- **Exportiert:** {}\n- **Nutzung gesamt:** {} in / {} out ({} tok · {} API-Calls)\n\n---\n\n",
+        "- **Exportiert:** {}\n- **Nutzung gesamt:** {} in / {} out ({} tok · {} API-Calls)\n\n",
         exported_at.format("%Y-%m-%d %H:%M:%S UTC"),
         in_tok,
         out_tok,
         in_tok.saturating_add(out_tok),
         api_calls
     ));
+    if turn_in_progress {
+        md.push_str(
+            "> ⚠️ **Hinweis:** Export während eines laufenden Turns erstellt — noch streamende Antworten sind ggf. noch nicht enthalten.\n\n",
+        );
+    }
+    md.push_str("---\n\n");
     for (row_id, m) in &messages {
         let is_compaction = is_exportable_compaction_summary(m);
         if m.role == hermes_types::Role::System && !is_compaction {
@@ -1958,8 +2094,8 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
                     let stubs: Vec<String> = atts
                         .iter()
                         .map(|a| {
-                            let aname = esc_inline_meta(&maybe_redact(a.name.as_deref().unwrap_or("Anhang")));
-                            let amime = esc_inline_meta(a.mime.as_deref().unwrap_or("unbekannt"));
+                            let aname = esc_inline_meta(&clean_text(a.name.as_deref().unwrap_or("Anhang")));
+                            let amime = esc_inline_meta(&clean_text(a.mime.as_deref().unwrap_or("unbekannt")));
                             let asize = a
                                 .size
                                 .map(|b| format!(", {} KiB", b.div_ceil(1024)))
@@ -1973,6 +2109,11 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
                 if let Some(c) = &m.content {
                     md.push_str(&clean_text(c.trim()));
                     md.push_str("\n\n");
+                }
+                if let Some(delta_raw) = runtime_deltas.get(&m.id) {
+                    md.push_str("<details>\n<summary>🔐 Laufzeit-/Berechtigungs-Update</summary>\n\n");
+                    md.push_str(&esc_details(&clean_text(delta_raw.trim())));
+                    md.push_str("\n\n</details>\n\n");
                 }
             }
             hermes_types::Role::Assistant => {
@@ -2086,6 +2227,7 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
         "session_id": id,
         "message_id": message_id,
         "filename": format!("{file_base}.md"),
+        "turn_in_progress": turn_in_progress,
         "content": md,
     }))
 }
@@ -2298,6 +2440,7 @@ pub async fn sessions_export_save_handler(
         "export_dir": export_dir.to_string_lossy(),
         "bytes": if reused_unchanged { reused_bytes } else { content.len() },
         "reused_unchanged": reused_unchanged,
+        "turn_in_progress": exported["turn_in_progress"].as_bool().unwrap_or(false),
     }))
 }
 
@@ -3394,5 +3537,103 @@ mod tests {
         assert_eq!(save3["ok"], true, "{save3}");
         assert_eq!(save3["reused_unchanged"], false, "{save3}");
         assert_ne!(save3["filename"], save1["filename"], "changed content must create new -2 file");
+    }
+
+    #[test]
+    fn v062_export_html_renders_attachments_runtime_deltas_and_single_msg_tokens() {
+        let db = hermes_state::StateDb::open_in_memory().unwrap();
+        let sid = "sess-v062-export-001";
+        db.ensure_session(sid, "chat", Some("qwen4")).unwrap();
+        db.update_session_title(sid, "Acme Export Parity").unwrap();
+        db.record_session_usage(sid, "qwen4", 12000, 800).unwrap();
+
+        let u_row = db
+            .append_message(
+                sid,
+                &hermes_types::Message {
+                    id: "u-exp-1".into(),
+                    role: hermes_types::Role::User,
+                    content: Some("Prüfe Anhang\0\0\0mit NULs".into()),
+                    reasoning: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                    attachments: Some(vec![hermes_types::Attachment {
+                        name: Some("screen_01.png".into()),
+                        mime: Some("image/png".into()),
+                        size: Some(4096),
+                        data_url: String::new(),
+                        text_content: None,
+                        local_path: None,
+                    }]),
+                    timestamp: chrono::Utc::now(),
+                },
+            )
+            .unwrap();
+        let _ = u_row;
+        db.save_message_runtime_delta(sid, "u-exp-1", "[RUNTIME-UPDATE]\n- Live-PC / Lease: Stufe 1 AKTIV")
+            .unwrap();
+        let a_row = db
+            .append_message(
+                sid,
+                &hermes_types::Message {
+                    id: "a-exp-1".into(),
+                    role: hermes_types::Role::Assistant,
+                    content: Some("Alles ok".into()),
+                    reasoning: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                    attachments: None,
+                    timestamp: chrono::Utc::now() + chrono::Duration::seconds(1),
+                },
+            )
+            .unwrap();
+        db.set_message_meta(
+            a_row,
+            &hermes_state::MessageMeta {
+                model: Some("qwen4".into()),
+                prompt_tokens: Some(500),
+                completion_tokens: Some(42),
+                tps: Some(38.0),
+            },
+        )
+        .unwrap();
+
+        let opts_html = SessionExportOptions {
+            format: "html".into(),
+            include_tools: true,
+            include_reasoning: false,
+            redact: false,
+        };
+        let html_exp = build_session_export_filtered(&db, sid, &opts_html, None).unwrap();
+        let html_body = html_exp["content"].as_str().unwrap();
+        assert!(html_body.contains("screen_01.png"), "HTML export must render attachments: {html_body}");
+        assert!(html_body.contains("Laufzeit-/Berechtigungs-Update"), "HTML export must render runtime deltas: {html_body}");
+        assert!(html_body.contains("Rainbow Hermes:"), "HTML export must include version header: {html_body}");
+        assert!(!html_body.contains('\0'), "HTML export must strip raw NUL bytes");
+
+        // Single-message export uses per-message token stats (500 in / 42 out), NOT full-session 12000/800
+        let single_html =
+            build_session_export_filtered(&db, sid, &opts_html, Some(a_row)).unwrap();
+        let single_body = single_html["content"].as_str().unwrap();
+        assert!(single_body.contains("500 in / 42 out"), "single-msg export must use per-message tokens: {single_body}");
+        assert!(!single_body.contains("12000 in"), "single-msg export must not print session totals: {single_body}");
+
+        // Subfolder -> project-root promotion via .sln marker
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_root = tmp.path().join("acme_solution");
+        let sub_dir = repo_root.join("Fibu");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(repo_root.join("Acme.sln"), "Microsoft Visual Studio Solution File").unwrap();
+        let g = hermes_tools::GuardrailConfig::default();
+        let promoted = crate::gateway_server::GatewayServer::promote_candidate_to_project_root(
+            &g,
+            &sub_dir.to_string_lossy(),
+        );
+        assert!(
+            promoted.to_ascii_lowercase().ends_with("acme_solution"),
+            "subfolder under .sln root must promote to project root, got: {promoted}"
+        );
     }
 }

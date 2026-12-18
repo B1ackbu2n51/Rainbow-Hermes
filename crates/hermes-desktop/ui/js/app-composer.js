@@ -519,7 +519,11 @@
                     const res = await fetch(`${API_BASE}/api/system/workspaces`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ action: 'check_dirs', paths: candidates })
+                        body: JSON.stringify({
+                            action: 'check_dirs',
+                            paths: candidates,
+                            session_id: (typeof currentSessionId === 'string' ? currentSessionId : '')
+                        })
                     });
                     if (!res.ok) return;
                     const data = await res.json();
@@ -557,6 +561,7 @@
                     body: JSON.stringify({
                         action: 'add_readonly_auto',
                         paths: candidates,
+                        session_id: (typeof currentSessionId === 'string' ? currentSessionId : ''),
                         dismissed_paths: Array.from(new Set([
                             ...Array.from(__dismissedAutoFolderRawPaths),
                             ...Array.from(__dismissedAutoFolders)

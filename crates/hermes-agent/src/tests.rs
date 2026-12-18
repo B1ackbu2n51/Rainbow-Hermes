@@ -6063,3 +6063,384 @@ async fn v061_fs_read_numbered_crlf_homoglyph_loopguard_repair_lease_and_skill_p
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+#[tokio::test]
+async fn v062_loopguard_fswrite_copy_folder_memory_docs_pg2_and_skill_preloader() -> Result<()> {
+    // 1. P0.4a: tool_batch_signature hashes >500-char args without breaking short delegate_task JSON
+    let shared_preamble = "A".repeat(520);
+    let sig_a = crate::tool_dispatch::tool_batch_signature(&[(
+        "c1".to_string(),
+        "terminal_exec".to_string(),
+        format!(r#"{{"cmd":"{shared_preamble}; echo ONE"}}"#),
+    )]);
+    let sig_b = crate::tool_dispatch::tool_batch_signature(&[(
+        "c2".to_string(),
+        "terminal_exec".to_string(),
+        format!(r#"{{"cmd":"{shared_preamble}; echo TWO"}}"#),
+    )]);
+    assert_ne!(sig_a, sig_b, "scripts sharing >500-char preamble must not collide");
+    assert!(sig_a.contains("#sha256:"), "{sig_a}");
+    let wait_sig = crate::tool_dispatch::tool_batch_signature(&[(
+        "w1".to_string(),
+        "delegate_task".to_string(),
+        r#"{"action":"wait","id":"job-1","wait_seconds":180}"#.to_string(),
+    )]);
+    assert!(!wait_sig.contains("#sha256:"), "short delegate_task wait sig must stay valid JSON: {wait_sig}");
+
+    // 2. P0.4b: is_tool_failure exempts git diff Exit-Code 1 on real diff output, keeps Exit-Code 2/fatal
+    assert!(
+        !crate::tool_dispatch::is_tool_failure(
+            "Befehl: git diff --no-index a.cs b.cs (Exit-Code: 1)",
+            "diff --git a/a.cs b/b.cs\n-old\n+new\n"
+        ),
+        "git diff exit code 1 with valid diff must not count as failure"
+    );
+    assert!(
+        crate::tool_dispatch::is_tool_failure(
+            "Befehl: git diff --no-index a.cs b.cs (Exit-Code: 2)",
+            "fatal: Could not access 'b.cs'"
+        ),
+        "git diff exit code 2 must remain a failure"
+    );
+
+    // 3. P0.5c + P1.9: fs_write(source_path) preserves UTF-8 BOM, folder_memory read(target_dir) + CJK/hyp guard,
+    //    markdown_doc_write(mode="append") reuses plan-{slug}.md + mode="list"
+    let db = Arc::new(StateDb::open_in_memory()?);
+    let tmp = std::env::temp_dir().join(format!("hermes_v062_agent_{}", uuid::Uuid::new_v4()));
+    let proj_main = tmp.join("main_ws");
+    let proj_ext = tmp.join("acme_erp");
+    std::fs::create_dir_all(&proj_main)?;
+    std::fs::create_dir_all(&proj_ext)?;
+    std::fs::write(proj_ext.join("FOLDER_MEMORY.md"), "# FOLDER_MEMORY\n- Acme Fact: Build /m:1\n")?;
+    db.set_config("terminal.cwd", proj_main.to_string_lossy().as_ref())?;
+    db.set_config(
+        "terminal.workspace_dirs",
+        &serde_json::to_string(&vec![proj_ext.to_string_lossy().to_string()])?,
+    )?;
+    db.set_config("permissions.sandbox_mode", "project")?;
+    db.set_config("permissions.sandbox_workspace_readonly", "false")?;
+
+    let allowed: std::collections::HashSet<String> =
+        ["fs_write", "folder_memory", "markdown_doc_write"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+    // 4a. fs_write(source_path) copies BOM bytes 1:1 from /sandbox to workspace
+    let sb_dir = hermes_tools::GuardrailConfig::session_sandbox_dir("default", "s_v062");
+    std::fs::create_dir_all(&sb_dir)?;
+    let bom_payload: Vec<u8> = [0xEF, 0xBB, 0xBF]
+        .iter()
+        .copied()
+        .chain(b"// Umlaut: \xC3\xA4\r\nclass Demo {}\r\n".iter().copied())
+        .collect();
+    std::fs::write(sb_dir.join("bom_src.cs"), &bom_payload)?;
+    let (_, copy_out) = execute_tool(
+        "fs_write",
+        &json!({
+            "path": proj_main.join("bom_dst.cs").to_string_lossy(),
+            "source_path": "/sandbox/bom_src.cs"
+        })
+        .to_string(),
+        &allowed,
+        65536,
+        "auto",
+        &db,
+        "s_v062",
+        true,
+        5,
+    )
+    .await;
+    assert!(copy_out.contains("erfolgreich geschrieben"), "{copy_out}");
+    assert_eq!(
+        std::fs::read(proj_main.join("bom_dst.cs"))?,
+        bom_payload,
+        "fs_write(source_path) must copy exact BOM + CRLF bytes 1:1"
+    );
+
+    // 4b. folder_memory(action="read", target_dir=proj_ext) reads external repo memory
+    let (_, fm_read) = execute_tool(
+        "folder_memory",
+        &json!({
+            "action": "read",
+            "target_dir": proj_ext.to_string_lossy()
+        })
+        .to_string(),
+        &allowed,
+        65536,
+        "auto",
+        &db,
+        "s_v062",
+        true,
+        5,
+    )
+    .await;
+    assert!(fm_read.contains("Acme Fact: Build /m:1"), "folder_memory read must honor target_dir: {fm_read}");
+
+    // 4c. folder_memory rejects unverified hypotheses & stray CJK glitches
+    let (_, fm_hyp) = execute_tool(
+        "folder_memory",
+        &json!({
+            "action": "append",
+            "target_dir": proj_ext.to_string_lossy(),
+            "section": "Debug",
+            "content": "- Vermutung: eventuell liegt der Fehler im Cache"
+        })
+        .to_string(),
+        &allowed,
+        65536,
+        "auto",
+        &db,
+        "s_v062",
+        true,
+        5,
+    )
+    .await;
+    assert!(fm_hyp.contains("\"ok\":false"), "folder_memory must reject unverified hypothesis: {fm_hyp}");
+
+    let (_, fm_cjk) = execute_tool(
+        "folder_memory",
+        &json!({
+            "action": "append",
+            "target_dir": proj_ext.to_string_lossy(),
+            "section": "Debug",
+            "content": "- Build-Pipeline ist aktuell stabil aber der Wrapper wirkt noch zu脆弱 bei leerem Pfad"
+        })
+        .to_string(),
+        &allowed,
+        65536,
+        "auto",
+        &db,
+        "s_v062",
+        true,
+        5,
+    )
+    .await;
+    assert!(fm_cjk.contains("\"ok\":false") && fm_cjk.contains("Token-Glitch"), "folder_memory must reject stray CJK glitch: {fm_cjk}");
+
+    // 4d. markdown_doc_write(mode="append") reuses existing plan-{slug}.md + mode="list" lists it
+    let (_, md1) = execute_tool(
+        "markdown_doc_write",
+        &json!({
+            "kind": "plan",
+            "title": "Acme Migration Plan",
+            "content": "- [ ] Schritt 1",
+            "target_dir": proj_ext.to_string_lossy()
+        })
+        .to_string(),
+        &allowed,
+        65536,
+        "auto",
+        &db,
+        "s_v062",
+        true,
+        5,
+    )
+    .await;
+    assert!(md1.contains("plan-acme-migration-plan.md"), "{md1}");
+    let (_, md2) = execute_tool(
+        "markdown_doc_write",
+        &json!({
+            "mode": "append",
+            "title": "Acme Migration Plan",
+            "content": "- [x] Schritt 1 erledigt",
+            "target_dir": proj_ext.to_string_lossy()
+        })
+        .to_string(),
+        &allowed,
+        65536,
+        "auto",
+        &db,
+        "s_v062",
+        true,
+        5,
+    )
+    .await;
+    assert!(
+        md2.contains("plan-acme-migration-plan.md"),
+        "append without kind must reuse existing plan-{{slug}}.md instead of creating progress duplicate: {md2}"
+    );
+    assert!(!proj_ext.join(".hermes-docs/progress-acme-migration-plan.md").exists());
+    let (_, md_list) = execute_tool(
+        "markdown_doc_write",
+        &json!({
+            "mode": "list",
+            "target_dir": proj_ext.to_string_lossy()
+        })
+        .to_string(),
+        &allowed,
+        65536,
+        "auto",
+        &db,
+        "s_v062",
+        true,
+        5,
+    )
+    .await;
+    assert!(md_list.contains("plan-acme-migration-plan.md"), "{md_list}");
+
+    // 5. Item 14: Skill preloader handles TLCustomV16 -> v16, raw SQL SELECT...FROM + 3-char tokens,
+    //    typo distance-2 (`e-inovice`) & 20k hub include budget
+    let sk_dir = tmp.join("skills_v062");
+    std::fs::create_dir_all(sk_dir.join("timeline-sql-anywhere"))?;
+    std::fs::create_dir_all(sk_dir.join("timeline-v16-net4"))?;
+    std::fs::create_dir_all(sk_dir.join("timeline-16-net4-coding"))?;
+    let sql_sk = sk_dir.join("timeline-sql-anywhere/SKILL.md");
+    let v16_hub = sk_dir.join("timeline-v16-net4/SKILL.md");
+    let v16_cod = sk_dir.join("timeline-16-net4-coding/SKILL.md");
+    std::fs::write(
+        &sql_sk,
+        "---\nname: timeline-sql-anywhere\ndescription: SAP SQL Anywhere query syntax and stat_bel\n---\n# SQL Anywhere\nYMD(y,m,d)\n",
+    )?;
+    std::fs::write(
+        &v16_hub,
+        "---\nname: timeline-v16-net4\nincludes: [timeline-16-net4-coding]\ntags: [timeline, v16]\ndescription: V16 Hub\n---\n# V16 Hub\n",
+    )?;
+    let big_coding_body = format!(
+        "---\nname: timeline-16-net4-coding\ntags: [timeline, v16]\ndescription: V16 Coding\n---\n# Coding\n{}\nEND_WORKFLOW_MARKER\n",
+        "W".repeat(12_000)
+    );
+    std::fs::write(&v16_cod, &big_coding_body)?;
+
+    let active_skills = vec![
+        ("timeline-sql-anywhere".to_string(), Some("SAP SQL Anywhere".to_string()), Some(sql_sk)),
+        ("timeline-v16-net4".to_string(), Some("V16 Hub".to_string()), Some(v16_hub)),
+        ("timeline-16-net4-coding".to_string(), Some("V16 Coding".to_string()), Some(v16_cod)),
+    ];
+    let empty_loaded = std::collections::HashSet::new();
+    let sql_plan = crate::skills_runtime::select_and_preload_skills_for_turn(
+        "SELECT a.nr FROM stat_bel a WHERE YEAR(a.bel_datum) = YEAR(today())",
+        None,
+        &active_skills,
+        &empty_loaded,
+        3,
+    );
+    assert!(
+        sql_plan.preloaded.iter().any(|(m, _)| m.name == "timeline-sql-anywhere"),
+        "raw SELECT...FROM must preload timeline-sql-anywhere: {:?}",
+        sql_plan.preloaded.iter().map(|(m, _)| &m.name).collect::<Vec<_>>()
+    );
+
+    let v16_plan = crate::skills_runtime::select_and_preload_skills_for_turn(
+        "Prüfe TLCustomV16 Projektstruktur",
+        None,
+        &active_skills,
+        &empty_loaded,
+        3,
+    );
+    let coding_entry = v16_plan
+        .preloaded
+        .iter()
+        .find(|(m, _)| m.name == "timeline-16-net4-coding")
+        .expect("TLCustomV16 must preload timeline-16-net4-coding via hub include");
+    assert!(
+        coding_entry.1.contains("END_WORKFLOW_MARKER"),
+        "primary hub include (12 KB) must not be truncated at 8 KB"
+    );
+
+    // 6. Audit regression checks:
+    // 6a. LOW-3: Plain English "select ... from ..." must NOT preload timeline-sql-anywhere
+    let eng_plan = crate::skills_runtime::select_and_preload_skills_for_turn(
+        "Please select an option from the dropdown menu",
+        None,
+        &active_skills,
+        &empty_loaded,
+        3,
+    );
+    assert!(
+        !eng_plan.preloaded.iter().any(|(m, _)| m.name == "timeline-sql-anywhere"),
+        "Audit LOW-3: plain English 'select ... from ...' must not preload SQL skill"
+    );
+    // 6b. MEDIUM-6: Chained git diff; cargo build exit code 1 MUST stay a failure
+    assert!(
+        crate::tool_dispatch::is_tool_failure(
+            "Befehl: git diff --stat; cargo build (Exit-Code: 1)",
+            "error[E0308]: mismatched types"
+        ),
+        "Audit MEDIUM-6: chained command with git diff must not hide cargo build failure"
+    );
+    // 6c. MEDIUM-2: fs_write with BOTH content="" and source_path MUST fail explicitly (never wipe file)
+    let (_, conflict_out) = execute_tool(
+        "fs_write",
+        &json!({
+            "path": proj_main.join("bom_dst.cs").to_string_lossy(),
+            "content": "",
+            "source_path": "/sandbox/bom_src.cs"
+        })
+        .to_string(),
+        &allowed,
+        65536,
+        "auto",
+        &db,
+        "s_v062",
+        true,
+        5,
+    )
+    .await;
+    assert!(conflict_out.contains("Fehler:"), "Audit MEDIUM-2: content + source_path must fail: {conflict_out}");
+    // 6d. MEDIUM-3: markdown_doc_write(mode="read") is Safe and rejects paths outside .hermes-docs/
+    assert_eq!(
+        crate::approval::classify_risk(
+            "markdown_doc_write",
+            &json!({"mode": "read", "path": ".hermes-docs/plan-x.md"}),
+            |_| false
+        ),
+        crate::approval::RiskLevel::Safe
+    );
+    let (_, md_escape) = execute_tool(
+        "markdown_doc_write",
+        &json!({
+            "mode": "read",
+            "path": "FOLDER_MEMORY.md",
+            "target_dir": proj_ext.to_string_lossy()
+        })
+        .to_string(),
+        &allowed,
+        65536,
+        "auto",
+        &db,
+        "s_v062",
+        true,
+        5,
+    )
+    .await;
+    assert!(md_escape.contains("\"ok\":false"), "Audit MEDIUM-3: mode=read outside .hermes-docs must fail: {md_escape}");
+    // 6e. HIGH-1: delegate_task(cwd=<RO always_mount_dir>) MUST fail closed with zero orphaned delegations
+    let shared_ro = tmp.join("shared_ro_mount");
+    std::fs::create_dir_all(&shared_ro)?;
+    db.set_config("permissions.always_mount_dir", shared_ro.to_string_lossy().as_ref())?;
+    db.set_config("permissions.always_mount_mode", "ro")?;
+    let mut allowed_del = allowed.clone();
+    allowed_del.insert("delegate_task".to_string());
+    let (_, del_ro_out) = execute_tool(
+        "delegate_task",
+        &json!({
+            "action": "spawn",
+            "goal": "Implement fix",
+            "role": "coding",
+            "cwd": shared_ro.to_string_lossy(),
+            "wait": false
+        })
+        .to_string(),
+        &allowed_del,
+        65536,
+        "auto",
+        &db,
+        "s_v062",
+        true,
+        5,
+    )
+    .await;
+    assert!(
+        del_ro_out.contains("Fehler: Subagent `cwd` abgelehnt"),
+        "Audit HIGH-1: RO always_mount_dir must be rejected as delegate_task cwd: {del_ro_out}"
+    );
+    assert!(
+        db.list_all_delegations(Some("s_v062"))?.is_empty(),
+        "Audit HIGH-1: rejected delegate_task cwd must leave zero orphaned delegations"
+    );
+
+    let _ = std::fs::remove_dir_all(&sb_dir);
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}

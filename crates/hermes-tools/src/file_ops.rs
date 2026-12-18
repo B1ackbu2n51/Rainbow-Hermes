@@ -248,6 +248,7 @@ const SKIP_DIRS: &[&str] = &[
     "testresults",
     "graphify-out",
     "vendor",
+    "deploy",
 ];
 
 /// Maximale Dateigröße für `search_files` (target='content'): 5 MiB (verhindert Hänger/OOM bei Logs & DBs).
@@ -275,10 +276,10 @@ fn has_skipped_binary_ext(path: &Path) -> bool {
         })
 }
 
-/// Wandelt einen einfachen Glob (`*`, `?`) in eine Regex um.
+/// Wandelt einen einfachen Glob (`*`, `?`) in eine case-insensitive Regex um (v0.6.2).
 fn glob_to_regex(glob: &str) -> String {
-    let mut re = String::with_capacity(glob.len() + 8);
-    re.push('^');
+    let mut re = String::with_capacity(glob.len() + 12);
+    re.push_str("(?i)^");
     for c in glob.chars() {
         match c {
             '*' => re.push_str("[^/]*"),
@@ -400,11 +401,13 @@ fn extract_match_centered_snippet(line: &str, match_byte_start: usize) -> String
 /// Standard-Wall-Clock-Timeout für `search_files` (verhindert 10-Minuten-Hänger in Riesen-Bäumen).
 pub const DEFAULT_SEARCH_TIMEOUT_SECS: u64 = 45;
 
-/// Erweiterte Such-Optionen (Ausschluss-Globs & Wall-Clock-Timeout) für [`search_files_with_guardrails_ext`].
+/// Erweiterte Such-Optionen (Ausschluss-Globs, Case-Insensitivity & Wall-Clock-Timeout)
+/// für [`search_files_with_guardrails_ext`].
 #[derive(Debug, Clone)]
 pub struct SearchExtOptions {
     pub exclude: Vec<String>,
     pub timeout: Option<std::time::Duration>,
+    pub case_insensitive: bool,
 }
 
 impl Default for SearchExtOptions {
@@ -412,21 +415,14 @@ impl Default for SearchExtOptions {
         Self {
             exclude: Vec::new(),
             timeout: Some(std::time::Duration::from_secs(DEFAULT_SEARCH_TIMEOUT_SECS)),
+            case_insensitive: false,
         }
     }
 }
 
-/// Prüft, ob eine Datei binär zu sein scheint (NUL-Byte in den ersten 8 KB).
-fn looks_binary(path: &Path) -> bool {
-    use std::io::Read;
-    let Ok(mut f) = std::fs::File::open(path) else {
-        return true;
-    };
-    let mut buf = [0u8; 8192];
-    match f.read(&mut buf) {
-        Ok(n) => buf[..n].contains(&0),
-        Err(_) => false,
-    }
+/// Prüft, ob rohe Dateibytes binär zu sein scheinen (NUL-Byte in den ersten 8 KB).
+fn looks_binary_bytes(raw: &[u8]) -> bool {
+    raw[..raw.len().min(8192)].contains(&0)
 }
 
 /// Phase 1: Such-Optionen für [`search_files`].
@@ -501,7 +497,15 @@ pub fn search_files_with_guardrails_ext(
     if opts.target == "files" {
         search_files_mode(opts, base, guard, &excludes, deadline, timeout_secs)
     } else {
-        search_content_mode(opts, base, guard, &excludes, deadline, timeout_secs)
+        search_content_mode(
+            opts,
+            base,
+            guard,
+            &excludes,
+            deadline,
+            timeout_secs,
+            ext.case_insensitive,
+        )
     }
 }
 
@@ -553,23 +557,26 @@ fn search_files_mode(
             continue;
         }
         let p = entry.path();
-        if guard.read_allowed_host(&p.to_string_lossy()).is_err() {
-            continue;
-        }
-        let rel = p.strip_prefix(base).unwrap_or(p);
         let name = p
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        if re.is_match(&name) {
-            if hits.len() >= opts.limit {
-                limit_reached = true;
-                break;
-            }
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            let display_path = if rel_str.is_empty() { name.clone() } else { rel_str };
-            hits.push(display_path);
+        // v0.6.2 (P0.1): Erst billigen Dateinamen-Glob prüfen, dann teures Win32 canonicalize/read_allowed_host
+        // nur auf echten Kandidaten ausführen — identische Security, <50ms statt 45s-Timeout.
+        if !re.is_match(&name) {
+            continue;
         }
+        if guard.read_allowed_host(&p.to_string_lossy()).is_err() {
+            continue;
+        }
+        let rel = p.strip_prefix(base).unwrap_or(p);
+        if hits.len() >= opts.limit {
+            limit_reached = true;
+            break;
+        }
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let display_path = if rel_str.is_empty() { name.clone() } else { rel_str };
+        hits.push(display_path);
     }
     if hits.is_empty() {
         if timed_out {
@@ -582,9 +589,13 @@ fn search_files_mode(
             "Keine Dateien gefunden für Pattern '{}' unter '{}'",
             opts.pattern, opts.path
         );
-        if opts.pattern.contains('|') || opts.pattern.contains('(') {
+        if opts.pattern.contains('|')
+            || opts.pattern.contains('(')
+            || opts.pattern.contains('$')
+            || opts.pattern.contains('^')
+        {
             msg.push_str(
-                " (Hinweis: target='files' sucht nur nach Dateinamen/Globs — für Regex-Suche im Dateiinhalt bitte target='content' verwenden.)",
+                " (Hinweis: target='files' nutzt einfache Dateinamen-Globs wie '*Foo*.cs' ohne Regex-Metazeichen '|', '(', '^', '$' — für Regex-Suche im Dateiinhalt bitte target='content' verwenden.)",
             );
         }
         Ok(msg)
@@ -621,9 +632,20 @@ fn search_content_mode(
     excludes: &[regex::Regex],
     deadline: Option<std::time::Instant>,
     timeout_secs: u64,
+    case_insensitive: bool,
 ) -> Result<String> {
-    let re = regex::Regex::new(&opts.pattern)
+    let re = regex::RegexBuilder::new(&opts.pattern)
+        .case_insensitive(case_insensitive)
+        .build()
         .with_context(|| format!("Ungültiges Regex-Pattern: {}", opts.pattern))?;
+    let ci_probe_re = if !case_insensitive && opts.pattern.chars().any(char::is_alphabetic) {
+        regex::RegexBuilder::new(&opts.pattern)
+            .case_insensitive(true)
+            .build()
+            .ok()
+    } else {
+        None
+    };
     let glob_re = opts
         .file_glob
         .as_deref()
@@ -633,6 +655,7 @@ fn search_content_mode(
 
     let mut hits: Vec<(String, String)> = Vec::new(); // (datei, zeile)
     let mut skipped_large_files: usize = 0;
+    let mut ci_only_hits: usize = 0;
     let mut timed_out = false;
     let mut visited = 0usize;
 
@@ -670,14 +693,12 @@ fn search_content_mode(
             continue;
         }
         let p = entry.path();
-        if guard.read_allowed_host(&p.to_string_lossy()).is_err() {
-            continue;
-        }
-        let rel = p.strip_prefix(base).unwrap_or(p);
         let name = p
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
+        // v0.6.2 (P0.1): Glob-, Binär- und Größenfilter VOR read_allowed_host ausführen,
+        // damit Win32-Canonicalize nur für wirklich lesbare Textkandidaten aufgerufen wird.
         if let Some(g) = &glob_re
             && !g.is_match(&name)
         {
@@ -690,15 +711,25 @@ fn search_content_mode(
             .metadata()
             .is_ok_and(|m| m.len() > MAX_SEARCH_CONTENT_FILE_BYTES)
         {
-            skipped_large_files += 1;
+            if guard.read_allowed_host(&p.to_string_lossy()).is_ok() {
+                skipped_large_files += 1;
+            }
             continue;
         }
-        if looks_binary(p) {
+        if guard.read_allowed_host(&p.to_string_lossy()).is_err() {
             continue;
         }
-        let Ok(content) = std::fs::read_to_string(p) else {
+        let Ok(raw_bytes) = std::fs::read(p) else {
             continue;
         };
+        if looks_binary_bytes(&raw_bytes) {
+            continue;
+        }
+        let content = match String::from_utf8(raw_bytes) {
+            Ok(s) => s,
+            Err(e) => crate::ToolExecutor::decode_windows_console_bytes(&e.into_bytes()),
+        };
+        let rel = p.strip_prefix(base).unwrap_or(p);
         let rel_raw = rel.to_string_lossy().replace('\\', "/");
         let rel_str = if rel_raw.is_empty() {
             if name.is_empty() {
@@ -726,6 +757,12 @@ fn search_content_mode(
                 }
                 let snippet = extract_match_centered_snippet(line, m.start());
                 hits.push((rel_str.clone(), format!("{}:{}", idx + 1, snippet)));
+            } else if hits.is_empty()
+                && ci_only_hits < 100
+                && let Some(ref ci_re) = ci_probe_re
+                && ci_re.is_match(line)
+            {
+                ci_only_hits += 1;
             }
         }
     }
@@ -738,6 +775,15 @@ fn search_content_mode(
     } else {
         String::new()
     };
+    let ci_note = if hits.is_empty() && !timed_out && ci_only_hits > 0 {
+        format!(
+            "\n[Hinweis: 0 exakte Treffer, aber {}{} Treffer bei ignorierter Groß-/Kleinschreibung — setze case_insensitive=true]",
+            ci_only_hits,
+            if ci_only_hits >= 100 { "+" } else { "" }
+        )
+    } else {
+        String::new()
+    };
     if hits.is_empty() {
         if timed_out {
             return Ok(format!(
@@ -746,8 +792,8 @@ fn search_content_mode(
             ));
         }
         Ok(format!(
-            "Keine Treffer für Pattern '{}' unter '{}'{}",
-            opts.pattern, opts.path, skipped_note
+            "Keine Treffer für Pattern '{}' unter '{}'{}{}",
+            opts.pattern, opts.path, skipped_note, ci_note
         ))
     } else {
         let files = distinct_file_count(&hits);
@@ -786,13 +832,40 @@ fn distinct_file_count(hits: &[(String, String)]) -> usize {
     count
 }
 
-fn normalize_line_endings(text: &str, use_crlf: bool) -> String {
-    let lf = text.replace("\r\n", "\n");
+/// Normalisiert Zeilenenden inkl. Bereinigung doppelter `\r\r\n`-Sequenzen ohne Zeilenverdopplung (v0.6.2, O(N) Single-Pass).
+pub fn sanitize_line_endings(text: &str, use_crlf: bool) -> String {
+    let mut lf = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' {
+            while chars.peek() == Some(&'\r') {
+                chars.next();
+            }
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            lf.push('\n');
+        } else {
+            lf.push(c);
+        }
+    }
     if use_crlf {
-        lf.replace('\n', "\r\n")
+        let mut out = String::with_capacity(lf.len() + lf.len() / 16);
+        for c in lf.chars() {
+            if c == '\n' {
+                out.push_str("\r\n");
+            } else {
+                out.push(c);
+            }
+        }
+        out
     } else {
         lf
     }
+}
+
+fn normalize_line_endings(text: &str, use_crlf: bool) -> String {
+    sanitize_line_endings(text, use_crlf)
 }
 
 /// Erkennt versehentliche LLM-Token-Degeneration (` *** ` außerhalb von Strings/Kommentaren)
@@ -1118,14 +1191,113 @@ pub fn patch_file(
     let file_norm: Vec<String> = file_lines.iter().map(|l| normalize_line(l)).collect();
     let mut matches: Vec<(usize, usize)> = Vec::new(); // (start_idx, end_idx_exclusive)
     if !old_norm.is_empty() && old_norm.len() <= file_norm.len() {
-        for i in 0..=file_norm.len() - old_norm.len() {
+        let mut i = 0usize;
+        while i + old_norm.len() <= file_norm.len() {
             if file_norm[i..i + old_norm.len()] == old_norm[..] {
                 matches.push((i, i + old_norm.len()));
+                if replace_all {
+                    i += old_norm.len();
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    // v0.6.2 (P1.8b): Sekundärer Fallback für Dateien mit mehrfachen Leerzeilen-Blöcken
+    // (z. B. nach externem \r\r\n-Editor-Bug): aufeinanderfolgende Leerzeilen kollabieren,
+    // nur zulässig ab >= 2 nicht-leeren Ankerzeilen und eindeutigem Treffer (oder replace_all).
+    if matches.is_empty() {
+        let old_non_empty = old_norm.iter().filter(|l| !l.is_empty()).count();
+        if old_non_empty >= 2 {
+            let mut old_collapsed: Vec<&str> = Vec::with_capacity(old_norm.len());
+            for l in &old_norm {
+                if l.is_empty() && old_collapsed.last().is_some_and(|prev| prev.is_empty()) {
+                    continue;
+                }
+                old_collapsed.push(l.as_str());
+            }
+            // (norm_line, orig_first_idx, orig_last_idx_exclusive)
+            let mut file_collapsed: Vec<(&str, usize, usize)> = Vec::with_capacity(file_norm.len());
+            for (idx, l) in file_norm.iter().enumerate() {
+                if l.is_empty()
+                    && let Some(last) = file_collapsed.last_mut()
+                    && last.0.is_empty()
+                {
+                    last.2 = idx + 1;
+                    continue;
+                }
+                file_collapsed.push((l.as_str(), idx, idx + 1));
+            }
+            if !old_collapsed.is_empty() && old_collapsed.len() <= file_collapsed.len() {
+                let mut collapsed_hits: Vec<(usize, usize)> = Vec::new();
+                let mut i = 0usize;
+                while i + old_collapsed.len() <= file_collapsed.len() {
+                    let ok = old_collapsed
+                        .iter()
+                        .enumerate()
+                        .all(|(k, exp)| file_collapsed[i + k].0 == *exp);
+                    if ok {
+                        let orig_start = file_collapsed[i].1;
+                        let orig_end = file_collapsed[i + old_collapsed.len() - 1].2;
+                        collapsed_hits.push((orig_start, orig_end));
+                        if replace_all {
+                            i += old_collapsed.len();
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+                if replace_all || collapsed_hits.len() == 1 {
+                    matches = collapsed_hits;
+                }
             }
         }
     }
 
     if matches.is_empty() {
+        // v0.6.2 (P1.8a): Diagnose der ersten abweichenden Zeile anhand des längsten Präfix-Ankers
+        let mut best_anchor: Option<(usize, usize)> = None; // (file_start_idx, matched_prefix_len)
+        if let Some(first_old) = old_norm.first().filter(|s| !s.is_empty()) {
+            for i in 0..file_norm.len() {
+                if &file_norm[i] != first_old {
+                    continue;
+                }
+                let mut k = 1usize;
+                while k < old_norm.len()
+                    && i + k < file_norm.len()
+                    && file_norm[i + k] == old_norm[k]
+                {
+                    k += 1;
+                }
+                if best_anchor.is_none_or(|(_, best_k)| k > best_k) {
+                    best_anchor = Some((i, k));
+                }
+            }
+        }
+        if let Some((anchor_idx, matched_k)) = best_anchor
+            && matched_k < old_norm.len()
+        {
+            let div_file_idx = anchor_idx + matched_k;
+            let actual_line: String = file_lines
+                .get(div_file_idx)
+                .copied()
+                .unwrap_or("<EOF>")
+                .trim()
+                .chars()
+                .take(120)
+                .collect();
+            let expected_line: String = old_norm[matched_k].chars().take(120).collect();
+            return Err(anyhow!(
+                "old_string nicht gefunden (exakt oder fuzzy). Bester Anker ab Zeile {} ({}/{} Zeilen identisch), erste Abweichung in Zeile {}: Datei=\"{}\", old_string=\"{}\"",
+                anchor_idx + 1,
+                matched_k,
+                old_norm.len(),
+                div_file_idx + 1,
+                actual_line,
+                expected_line
+            ));
+        }
         return Err(anyhow!(
             "old_string nicht gefunden (exakt oder fuzzy). Erster Teil des gesuchten Texts: \"{}…\"",
             old_string
@@ -1160,6 +1332,18 @@ pub fn patch_file(
         offset += raw_line.len();
     }
 
+    // v0.6.2 (P1.8b): Ausgangs-Einrückung der ersten nicht-leeren `old_string`-Zeile für relatives Rebasing.
+    let old_base_indent: String = old_string
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| {
+            l.chars()
+                .take_while(|c| *c == ' ' || *c == '\t')
+                .collect()
+        })
+        .unwrap_or_default();
+    let eol = if is_crlf { "\r\n" } else { "\n" };
+
     // Von hinten nach vorn ersetzen, damit Offsets stabil bleiben.
     let mut new_content = content.clone();
     for (start, end) in matches.iter().rev() {
@@ -1167,13 +1351,55 @@ pub fn patch_file(
         let end_line_idx = (*end).saturating_sub(1).min(line_spans.len().saturating_sub(1));
         let start_byte = line_spans[start_idx].0;
         let end_byte = line_spans[end_line_idx].1;
-        // Indentation der ersten Match-Zeile erhalten, wenn new_string keine eigene mitbringt
-        let indent: String = file_lines[*start]
-            .chars()
-            .take_while(|c| c.is_whitespace())
-            .collect();
-        let replacement = if !indent.is_empty() && !new_normalized.starts_with(char::is_whitespace) {
-            format!("{}{}", indent, new_normalized)
+        let file_indent: String = file_lines[*start..(*end).min(file_lines.len())]
+            .iter()
+            .find(|l| !l.trim().is_empty())
+            .or_else(|| file_lines.get(*start))
+            .map(|l| {
+                l.chars()
+                    .take_while(|c| *c == ' ' || *c == '\t')
+                    .collect()
+            })
+            .unwrap_or_default();
+        let replacement = if !file_indent.is_empty() && file_indent != old_base_indent {
+            if old_base_indent.is_empty()
+                && !new_normalized.contains('\n')
+                && !new_normalized.starts_with(char::is_whitespace)
+            {
+                format!("{}{}", file_indent, new_normalized)
+            } else {
+                let pure_tab_file = file_indent.chars().all(|c| c == '\t');
+                let rebased: Vec<String> = new_normalized
+                    .split('\n')
+                    .map(|raw_l| {
+                        let l = raw_l.strip_suffix('\r').unwrap_or(raw_l);
+                        if l.trim().is_empty() {
+                            return String::new();
+                        }
+                        if !old_base_indent.is_empty()
+                            && let Some(rest) = l.strip_prefix(&old_base_indent)
+                        {
+                            if pure_tab_file {
+                                let leading_spaces =
+                                    rest.bytes().take_while(|&b| b == b' ').count();
+                                if leading_spaces >= 4 && leading_spaces % 4 == 0 {
+                                    let extra_tabs = "\t".repeat(leading_spaces / 4);
+                                    return format!(
+                                        "{file_indent}{extra_tabs}{}",
+                                        &rest[leading_spaces..]
+                                    );
+                                }
+                            }
+                            format!("{file_indent}{rest}")
+                        } else if old_base_indent.is_empty() {
+                            format!("{file_indent}{l}")
+                        } else {
+                            l.to_string()
+                        }
+                    })
+                    .collect();
+                rebased.join(eol)
+            }
         } else {
             new_normalized.clone()
         };
@@ -1656,6 +1882,7 @@ mod tests {
             &SearchExtOptions {
                 exclude: vec!["*.dataset".to_string(), "generated".to_string()],
                 timeout: None,
+                case_insensitive: false,
             },
             &guard,
         )
@@ -1678,6 +1905,7 @@ mod tests {
             &SearchExtOptions {
                 exclude: vec!["generated".to_string()],
                 timeout: None,
+                case_insensitive: false,
             },
             &guard,
         )
@@ -1692,6 +1920,145 @@ mod tests {
         let p_out = patch_file(patched_path.to_str().unwrap(), "line1", "line1_updated", false).unwrap();
         assert!(p_out.contains("1|line1_updated"), "patch preview must include 1-based line numbers: {p_out}");
         assert!(p_out.contains("2|"), "patch preview must include neighboring context line: {p_out}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v062_search_files_case_insensitive_hint_and_deploy_skip() {
+        let root = temp_dir();
+        let _ = std::fs::create_dir_all(root.join("src"));
+        let _ = std::fs::create_dir_all(root.join("Deploy"));
+        std::fs::write(
+            root.join("src/OrderHelper.CS"),
+            "public class OrderHelper { void GetZugFerdVersionByHybrid() {} }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Deploy/copied.cs"),
+            "public class Copied { void GetZugFerdVersionByHybrid() {} }\n",
+        )
+        .unwrap();
+
+        let guard = crate::guardrails::GuardrailConfig {
+            project_dir: Some(root.to_string_lossy().into_owned()),
+            sandbox_mode: "project".to_string(),
+            ..Default::default()
+        };
+
+        // 1. target="files" uses case-insensitive glob and skips Deploy/
+        let f_out = search_files_with_guardrails_ext(
+            &SearchOptions {
+                pattern: "*.cs".to_string(),
+                target: "files",
+                path: ".".to_string(),
+                file_glob: None,
+                limit: 20,
+            },
+            &SearchExtOptions::default(),
+            &guard,
+        )
+        .unwrap();
+        assert!(f_out.contains("OrderHelper.CS"), "case-insensitive glob must match .CS: {f_out}");
+        assert!(!f_out.contains("Deploy"), "Deploy/ directory must be skipped: {f_out}");
+
+        // 2. target="content" default case-sensitive reports 0 hits + CI hint
+        let miss_out = search_files_with_guardrails_ext(
+            &SearchOptions {
+                pattern: "GetZugferdVersionByHybrid".to_string(),
+                target: "content",
+                path: ".".to_string(),
+                file_glob: Some("*.cs".to_string()),
+                limit: 20,
+            },
+            &SearchExtOptions::default(),
+            &guard,
+        )
+        .unwrap();
+        assert!(miss_out.contains("Keine Treffer"), "{miss_out}");
+        assert!(
+            miss_out.contains("case_insensitive=true"),
+            "0-hit content search must emit case-insensitive hint when CI matches exist: {miss_out}"
+        );
+
+        // 3. case_insensitive=true finds the match immediately
+        let ci_out = search_files_with_guardrails_ext(
+            &SearchOptions {
+                pattern: "GetZugferdVersionByHybrid".to_string(),
+                target: "content",
+                path: ".".to_string(),
+                file_glob: Some("*.cs".to_string()),
+                limit: 20,
+            },
+            &SearchExtOptions {
+                case_insensitive: true,
+                ..Default::default()
+            },
+            &guard,
+        )
+        .unwrap();
+        assert!(ci_out.contains("GetZugFerdVersionByHybrid"), "{ci_out}");
+        assert!(!ci_out.contains("Deploy"), "{ci_out}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v062_patch_file_diagnostic_line_diff_tab_rebase_and_blank_collapse() {
+        let root = temp_dir();
+        let _ = std::fs::create_dir_all(&root);
+
+        // 1. Diagnostic first-diverging-line error
+        let f_diag = root.join("diag.cs");
+        std::fs::write(&f_diag, "void Foo()\n{\n    if (zaehlg != null)\n        return;\n}\n")
+            .unwrap();
+        let err = patch_file(
+            f_diag.to_str().unwrap(),
+            "void Foo()\n{\n    if (zaohlg != null)\n        return;\n}",
+            "void Foo() {}",
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Bester Anker ab Zeile 1"), "{err}");
+        assert!(err.contains("erste Abweichung in Zeile 3"), "{err}");
+        assert!(err.contains("zaehlg") && err.contains("zaohlg"), "{err}");
+
+        // 2. Fuzzy tab-indentation rebasing (`\t\t` file vs `\t` + 4 spaces in patch)
+        let f_tab = root.join("tabs.cs");
+        std::fs::write(
+            &f_tab,
+            "class C\r\n{\r\n\t\tpublic void Open()\r\n\t\t{\r\n\t\t\tRun();\r\n\t\t}\r\n}\r\n",
+        )
+        .unwrap();
+        let tab_res = patch_file(
+            f_tab.to_str().unwrap(),
+            "\tpublic void Open()\n\t{\n\t    Run();\n\t}",
+            "\tpublic void Open()\n\t{\n\t    Guard();\n\t    Run();\n\t}",
+            false,
+        )
+        .unwrap();
+        assert!(tab_res.contains("fuzzy-Match"), "{tab_res}");
+        let tab_after = std::fs::read_to_string(&f_tab).unwrap();
+        assert!(tab_after.contains("\t\tpublic void Open()\r\n"), "{tab_after:?}");
+        assert!(tab_after.contains("\t\t\tGuard();\r\n"), "4-space relative indent inside tab file must rebase to tabs: {tab_after:?}");
+
+        // 3. Multi-blank-line collapse fallback
+        let f_blank = root.join("blanks.cs");
+        std::fs::write(&f_blank, "try\r\n\r\n\r\n\r\n{\r\n\r\n\r\n    Save();\r\n}\r\n").unwrap();
+        let blank_res = patch_file(
+            f_blank.to_str().unwrap(),
+            "try\n\n{\n\n    Save();\n}",
+            "try\n{\n    SaveGuarded();\n}",
+            false,
+        )
+        .unwrap();
+        assert!(blank_res.contains("Patch erfolgreich"), "{blank_res}");
+        assert!(std::fs::read_to_string(&f_blank).unwrap().contains("SaveGuarded();"));
+
+        // 4. sanitize_line_endings collapses double CR (`\r\r\n`) without doubling newlines
+        assert_eq!(sanitize_line_endings("a\r\r\nb\r\r\nc", false), "a\nb\nc");
+        assert_eq!(sanitize_line_endings("a\r\r\nb\nc", true), "a\r\nb\r\nc");
 
         let _ = std::fs::remove_dir_all(&root);
     }

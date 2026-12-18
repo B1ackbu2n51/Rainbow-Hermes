@@ -5962,6 +5962,20 @@ await (async () => {
     assert.ok(i18nSrc.includes('sidebar_hide_tip') && i18nSrc.includes('folder_detect_add_btn') && i18nSrc.includes('modal_cwd_shared_title'), 'i18n.js must cover new DE/EN keys');
     assert.ok(settingsSrc.includes('Fester Austausch-Ordner / Immer-Mount (/shared)'), 'settings-panel.js must use clear /shared label');
     assert.ok(i18nSettingsSrc.includes('Fester Austausch-Ordner / Immer-Mount (/shared)') && i18nSettingsSrc.includes('Shared Exchange Folder / Always-Mount (/shared)'), 'i18n-settings.js must carry updated DE & EN labels so localizeSettingsSections does not revert them');
+
+    // 7. v0.6.2: Lossless readAsDataURL attachment upload, clarify mid-(Recommended) stripping & session_id forwarding
+    const coreSrc = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'app-core.js'), 'utf8');
+    const extrasSrc = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'app-extras.js'), 'utf8');
+    assert.ok(!coreSrc.includes('reader.readAsText(file)'), 'processAttachedFiles must use readAsDataURL to preserve UTF-8 BOM & CP1252 bytes');
+    assert.ok(extrasSrc.includes('turn_in_progress'), 'exportActiveSession must surface turn_in_progress warning');
+    assert.ok(composerSrc.includes("session_id: (typeof currentSessionId === 'string'"), 'folder detection must forward session_id');
+    const csCtx = createSandbox();
+    loadController(csCtx, 'chat-stream.js');
+    const recPayload = csCtx.sandbox.HermesChatStream.buildClarifyAnswersPayload(
+        [{ qid: 'q0', question: 'Feld?', choices: ['Option A (Recommended)', 'Option B'], multi_select: false }],
+        { q0: { selected: ['Option A (Recommended)'], customText: 'FeldNeu' } }
+    );
+    assert.equal(recPayload.answers.q0, 'Option A — FeldNeu', 'buildClarifyAnswersPayload must strip (Recommended) before — note');
 })();
 
 console.log('ui_controllers_test.mjs: all assertions passed');

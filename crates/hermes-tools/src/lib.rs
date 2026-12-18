@@ -842,13 +842,49 @@ impl ToolExecutor {
         buf
     }
 
+    /// v0.6.2 (P1.7b): Entfernt rohe `0x00`-NUL- und binäre C0-Steuerbytes (`0x01..=0x1F`
+    /// außer `\t`, `\n`, `\r`), damit Binär-Dumps weder den LLM-Kontext noch Chat-Exporte
+    /// korrumpieren.
+    pub fn sanitize_tool_text_output(output: &str) -> std::borrow::Cow<'_, str> {
+        if !output
+            .bytes()
+            .any(|b| b < 0x20 && b != b'\n' && b != b'\r' && b != b'\t')
+        {
+            return std::borrow::Cow::Borrowed(output);
+        }
+        let mut nul_count = 0usize;
+        let mut ctrl_count = 0usize;
+        let mut cleaned = String::with_capacity(output.len().min(65_536));
+        for ch in output.chars() {
+            if ch == '\0' {
+                nul_count += 1;
+            } else if (ch as u32) < 0x20 && !matches!(ch, '\n' | '\r' | '\t') {
+                ctrl_count += 1;
+            } else {
+                cleaned.push(ch);
+            }
+        }
+        if nul_count > 16 {
+            if cleaned.trim().is_empty() {
+                return std::borrow::Cow::Owned(format!(
+                    "[Binärausgabe unterdrückt: {nul_count} NUL-Bytes / {ctrl_count} Steuerbytes entfernt — nutze Text-Filter oder Hex-Inspektion]"
+                ));
+            }
+            cleaned.push_str(&format!(
+                "\n[Hinweis: {nul_count} NUL-Bytes / {ctrl_count} Steuerbytes aus Tool-Ausgabe entfernt]"
+            ));
+        }
+        std::borrow::Cow::Owned(cleaned)
+    }
+
     /// Beschneidet Tool-Ausgaben auf `max_bytes` mit 40% Head / 60% Tail Aufteilung
     /// und rastet an Zeilenumbrüchen ein (v0.6.0), damit keine XML-/Code-Zeilen mitten im Tag
     /// zerschnitten werden.
     pub fn clip_tool_output(output: &str, max_bytes: usize) -> String {
-        let bytes = output.as_bytes();
+        let sanitized = Self::sanitize_tool_text_output(output);
+        let bytes = sanitized.as_bytes();
         if bytes.len() <= max_bytes {
-            return output.to_string();
+            return sanitized.into_owned();
         }
 
         let head_len = (max_bytes as f64 * HEAD_RATIO) as usize;
@@ -1190,5 +1226,21 @@ mod tests {
             "secret env var leaked to child process: {:?}",
             res.output
         );
+    }
+
+    #[test]
+    fn v062_clip_tool_output_strips_nul_and_control_bytes() {
+        let mut raw = String::from("Header\n");
+        raw.push_str(&"\0".repeat(50));
+        raw.push_str("\x07\x08Footer");
+        let clipped = ToolExecutor::clip_tool_output(&raw, 4096);
+        assert!(!clipped.contains('\0'), "NUL bytes must be stripped: {clipped:?}");
+        assert!(!clipped.contains('\x07'), "C0 control bytes must be stripped: {clipped:?}");
+        assert!(clipped.contains("Header") && clipped.contains("Footer"), "{clipped}");
+        assert!(clipped.contains("50 NUL-Bytes"), "{clipped}");
+
+        let pure_nuls = "\0".repeat(128);
+        let suppressed = ToolExecutor::clip_tool_output(&pure_nuls, 4096);
+        assert!(suppressed.contains("Binärausgabe unterdrückt"), "{suppressed}");
     }
 }

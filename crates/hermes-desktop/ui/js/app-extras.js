@@ -729,11 +729,14 @@ async function exportActiveSession(format, sessionIdOverride) {
         if (saveRes.ok && saved && saved.ok && saved.saved_path) {
             window.__lastExportedFilename = saved.filename || '';
             window.__lastExportedPath = saved.saved_path;
+            const liveWarn = saved.turn_in_progress
+                ? ' (⚠️ Turn lief noch — ggf. nach Abschluss erneut exportieren)'
+                : '';
             if (typeof showButterbarNotice === 'function') {
-                showButterbarNotice(`📥 Export gespeichert: ${saved.saved_path}`, { showOpenExport: true });
+                showButterbarNotice(`📥 Export gespeichert: ${saved.saved_path}${liveWarn}`, { showOpenExport: true });
             }
             if (typeof showToast === 'function') {
-                showToast(`📥 Gespeichert in ${saved.export_dir || 'Downloads'}`);
+                showToast(`📥 Gespeichert in ${saved.export_dir || 'Downloads'}${liveWarn}`);
             }
             return;
         }
@@ -1149,7 +1152,14 @@ async function ctxMenuAction(action) {
                     const rMd = reasoningTxt ? `<details>\n<summary>🧠 Denkprozess / CoT</summary>\n\n${reasoningTxt}\n\n</details>\n\n` : '';
                     payload = `## ${roleLabel}\n\n${rMd}${txt}\n`;
                 }
-                const blob = new Blob([payload], { type: 'text/plain;charset=utf-8' });
+                const mimeMap = {
+                    html: 'text/html;charset=utf-8',
+                    json: 'application/json;charset=utf-8',
+                    rtf: 'application/rtf;charset=utf-8',
+                    md: 'text/markdown;charset=utf-8',
+                    txt: 'text/plain;charset=utf-8'
+                };
+                const blob = new Blob([payload], { type: mimeMap[fmt] || 'text/plain;charset=utf-8' });
                 const url = URL.createObjectURL(blob);
                 const a = document.createElement('a');
                 a.href = url;

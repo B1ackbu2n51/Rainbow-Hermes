@@ -86,6 +86,8 @@ pub struct WorkspacesUpdateRequest {
     pub writable: Option<bool>,
     #[serde(default)]
     pub mode: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 #[derive(Deserialize)]

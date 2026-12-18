@@ -827,6 +827,22 @@ use hermes_types::{Message, Role, ToolCall};
     }
 
     #[test]
+    fn v062_derive_auto_title_condenses_leading_path_and_sql_trailing_question() {
+        assert_eq!(
+            StateDb::derive_auto_title(
+                "D:\\Projects\\AcmeCorp\\acme-erp-v15\\Fibu\nder custom print dialog muss abgefangen werden"
+            ),
+            Some("acme-erp-v15/Fibu: der custom print dialog muss abgefan…".to_string())
+        );
+        assert_eq!(
+            StateDb::derive_auto_title(
+                "SELECT\n  a.nr,\n  a.datum\nFROM stat_bel a\nWHERE YEAR(a.datum) = 2026;\n\nwie müsste dieses sql für April als Geschäftsjahresstart aussehen"
+            ),
+            Some("SQL: wie müsste dieses sql für April als Geschäftsjahre…".to_string())
+        );
+    }
+
+    #[test]
     fn tracks_tool_call_count_reasoning_tokens_and_cwd() -> Result<()> {
         let db = StateDb::open_in_memory()?;
         db.ensure_session("sess_metrics", "chat", Some("qwen"))?;

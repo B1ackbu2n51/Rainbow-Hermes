@@ -99,13 +99,21 @@ fn decode_data_url_base64(raw_url: &str) -> Option<(Option<String>, Vec<u8>)> {
     } else {
         return None;
     };
+    // Audit MEDIUM-7: 0-Byte-Dateien liefern via FileReader.readAsDataURL teils exakt "data:" oder leeren Base64-Rumpf.
+    if data_rest.is_empty() {
+        return Some((None, Vec::new()));
+    }
     let pos = find_ascii_case_insensitive(data_rest, ";base64,")?;
     let meta = &data_rest[..pos];
     let b64 = data_rest[pos + ";base64,".len()..].trim();
-    if b64.is_empty() || b64.len() > MAX_ATTACHMENT_B64_CHARS {
+    if b64.len() > MAX_ATTACHMENT_B64_CHARS {
         return None;
     }
-    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    let bytes = if b64.is_empty() {
+        Vec::new()
+    } else {
+        base64::engine::general_purpose::STANDARD.decode(b64).ok()?
+    };
     if bytes.len() > MAX_ATTACHMENT_BYTES {
         return None;
     }
@@ -259,19 +267,29 @@ pub(crate) fn prepare_attachments_for_turn(
             }
             att.size = att.size.or(Some(bytes.len() as u64));
 
-            if is_text_like_attachment(att.name.as_deref(), att.mime.as_deref())
-                && let Ok(decoded_text) = std::str::from_utf8(&bytes)
-            {
+            if is_text_like_attachment(att.name.as_deref(), att.mime.as_deref()) {
+                // v0.6.2 (P1.7a): Rohbytes 1:1 auf Platte schreiben (erhält UTF-8-BOM `EF BB BF`,
+                // CRLF und Legacy-CP1252-Bytes unverändert für Sandbox/MSBuild/.NET!).
                 if att.local_path.is_none() {
                     att.local_path = write_attachment_bytes_to_disk(
                         db,
                         session_id,
                         att.name.as_deref(),
-                        decoded_text.as_bytes(),
+                        &bytes,
                     );
                 }
-                att.text_content = Some(decoded_text.to_string());
-                att.data_url.clear();
+                if let Ok(decoded_utf8) = std::str::from_utf8(&bytes) {
+                    let clean_inline = decoded_utf8.strip_prefix('\u{FEFF}').unwrap_or(decoded_utf8);
+                    att.text_content = Some(clean_inline.to_string());
+                    att.data_url.clear();
+                } else if !bytes.contains(&0) {
+                    let decoded_legacy =
+                        hermes_tools::ToolExecutor::decode_windows_console_bytes(&bytes);
+                    att.text_content = Some(decoded_legacy);
+                    att.data_url.clear();
+                } else if att.local_path.is_some() {
+                    att.data_url.clear();
+                }
             } else {
                 if att.local_path.is_none() {
                     att.local_path = write_attachment_bytes_to_disk(

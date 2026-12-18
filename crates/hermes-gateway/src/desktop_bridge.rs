@@ -142,6 +142,8 @@ pub struct PreviewSnapshot {
     #[serde(default)]
     pub terminal_lines: Vec<String>,
     #[serde(default)]
+    pub terminal_session_id: Option<String>,
+    #[serde(default)]
     pub theme: Option<Value>,
     #[serde(default)]
     pub updated_at: f64,
@@ -192,6 +194,18 @@ impl GatewayDesktopState {
         }
         if let Some(terminal_lines) = patch.terminal_lines {
             snap.terminal_lines = terminal_lines;
+            snap.terminal_session_id = patch
+                .terminal_session_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        } else if let Some(tsid) = patch.terminal_session_id {
+            let next_sid = Some(tsid.trim().to_string()).filter(|s| !s.is_empty());
+            // Audit HIGH-4: Bei Session-Wechsel ohne neue Terminal-Zeilen alten Puffer leeren
+            // (verhindert Relabeling des Terminal-Puffers von Session A auf Session B!).
+            if next_sid != snap.terminal_session_id {
+                snap.terminal_lines.clear();
+            }
+            snap.terminal_session_id = next_sid;
         }
         snap.updated_at = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
         snap.clone()
@@ -208,6 +222,8 @@ pub struct PreviewSnapshotPatch {
     pub content: Option<String>,
     pub lines: Option<Vec<String>>,
     pub terminal_lines: Option<Vec<String>>,
+    #[serde(default)]
+    pub terminal_session_id: Option<String>,
 }
 
 pub struct GatewayDesktopBridge {
@@ -502,13 +518,46 @@ impl hermes_tools::desktop_ui::DesktopUiBridge for GatewayDesktopBridge {
     }
 
     fn read_terminal_pane(&self, start: i64, count: i64) -> Result<Option<String>, String> {
+        self.read_terminal_pane_for_session(None, start, count)
+    }
+
+    /// v0.6.2 (P1.6): Session-isolierte Terminal-Inspektion — verhindert Cross-Session-Leaks
+    /// sowie Zugriffe aus Subagenten oder externen Protokoll-Sessions.
+    fn read_terminal_pane_for_session(
+        &self,
+        session_id: Option<&str>,
+        start: i64,
+        count: i64,
+    ) -> Result<Option<String>, String> {
+        let caller_sid = match session_id {
+            Some(raw) => {
+                let t = raw.trim();
+                // Audit HIGH-4: Leere/Whitespace-`Some("")` muss Fail-Closed ablehnen (kein Wildcard-Leak!)
+                if t.is_empty() {
+                    return Ok(None);
+                }
+                Some(t)
+            }
+            None => None,
+        };
+        if let Some(sid) = caller_sid
+            && (sid.to_ascii_lowercase().starts_with("subagent_")
+                || hermes_agent::is_external_protocol_or_platform_session(sid))
+        {
+            return Ok(None);
+        }
         let snap = self.state.get_snapshot();
-        let lines = if !snap.terminal_lines.is_empty() {
+        let snap_matches_caller = !snap.terminal_lines.is_empty()
+            && match caller_sid {
+                Some(sid) => snap.terminal_session_id.as_deref() == Some(sid),
+                None => true,
+            };
+        let lines = if snap_matches_caller {
             snap.terminal_lines
         } else if let Some(pty_lines) = self
             .pty_registry
             .as_ref()
-            .and_then(|reg| reg.read_latest_session_lines())
+            .and_then(|reg| reg.read_latest_session_lines_for_chat(caller_sid))
         {
             pty_lines
         } else {
@@ -798,5 +847,75 @@ mod tests {
         let parsed: Value = serde_json::from_str(&read_sol).unwrap();
         assert!(parsed["text"].as_str().unwrap_or("").contains("Solingen"));
         assert!(!parsed["text"].as_str().unwrap_or("").contains("Roermond"));
+    }
+
+    #[test]
+    fn v062_read_terminal_pane_isolates_across_chat_sessions() {
+        let state = GatewayDesktopState::new();
+        let (tx, _rx) = broadcast::channel(16);
+        let bridge = GatewayDesktopBridge {
+            state: Arc::clone(&state),
+            tx,
+            db: None,
+            pty_registry: None,
+        };
+        state.update_snapshot(PreviewSnapshotPatch {
+            terminal_lines: Some(vec!["SECRET_FROM_SESSION_A".to_string()]),
+            terminal_session_id: Some("sess-a".to_string()),
+            ..Default::default()
+        });
+        // Same session sees its own terminal lines
+        let own = bridge
+            .read_terminal_pane_for_session(Some("sess-a"), 0, 5)
+            .unwrap()
+            .expect("owning session must read its terminal lines");
+        assert!(own.contains("SECRET_FROM_SESSION_A"), "{own}");
+        // Different session MUST NOT see Session A's terminal lines
+        assert!(
+            bridge
+                .read_terminal_pane_for_session(Some("sess-b"), 0, 5)
+                .unwrap()
+                .is_none(),
+            "different chat session must never read another session's terminal pane"
+        );
+        // Subagents (case-insensitive), empty session_id & external protocol sessions are blocked fail-closed
+        assert!(
+            bridge
+                .read_terminal_pane_for_session(Some("subagent_123"), 0, 5)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            bridge
+                .read_terminal_pane_for_session(Some("SUBAGENT_123"), 0, 5)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            bridge
+                .read_terminal_pane_for_session(Some("   "), 0, 5)
+                .unwrap()
+                .is_none(),
+            "Audit HIGH-4: empty session_id must fail closed"
+        );
+        assert!(
+            bridge
+                .read_terminal_pane_for_session(Some("telegram:999"), 0, 5)
+                .unwrap()
+                .is_none()
+        );
+        // Audit HIGH-4: Relabeling terminal_session_id without new terminal_lines must clear stale lines
+        state.update_snapshot(PreviewSnapshotPatch {
+            terminal_lines: None,
+            terminal_session_id: Some("sess-b".to_string()),
+            ..Default::default()
+        });
+        assert!(
+            bridge
+                .read_terminal_pane_for_session(Some("sess-b"), 0, 5)
+                .unwrap()
+                .is_none(),
+            "Audit HIGH-4: relabeling session_id must clear previous session's terminal_lines"
+        );
     }
 }
