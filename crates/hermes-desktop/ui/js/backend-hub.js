@@ -921,6 +921,9 @@
     // 4. FULL 21-ROUTE GIT REVIEW, BRANCHES, COMMIT, PUSH, PR & WORKTREES
     // =========================================================================
     function getActiveGitPath() {
+        if (typeof window !== 'undefined' && typeof window.resolveActiveWorkspacePathForGit === 'function') {
+            return window.resolveActiveWorkspacePathForGit();
+        }
         const cwdText = (document.getElementById('sb-cwd')?.innerText || '').trim();
         return (cwdText && cwdText !== '—') ? cwdText : '.';
     }

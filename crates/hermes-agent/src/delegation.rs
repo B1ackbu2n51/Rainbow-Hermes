@@ -6,11 +6,32 @@ use super::*;
 pub(crate) static DELEGATION_RUNNING: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// Anzahl seriell in der Warteschlange wartender Subagent-Delegationen (`P1-10`).
+pub(crate) static DELEGATION_QUEUED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Benachrichtigung, sobald ein laufender Subagent seinen Concurrency-Slot freigibt.
+static DELEGATION_SLOT_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
 pub(crate) struct DelegationRunningGuard;
 
 impl Drop for DelegationRunningGuard {
     fn drop(&mut self) {
         DELEGATION_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        DELEGATION_SLOT_NOTIFY.notify_waiters();
+    }
+}
+
+struct DelegationQueuedGuard {
+    active: bool,
+}
+
+impl Drop for DelegationQueuedGuard {
+    fn drop(&mut self) {
+        if self.active {
+            DELEGATION_QUEUED.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 }
 
@@ -28,6 +49,11 @@ pub(crate) struct DelegationJob {
     pub(crate) timeout_secs: u64,
     pub(crate) overrides: HashMap<String, String>,
     pub(crate) profile_db: Option<Arc<StateDb>>,
+    /// `true`, wenn der Aufrufer `DELEGATION_RUNNING` bereits reserviert hat;
+    /// `false`, wenn der Job in `DELEGATION_QUEUED` wartet und seriell startet (`P1-10`).
+    pub(crate) slot_pre_acquired: bool,
+    /// Effektives Concurrency-Limit, das beim Warten auf einen freien Slot gilt.
+    pub(crate) max_concurrent: usize,
 }
 
 /// Begrenzter In-Memory-Cache für ungekürzte Subagent-Antworten (64 Einträge FIFO, Fallback ist Child-Session-DB).
@@ -270,6 +296,67 @@ impl Drop for DelegationCompletionGuard {
 
 /// Führt eine Delegation aus: eigene Agent-Instanz + Session, Timeout und Status-Persistenz.
 async fn run_delegation_job(db: SwappedDb, job: DelegationJob) {
+    let mut queued_guard = DelegationQueuedGuard {
+        active: !job.slot_pre_acquired,
+    };
+    if !job.slot_pre_acquired {
+        let cap = job.max_concurrent.max(1);
+        loop {
+            let db_cur = db.current();
+            let already_done = db_cur
+                .get_delegation(&job.id)
+                .ok()
+                .flatten()
+                .is_some_and(|d| d.status != "running");
+            if already_done || crate::turn_runtime::is_turn_cancelled(&job.child_session_id) {
+                if !already_done {
+                    let err_msg = "Subagent vor Start gestoppt";
+                    finish_delegation_with_retry_async(
+                        &db_cur,
+                        &job.id,
+                        "stopped",
+                        None,
+                        Some(err_msg),
+                    )
+                    .await;
+                    emit_agent_event(json!({
+                        "type": "delegation_completed",
+                        "session_id": job.parent_session_id,
+                        "delegation_id": job.id,
+                        "child_session": job.child_session_id,
+                        "child_session_id": job.child_session_id,
+                        "status": "stopped",
+                        "result_summary": Value::Null,
+                        "error": err_msg,
+                        "timestamp": chrono::Utc::now().to_rfc3339()
+                    }));
+                }
+                clear_child_session_overrides(&job.child_session_id);
+                return;
+            }
+            let notified = DELEGATION_SLOT_NOTIFY.notified();
+            let cur = DELEGATION_RUNNING.load(std::sync::atomic::Ordering::SeqCst);
+            if cur < cap
+                && DELEGATION_RUNNING
+                    .compare_exchange(
+                        cur,
+                        cur + 1,
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                    )
+                    .is_ok()
+            {
+                break;
+            }
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+            }
+        }
+        queued_guard.active = false;
+        DELEGATION_QUEUED.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    drop(queued_guard);
     let _running_guard = DelegationRunningGuard;
     let target_db = db.current();
     let mut completion_guard = DelegationCompletionGuard {

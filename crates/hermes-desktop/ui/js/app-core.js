@@ -1594,6 +1594,23 @@
             if (typeof selectSession === 'function') selectSession(parentSid);
         }
 
+        function listChildForkSessions(parentSid) {
+            if (!parentSid) return [];
+            const sessionsList = (typeof allDbSessions !== 'undefined' && Array.isArray(allDbSessions)) ? allDbSessions : [];
+            const isSub = (s) => (typeof isSubagentSessionEntry === 'function')
+                ? isSubagentSessionEntry(s)
+                : Boolean(s && (String(s.source || '').toLowerCase() === 'delegation' || String(s.id || '').startsWith('subagent_')));
+            return sessionsList.filter(s => s && s.id !== parentSid && String(s.parent_session_id || '').trim() === parentSid && !isSub(s));
+        }
+
+        function openForkSessionFromBadge(btn) {
+            if (!btn || !btn.dataset) return;
+            const forkSid = String(btn.dataset.forkSid || '').trim();
+            if (!forkSid) return;
+            if (typeof switchNav === 'function') switchNav('chat');
+            if (typeof selectSession === 'function') selectSession(forkSid, null, { inNewTab: true });
+        }
+
         function updateForkProvenanceBanner(sessionIdOverride) {
             const el = document.getElementById('chat-fork-provenance');
             if (!el) return;
@@ -1604,20 +1621,33 @@
             const sessionsList = (typeof allDbSessions !== 'undefined' && Array.isArray(allDbSessions)) ? allDbSessions : [];
             const entry = sid ? sessionsList.find(s => s && s.id === sid) : null;
             const parentSid = entry && entry.parent_session_id ? String(entry.parent_session_id).trim() : '';
-            if (!parentSid) {
+            const childForks = listChildForkSessions(sid);
+            if (!parentSid && childForks.length === 0) {
                 el.style.display = 'none';
                 el.innerHTML = '';
                 return;
             }
-            const parentTitle = (typeof getSessionDisplayTitle === 'function')
-                ? getSessionDisplayTitle(parentSid)
-                : parentSid;
-            const prefix = (typeof t === 'function') ? t('fork_provenance_prefix') : 'Verzweigt aus';
-            const openTitle = (typeof t === 'function') ? t('fork_open_parent') : 'Ursprungs-Chat öffnen';
-            el.innerHTML = `
-                <span class="chat-fork-provenance-label">⑂ ${escapeHtml(prefix)}:</span>
-                <button type="button" class="chat-fork-parent-btn" data-parent-sid="${escHtmlAttr(parentSid)}" title="${escapeHtml(openTitle)}" data-on-click="openParentSessionFromBadge(this)">${escapeHtml(parentTitle)} ↗</button>
-            `;
+            const parts = [];
+            if (parentSid) {
+                const parentTitle = (typeof getSessionDisplayTitle === 'function')
+                    ? getSessionDisplayTitle(parentSid)
+                    : parentSid;
+                const prefix = (typeof t === 'function') ? t('fork_provenance_prefix') : 'Verzweigt aus';
+                const openTitle = (typeof t === 'function') ? t('fork_open_parent') : 'Ursprungs-Chat öffnen';
+                parts.push(`
+                    <span class="chat-fork-provenance-label">⑂ ${escapeHtml(prefix)}:</span>
+                    <button type="button" class="chat-fork-parent-btn" data-parent-sid="${escHtmlAttr(parentSid)}" title="${escapeHtml(openTitle)}" data-on-click="openParentSessionFromBadge(this)">${escapeHtml(parentTitle)} ↗</button>
+                `);
+            }
+            if (childForks.length > 0) {
+                const childPrefix = (typeof t === 'function') ? t('fork_children_prefix', 'Abgeleitete Forks') : 'Abgeleitete Forks';
+                const btns = childForks.slice(0, 6).map(cf => {
+                    const cfTitle = (typeof getSessionDisplayTitle === 'function') ? getSessionDisplayTitle(cf.id, cf.title) : (cf.title || cf.id);
+                    return `<button type="button" class="chat-fork-parent-btn" data-fork-sid="${escHtmlAttr(cf.id)}" title="${escapeHtml(cfTitle)}" data-on-click="openForkSessionFromBadge(this)">⑂ ${escapeHtml(cfTitle)} ↗</button>`;
+                }).join('');
+                parts.push(`<span class="chat-fork-provenance-label" style="${parentSid ? 'margin-left:0.45rem;' : ''}">${escapeHtml(childPrefix)} (${childForks.length}):</span>${btns}`);
+            }
+            el.innerHTML = parts.join('');
             el.style.display = 'flex';
         }
 
@@ -1666,6 +1696,7 @@
                     }
                 });
                 const td = b.querySelector('details.todo-tool-card[data-todo-card]');
+                const comp = b.querySelector('details.compaction-checkpoint-card');
                 const cards = {};
                 b.querySelectorAll('details.tool-card-details[data-tc-idx]').forEach(c => {
                     cards[c.dataset.tcIdx] = {
@@ -1678,6 +1709,7 @@
                     reasonings,
                     groups,
                     todo: td ? { open: td.open, userToggled: td.dataset.userToggled || '' } : null,
+                    compaction: comp ? { open: comp.open } : null,
                     cards
                 };
             });
@@ -1713,6 +1745,10 @@
                 if (td && st.todo && st.todo.userToggled) {
                     td.open = st.todo.userToggled === 'open';
                     td.dataset.userToggled = st.todo.userToggled;
+                }
+                const comp = b.querySelector('details.compaction-checkpoint-card');
+                if (comp && st.compaction && typeof st.compaction.open === 'boolean') {
+                    comp.open = st.compaction.open;
                 }
                 if (st.cards) {
                     b.querySelectorAll('details.tool-card-details[data-tc-idx]').forEach(c => {
@@ -1765,6 +1801,21 @@
                     const shortM = String(u.model).length > 34 ? String(u.model).slice(0, 32) + '…' : String(u.model);
                     parts.push(`<span class="msg-meta-pill" title="Modell: ${escapeHtml(u.model)}">🤖 ${escapeHtml(shortM)}</span>`);
                 }
+            }
+            const sidForFork = (ctx && ctx.sessionId) || '';
+            if (sidForFork && m.rowId && (m.role === 'assistant' || m.role === 'user')) {
+                const msgForks = listChildForkSessions(sidForFork).filter(cf => Number(cf.parent_fork_msg_id) === Number(m.rowId));
+                msgForks.forEach(cf => {
+                    const cfTitle = (typeof getSessionDisplayTitle === 'function') ? getSessionDisplayTitle(cf.id, cf.title) : (cf.title || cf.id);
+                    const shortT = cfTitle.length > 26 ? cfTitle.slice(0, 24) + '…' : cfTitle;
+                    parts.push(`<button type="button" class="msg-meta-pill msg-meta-child-fork-btn" data-fork-sid="${escHtmlAttr(cf.id)}" title="${escapeHtml(cfTitle)}" data-on-click="event.stopPropagation(); openForkSessionFromBadge(this)">⑂ ${escapeHtml(shortT)} ↗</button>`);
+                });
+            }
+            if (m.role === 'assistant' || m.role === 'user') {
+                const trFork = (k, fb) => (typeof t === 'function' ? t(k, fb) : fb);
+                const forkTip = trFork('fork_from_msg_tooltip', 'Chat ab dieser Nachricht forken (verzweigen)');
+                const forkLbl = trFork('fork_inline_chip', 'Fork');
+                parts.push(`<button type="button" class="msg-meta-pill msg-meta-fork-btn" title="${escHtmlAttr(forkTip)}" data-on-click="event.stopPropagation(); forkFromMessageBtn(this)">⑂ ${escapeHtml(forkLbl)}</button>`);
             }
             if (parts.length === 0) return '';
             return `<div class="msg-meta-footer">${parts.join('')}</div>`;
@@ -1887,6 +1938,23 @@
         /* ── Vor-WP-8.4 (Flackern): Pro-Nachrichten-Markup als eigener Builder — geteilt vom Full-Render
            und der inkrementellen Stream-Aktualisierung, damit beide Pfade exakt dasselbe Markup erzeugen. */
         function buildMessageHtml(m, ctx) {
+            if (m && m.role === 'compaction') {
+                const msgIdxAttr = (ctx && Number.isInteger(ctx.msgIndex) && ctx.msgIndex >= 0) ? String(ctx.msgIndex) : '';
+                const compTs = formatChatTimestamp(m.timestamp);
+                const tsChip = compTs ? `<span class="compaction-checkpoint-ts" title="${escapeHtml(compTs.full)}">🕒 ${escapeHtml(compTs.label)}</span>` : '';
+                const bodyHtml = m.text ? renderMarkdown(String(m.text)) : '<em>Zusammenfassung früherer Nachrichten gespeichert.</em>';
+                return `
+                    <div class="msg-bubble compaction-bubble" data-row-id="${escHtmlAttr(m.rowId || '')}" data-msg-idx="${msgIdxAttr}">
+                        <details class="compaction-checkpoint-card">
+                            <summary class="compaction-checkpoint-summary">
+                                <span class="compaction-checkpoint-title">🗜️ <strong>Kontext komprimiert</strong> — Zwischenfazit früherer Nachrichten</span>
+                                <span class="compaction-checkpoint-meta">${tsChip}<span class="compaction-checkpoint-hint">Aufklappen</span></span>
+                            </summary>
+                            <div class="compaction-checkpoint-body md-content">${bodyHtml}</div>
+                        </details>
+                    </div>
+                `;
+            }
             let attachHtml = '';
             if (m.attachments && m.attachments.length > 0) {
                 attachHtml = '<div style="display:flex; gap:0.5rem; margin-bottom:0.5rem; flex-wrap:wrap; align-items:center;">';
@@ -2375,6 +2443,21 @@
                 `;
             }
             const visibleSlice = curTab.messages.slice(startIdx);
+            const curSessionEntry = (typeof allDbSessions !== 'undefined' && Array.isArray(allDbSessions) && curTab.sessionId)
+                ? allDbSessions.find(s => s && s.id === curTab.sessionId)
+                : null;
+            const curIsSubagent = Boolean(curSessionEntry && (
+                (typeof isSubagentSessionEntry === 'function' && isSubagentSessionEntry(curSessionEntry))
+                || String(curSessionEntry.source || '').toLowerCase() === 'delegation'
+                || String(curSessionEntry.id || '').startsWith('subagent_')
+            ));
+            const forkPointRowId = (!curIsSubagent && curSessionEntry && curSessionEntry.parent_session_id && Number(curSessionEntry.fork_point_msg_id) > 0)
+                ? Number(curSessionEntry.fork_point_msg_id)
+                : null;
+            const forkParentSid = (!curIsSubagent && curSessionEntry && curSessionEntry.parent_session_id)
+                ? String(curSessionEntry.parent_session_id).trim()
+                : '';
+            let forkDividerEmitted = false;
             visibleSlice.forEach((m, relIdx) => {
                 const absIdx = startIdx + relIdx;
                 html += buildMessageHtml(m, {
@@ -2382,6 +2465,18 @@
                     sessionId: curTab.sessionId,
                     msgIndex: absIdx
                 });
+                if (!forkDividerEmitted && forkPointRowId && forkParentSid && Number(m.rowId) === forkPointRowId) {
+                    forkDividerEmitted = true;
+                    const pTitle = (typeof getSessionDisplayTitle === 'function') ? getSessionDisplayTitle(forkParentSid) : forkParentSid;
+                    const divLbl = (typeof t === 'function') ? t('fork_divider_label', 'Fork-Punkt · Verzweigt aus') : 'Fork-Punkt · Verzweigt aus';
+                    const openTip = (typeof t === 'function') ? t('fork_open_parent', 'Ursprungs-Chat öffnen') : 'Ursprungs-Chat öffnen';
+                    html += `
+                        <div class="chat-fork-divider" data-fork-point="${forkPointRowId}">
+                            <span>⑂ ${escapeHtml(divLbl)}:</span>
+                            <button type="button" class="chat-fork-parent-btn" data-parent-sid="${escHtmlAttr(forkParentSid)}" title="${escapeHtml(openTip)}" data-on-click="openParentSessionFromBadge(this)">${escapeHtml(pTitle)} ↗</button>
+                        </div>
+                    `;
+                }
             });
             // Vor-WP-8.4 (Flackern): Sticky-Bottom — nur anheften, wenn der Nutzer unten stand oder forceBottom gesetzt ist;
             // nach oben gescrollt bleibt die Leseposition stabil statt des harten Sprungs nach jedem Rebuild.

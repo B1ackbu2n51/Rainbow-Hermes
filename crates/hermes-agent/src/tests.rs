@@ -1693,7 +1693,7 @@ async fn test_turn_steering() -> Result<()> {
 }
 
 /// Serialisiert Tests, die den globalen Agent-Event-Hook nutzen (Race-Schutz zwischen Tests).
-async fn event_hook_test_lock() -> tokio::sync::MutexGuard<'static, ()> {
+pub(crate) async fn event_hook_test_lock() -> tokio::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
         std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
     LOCK.lock().await
@@ -6216,7 +6216,34 @@ async fn v062_loopguard_fswrite_copy_folder_memory_docs_pg2_and_skill_preloader(
         5,
     )
     .await;
-    assert!(fm_cjk.contains("\"ok\":false") && fm_cjk.contains("Token-Glitch"), "folder_memory must reject stray CJK glitch: {fm_cjk}");
+    // v0.6.3 (P2-17): 1–4 vereinzelte CJK-Glitch-Zeichen werden in `folder_memory` automatisch
+    // mit Warnhinweis bereinigt; >= 5 CJK-Zeichen werden weiterhin strikt abgelehnt.
+    assert!(
+        fm_cjk.contains("\"ok\":true") && fm_cjk.contains("warning"),
+        "folder_memory must auto-strip 1-4 stray CJK glitch chars with warning: {fm_cjk}"
+    );
+    let (_, fm_cjk_heavy) = execute_tool(
+        "folder_memory",
+        &json!({
+            "action": "append",
+            "target_dir": proj_ext.to_string_lossy(),
+            "section": "Debug",
+            "content": "- Build-Pipeline ist aktuell stabil aber der Wrapper wirkt noch zu脆弱同日测试 bei leerem Pfad"
+        })
+        .to_string(),
+        &allowed,
+        65536,
+        "auto",
+        &db,
+        "s_v062",
+        true,
+        5,
+    )
+    .await;
+    assert!(
+        fm_cjk_heavy.contains("\"ok\":false") && fm_cjk_heavy.contains("Token-Glitch"),
+        "folder_memory must still reject >=5 stray CJK glitch chars: {fm_cjk_heavy}"
+    );
 
     // 4d. markdown_doc_write(mode="append") reuses existing plan-{slug}.md + mode="list" lists it
     let (_, md1) = execute_tool(
@@ -6441,6 +6468,605 @@ async fn v062_loopguard_fswrite_copy_folder_memory_docs_pg2_and_skill_preloader(
     );
 
     let _ = std::fs::remove_dir_all(&sb_dir);
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_one_shot_guardrail_override_prompts_executes_once_never_caches_and_preserves_zero_trust()
+-> Result<()> {
+    let _lock = event_hook_test_lock().await;
+    let _hook_guard = EVENT_HOOK_LOCK.lock().await;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "hermes-manual-override-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let proj_dir = tmp.join("project");
+    let outside_dir = tmp.join("outside_workspace");
+    std::fs::create_dir_all(&proj_dir)?;
+    std::fs::create_dir_all(&outside_dir)?;
+    let outside_file = outside_dir.join("notes.txt");
+    std::fs::write(&outside_file, "hello from outside workspace")?;
+    let del_target = proj_dir.join("disposable_dir");
+    std::fs::create_dir_all(&del_target)?;
+    std::fs::write(del_target.join("a.txt"), "bye")?;
+
+    let db = Arc::new(StateDb::open_in_memory()?);
+    let sid = format!("sess-manual-ov-{}", uuid::Uuid::new_v4().simple());
+    let ext_sid = format!("telegram:ov-{}", uuid::Uuid::new_v4().simple());
+    let sub_sid = format!("subagent_ov_{}", uuid::Uuid::new_v4().simple());
+    db.create_session(&sid, "desktop", Some("qwen4-35b-a3b"))?;
+    db.set_config("security.approval_mode", "smart")?;
+    db.set_config("permissions.prevent_destructive", "true")?;
+    db.set_config("permissions.sandbox_mode", "project")?;
+    db.set_config("permissions.sandbox_backend", "os")?;
+    db.set_config("permissions.allow_manual_override", "true")?;
+    db.set_config("terminal.cwd", proj_dir.to_string_lossy().as_ref())?;
+    db.set_config("permissions.project_dir", proj_dir.to_string_lossy().as_ref())?;
+
+    let configs = db.get_all_configs()?;
+    let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
+
+    let captured_approvals: Arc<std::sync::Mutex<Vec<Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let next_decision: Arc<std::sync::Mutex<crate::approval::ApprovalDecision>> =
+        Arc::new(std::sync::Mutex::new(crate::approval::ApprovalDecision::ApproveAllowlist));
+
+    struct HookReset;
+    impl Drop for HookReset {
+        fn drop(&mut self) {
+            set_agent_event_hook(None);
+        }
+    }
+    let _reset = HookReset;
+
+    let cap_clone = Arc::clone(&captured_approvals);
+    let dec_clone = Arc::clone(&next_decision);
+    let own_sids = [sid.clone(), ext_sid.clone(), sub_sid.clone()];
+    set_agent_event_hook(Some(Arc::new(move |ev: Value| {
+        if ev["type"].as_str() == Some("approval_pending")
+            && let (Some(id), Some(esid)) = (ev["id"].as_str(), ev["session_id"].as_str())
+            && own_sids.iter().any(|s| s == esid)
+        {
+            cap_clone.lock().unwrap().push(ev.clone());
+            let d = *dec_clone.lock().unwrap();
+            let id_s = id.to_string();
+            let sid_s = esid.to_string();
+            std::thread::spawn(move || {
+                let _ = crate::approval::answer_approval_for_session(&id_s, &sid_s, d);
+            });
+        }
+    })));
+
+    let allowed: std::collections::HashSet<String> =
+        ["terminal_exec", "fs_read", "fs_write"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+    // 1. Destructive command (`rm -rf`) prompts with guardrail_override + one_shot_only, executes once,
+    // and NEVER caches in approved_patterns or command_allowlist even when ApproveAllowlist is returned.
+    let del_cmd = if cfg!(windows) {
+        format!(
+            "Remove-Item -Recurse -Force '{}'",
+            del_target.to_string_lossy()
+        )
+    } else {
+        format!("rm -rf '{}'", del_target.to_string_lossy())
+    };
+    let (_, out_destr) = crate::tool_dispatch::execute_tool_guarded(
+        "terminal_exec",
+        &json!({ "cmd": del_cmd }).to_string(),
+        &allowed,
+        16_384,
+        "smart",
+        &db,
+        &sid,
+        false,
+        10,
+        &guardrails,
+    )
+    .await;
+    assert!(
+        !del_target.exists(),
+        "approved 1-shot destructive command must execute: {out_destr}"
+    );
+    {
+        let evs = captured_approvals.lock().unwrap();
+        assert_eq!(evs.len(), 1, "expected exactly 1 override approval prompt: {evs:?}");
+        assert_eq!(evs[0]["details"]["guardrail_override"], true);
+        assert_eq!(evs[0]["details"]["one_shot_only"], true);
+        assert_eq!(evs[0]["details"]["override_kind"], "prevent_destructive");
+    }
+    assert!(
+        db.list_approved_patterns(Some(&sid))?.is_empty(),
+        "1-shot guardrail override must NEVER persist approved_patterns"
+    );
+    assert!(
+        db.get_config("permissions.command_allowlist")?
+            .unwrap_or_default()
+            .is_empty(),
+        "1-shot guardrail override must NEVER append command_allowlist"
+    );
+
+    // 2. Deny must block cleanly with `Aktion abgelehnt:`
+    *next_decision.lock().unwrap() = crate::approval::ApprovalDecision::Deny;
+    let (_, out_deny) = crate::tool_dispatch::execute_tool_guarded(
+        "terminal_exec",
+        r#"{"cmd":"rm -rf ./does_not_exist_deny_test"}"#,
+        &allowed,
+        16_384,
+        "smart",
+        &db,
+        &sid,
+        false,
+        10,
+        &guardrails,
+    )
+    .await;
+    assert!(
+        out_deny.starts_with("Aktion abgelehnt:"),
+        "denied override must return Aktion abgelehnt:, got: {out_deny}"
+    );
+
+    // 3. Disabled known toolset (`todo_list` not in `allowed`) prompts with override_kind=toolset_disabled and executes once
+    *next_decision.lock().unwrap() = crate::approval::ApprovalDecision::Approve;
+    let (_, out_disabled_tool) = crate::tool_dispatch::execute_tool_guarded(
+        "todo_list",
+        r#"{"action":"list"}"#,
+        &allowed,
+        16_384,
+        "smart",
+        &db,
+        &sid,
+        false,
+        10,
+        &guardrails,
+    )
+    .await;
+    assert!(
+        !out_disabled_tool.contains("deaktiviert"),
+        "approved disabled tool must execute once, got: {out_disabled_tool}"
+    );
+    assert!(
+        captured_approvals
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e["details"]["override_kind"] == "toolset_disabled"),
+        "expected toolset_disabled override prompt"
+    );
+
+    // 4. Outside-project file read prompts with fs_read_override and succeeds once
+    let (_, out_fs_read) = crate::tool_dispatch::execute_tool_guarded(
+        "fs_read",
+        &json!({ "path": outside_file.to_string_lossy() }).to_string(),
+        &allowed,
+        16_384,
+        "smart",
+        &db,
+        &sid,
+        false,
+        10,
+        &guardrails,
+    )
+    .await;
+    assert!(
+        out_fs_read.contains("hello from outside workspace"),
+        "approved outside-project fs_read must succeed once, got: {out_fs_read}"
+    );
+
+    // 5. Zero-Trust Hard-Deny checks: EVEN WITH live UI hook + Approve responder, these MUST NEVER prompt!
+    let count_before_hard_denies = captured_approvals.lock().unwrap().len();
+
+    // 5a. Credential store dump (`cmdkey /list`)
+    let (_, out_cred) = crate::tool_dispatch::execute_tool_guarded(
+        "terminal_exec",
+        r#"{"cmd":"cmdkey /list","execution_target":"live_host"}"#,
+        &allowed,
+        16_384,
+        "smart",
+        &db,
+        &sid,
+        false,
+        10,
+        &guardrails,
+    )
+    .await;
+    assert!(
+        out_cred.contains("OS-Credential-Store-Schutz") || out_cred.contains("blockiert"),
+        "credential dump must remain hard-blocked: {out_cred}"
+    );
+
+    // 5b. Critical secret file (`~/.ssh/id_rsa`)
+    let (_, out_ssh) = crate::tool_dispatch::execute_tool_guarded(
+        "fs_read",
+        r#"{"path":"C:\\Users\\alice\\.ssh\\id_rsa"}"#,
+        &allowed,
+        16_384,
+        "smart",
+        &db,
+        &sid,
+        false,
+        10,
+        &guardrails,
+    )
+    .await;
+    assert!(
+        out_ssh.contains("blockiert") || out_ssh.contains("gesperrt"),
+        "critical SSH key read must remain hard-blocked: {out_ssh}"
+    );
+
+    // 5c. UNC path attack (`\\evil\share\secret.txt`)
+    let (_, out_unc) = crate::tool_dispatch::execute_tool_guarded(
+        "fs_read",
+        r#"{"path":"\\\\evil\\share\\secret.txt"}"#,
+        &allowed,
+        16_384,
+        "smart",
+        &db,
+        &sid,
+        false,
+        10,
+        &guardrails,
+    )
+    .await;
+    assert!(
+        out_unc.contains("UNC") || out_unc.contains("blockiert"),
+        "UNC path must remain hard-blocked: {out_unc}"
+    );
+
+    // 5d. External boundary (`telegram:...`)
+    db.create_session(&ext_sid, "telegram", Some("qwen4-35b-a3b"))?;
+    let (_, out_ext) = crate::tool_dispatch::execute_tool_guarded(
+        "terminal_exec",
+        r#"{"cmd":"rm -rf ./x"}"#,
+        &allowed,
+        16_384,
+        "smart",
+        &db,
+        &ext_sid,
+        false,
+        10,
+        &guardrails,
+    )
+    .await;
+    assert!(
+        out_ext.contains("blockiert"),
+        "external telegram session must never get manual override: {out_ext}"
+    );
+
+    // 5e. Readonly subagent (`security.subagent_deny_mutating=true`)
+    db.create_session(&sub_sid, "delegation", Some("qwen4-35b-a3b"))?;
+    crate::delegation::register_child_session_overrides(
+        &sub_sid,
+        std::collections::HashMap::from([(
+            "security.subagent_deny_mutating".to_string(),
+            "true".to_string(),
+        )]),
+    );
+    let (_, out_sub) = crate::tool_dispatch::execute_tool_guarded(
+        "terminal_exec",
+        r#"{"cmd":"rm -rf ./x"}"#,
+        &allowed,
+        16_384,
+        "smart",
+        &db,
+        &sub_sid,
+        false,
+        10,
+        &guardrails,
+    )
+    .await;
+    crate::delegation::clear_child_session_overrides(&sub_sid);
+    assert!(
+        out_sub.contains("blockiert"),
+        "readonly subagent must never get manual override: {out_sub}"
+    );
+
+    assert_eq!(
+        captured_approvals.lock().unwrap().len(),
+        count_before_hard_denies,
+        "Zero-Trust hard-denies must NEVER emit an approval_pending request!"
+    );
+
+    assert!(crate::tool_dispatch::parse_allow_manual_override_config(None));
+    assert!(crate::tool_dispatch::parse_allow_manual_override_config(Some("true")));
+    assert!(!crate::tool_dispatch::parse_allow_manual_override_config(Some("false")));
+    assert!(!crate::tool_dispatch::parse_allow_manual_override_config(Some("0")));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_override_audit_round2_invariants_c1_c2_c3_h1_h2() -> Result<()> {
+    let _hook_lock = event_hook_test_lock().await;
+    let _hook_guard = EVENT_HOOK_LOCK.lock().await;
+    let db = Arc::new(StateDb::open_in_memory()?);
+    let sid = format!("sess-audit-r2-{}", uuid::Uuid::new_v4());
+    let sub_sid = format!("subagent_r2_{}", uuid::Uuid::new_v4());
+    db.create_session(&sid, "chat", Some("qwen4-35b-a3b"))?;
+    db.create_session(&sub_sid, "delegation", Some("qwen4-35b-a3b"))?;
+
+    let tmp = std::env::temp_dir().join(format!("hermes_audit_r2_{}", uuid::Uuid::new_v4()));
+    let proj_dir = tmp.join("project");
+    std::fs::create_dir_all(&proj_dir)?;
+    // `proj_dir` is subject to RO workspace default even under `%TEMP%`, and `.env.local` is in
+    // non-critical `DEFAULT_BLOCKED_PATHS` — so writing `ro_dst` from `env_src` triggers BOTH
+    // `fs_write_override` and `fs_source_override` deterministically!
+    let env_src = proj_dir.join(".env.local");
+    let ro_dst = proj_dir.join("ro_dst_note.txt");
+    std::fs::write(&env_src, "APP_MODE=staging")?;
+
+    // C-1 unit assertion: `retain_only_critical_blocked_paths` keeps all critical DEFAULT_BLOCKED_PATHS
+    // (excluding only `.env*`) and drops `.env`.
+    {
+        let mut g = hermes_tools::GuardrailConfig::from_configs(&std::collections::HashMap::new());
+        crate::tool_dispatch::retain_only_critical_blocked_paths(&mut g);
+        assert!(!g.path_blocked(".env"), ".env must be overridable");
+        for critical in [
+            r"C:\Users\alice\.aws\credentials",
+            r"C:\Users\alice\.kube\config",
+            r"C:\Users\alice\.docker\config.json",
+            r"C:\Users\alice\AppData\Local\rusty-hermes\.master.key",
+            r"C:\Users\alice\AppData\Local\rusty-hermes\auth.json",
+            r"C:\Users\alice\AppData\Local\rusty-hermes\mcp.json",
+            r"C:\Users\alice\AppData\Roaming\Microsoft\Protect\S-1-5-21\blob",
+            r"C:\keys\server.pem",
+            r"C:\Users\alice\.ssh\id_rsa",
+            ".ssh/config",
+        ] {
+            assert!(
+                g.path_blocked(critical),
+                "critical path MUST stay blocked after retain_only_critical_blocked_paths: {critical}"
+            );
+        }
+    }
+
+    db.set_config("security.approval_mode", "smart")?;
+    db.set_config("permissions.prevent_destructive", "true")?;
+    db.set_config("permissions.sandbox_mode", "project")?;
+    db.set_config("permissions.sandbox_backend", "os")?;
+    db.set_config("permissions.allow_manual_override", "true")?;
+    db.set_config("terminal.cwd", proj_dir.to_string_lossy().as_ref())?;
+    db.set_config("permissions.project_dir", proj_dir.to_string_lossy().as_ref())?;
+
+    let captured_approvals: Arc<std::sync::Mutex<Vec<Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    struct HookReset;
+    impl Drop for HookReset {
+        fn drop(&mut self) {
+            set_agent_event_hook(None);
+        }
+    }
+    let _reset = HookReset;
+
+    let cap_clone = Arc::clone(&captured_approvals);
+    let own_sids = [sid.clone(), sub_sid.clone()];
+    set_agent_event_hook(Some(Arc::new(move |ev: Value| {
+        if ev["type"].as_str() == Some("approval_pending")
+            && let (Some(id), Some(esid)) = (ev["id"].as_str(), ev["session_id"].as_str())
+            && own_sids.iter().any(|s| s == esid)
+        {
+            cap_clone.lock().unwrap().push(ev.clone());
+            let id_s = id.to_string();
+            let sid_s = esid.to_string();
+            std::thread::spawn(move || {
+                let _ = crate::approval::answer_approval_for_session(
+                    &id_s,
+                    &sid_s,
+                    crate::approval::ApprovalDecision::Approve,
+                );
+            });
+        }
+    })));
+
+    let configs = db.get_all_configs()?;
+    let guardrails = hermes_tools::GuardrailConfig::from_configs(&configs);
+    let allowed: std::collections::HashSet<String> =
+        ["terminal_exec", "fs_read", "fs_write"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+    // C-1 runtime hard-denies: state_root traversal, relative `.ssh/config`, `.aws/credentials`,
+    // and quote-split `cat ~/.s''sh/config` must NEVER open an approval prompt.
+    let state_root = crate::tool_dispatch::wp12_state_root();
+    let traversal_auth = state_root.join("sandboxes").join("..").join("auth.json");
+    for (tool, args_val, label) in [
+        ("fs_read", json!({ "path": traversal_auth.to_string_lossy() }), "state_root traversal auth.json"),
+        ("fs_read", json!({ "path": ".ssh/config" }), "relative .ssh/config"),
+        ("fs_read", json!({ "path": r"C:\Users\alice\.aws\credentials" }), ".aws/credentials"),
+        ("terminal_exec", json!({ "cmd": "cat ~/.s''sh/config" }), "quote-split ~/.ssh/config"),
+    ] {
+        let (_, out) = crate::tool_dispatch::execute_tool_guarded(
+            tool,
+            &args_val.to_string(),
+            &allowed,
+            16_384,
+            "smart",
+            &db,
+            &sid,
+            false,
+            10,
+            &guardrails,
+        )
+        .await;
+        assert!(
+            out.contains("blockiert") || out.contains("gesperrt") || out.contains("Fehler"),
+            "C-1 hard-deny failed for {label}: {out}"
+        );
+    }
+
+    // C-2a: `fs_write` with RO-workspace `path` + critical `source_path` MUST hard-block with ZERO prompt!
+    let (_, out_c2_crit) = crate::tool_dispatch::execute_tool_guarded(
+        "fs_write",
+        &json!({
+            "path": ro_dst.to_string_lossy(),
+            "source_path": r"C:\Users\alice\.ssh\id_rsa"
+        })
+        .to_string(),
+        &allowed,
+        16_384,
+        "smart",
+        &db,
+        &sid,
+        false,
+        10,
+        &guardrails,
+    )
+    .await;
+    assert!(
+        out_c2_crit.contains("gesperrt") || out_c2_crit.contains("blockiert"),
+        "C-2a critical source_path must hard-block: {out_c2_crit}"
+    );
+    assert!(
+        !ro_dst.exists(),
+        "C-2a destination file must not be created"
+    );
+
+    // H-1: Non-readonly subagent (`source = "delegation"`, WITHOUT `subagent_deny_mutating`)
+    // calling `terminal_exec` with destructive cmd or `execution_target: "live_host"` MUST hard-block with ZERO prompt!
+    let (_, out_h1_destr) = crate::tool_dispatch::execute_tool_guarded(
+        "terminal_exec",
+        r#"{"cmd":"Remove-Item -Recurse -Force ./nope"}"#,
+        &allowed,
+        16_384,
+        "smart",
+        &db,
+        &sub_sid,
+        false,
+        10,
+        &guardrails,
+    )
+    .await;
+    assert!(
+        out_h1_destr.contains("blockiert"),
+        "H-1 non-readonly subagent destructive cmd must hard-block: {out_h1_destr}"
+    );
+    let (_, out_h1_live) = crate::tool_dispatch::execute_tool_guarded(
+        "terminal_exec",
+        r#"{"cmd":"echo hi","execution_target":"live_host"}"#,
+        &allowed,
+        16_384,
+        "smart",
+        &db,
+        &sub_sid,
+        false,
+        10,
+        &guardrails,
+    )
+    .await;
+    assert!(
+        out_h1_live.contains("blockiert"),
+        "H-1 non-readonly subagent live_host must hard-block: {out_h1_live}"
+    );
+
+    // H-2: Subagent sending `/goal ...` shortcut MUST hard-block with ZERO prompt!
+    let agent_loop = crate::AgentLoop::new(Arc::clone(&db));
+    let goal_res = agent_loop.run_turn(&sub_sid, "/goal echo hi").await?;
+    assert!(
+        goal_res.response.contains("blockiert") || goal_res.response.contains("nicht zulässig"),
+        "H-2 subagent /goal must be hard-blocked: {}",
+        goal_res.response
+    );
+
+    assert_eq!(
+        captured_approvals.lock().unwrap().len(),
+        0,
+        "None of C-1 / C-2a / H-1 / H-2 hard-denies may emit an approval_pending event!"
+    );
+
+    // C-2b: `fs_write` with RO-workspace `path` + non-critical blocked `source_path` (`.env.local`)
+    // MUST emit ONE combined prompt disclosing BOTH `fs_write_override` and `fs_source_override`.
+    let (_, out_c2_ok) = crate::tool_dispatch::execute_tool_guarded(
+        "fs_write",
+        &json!({
+            "path": ro_dst.to_string_lossy(),
+            "source_path": env_src.to_string_lossy()
+        })
+        .to_string(),
+        &allowed,
+        16_384,
+        "smart",
+        &db,
+        &sid,
+        false,
+        10,
+        &guardrails,
+    )
+    .await;
+    assert!(
+        ro_dst.exists() && std::fs::read_to_string(&ro_dst)? == "APP_MODE=staging",
+        "C-2b approved RO-workspace fs_write(source_path=.env.local) must succeed: {out_c2_ok}"
+    );
+    {
+        let evs = captured_approvals.lock().unwrap();
+        assert_eq!(evs.len(), 1, "C-2b must open exactly ONE combined modal: {evs:?}");
+        let reasons_str = evs[0]["details"]["approval_reasons"].to_string();
+        assert!(
+            reasons_str.contains("fs_write_override") && reasons_str.contains("fs_source_override"),
+            "C-2b modal must disclose BOTH fs_write_override and fs_source_override: {reasons_str}"
+        );
+    }
+
+    // C-3: Disabled `terminal_exec` under `security.profile = strict` on Windows `os` backend
+    // MUST open ONE combined modal disclosing `toolset_disabled` + `strict_os_host` + `live_host: true`
+    // and write `live_host` / `executed_one_shot` to `security_audit_logs`.
+    db.set_config("security.profile", "strict")?;
+    let strict_configs = db.get_all_configs()?;
+    let strict_guardrails = hermes_tools::GuardrailConfig::from_configs(&strict_configs);
+    let allowed_no_term: std::collections::HashSet<String> =
+        ["fs_read"].into_iter().map(String::from).collect();
+    let before_c3 = captured_approvals.lock().unwrap().len();
+    let (_, out_c3) = crate::tool_dispatch::execute_tool_guarded(
+        "terminal_exec",
+        r#"{"cmd":"echo audit_c3_ok"}"#,
+        &allowed_no_term,
+        16_384,
+        "smart",
+        &db,
+        &sid,
+        false,
+        10,
+        &strict_guardrails,
+    )
+    .await;
+    assert!(
+        out_c3.contains("audit_c3_ok"),
+        "C-3 approved disabled strict-os terminal_exec must execute once: {out_c3}"
+    );
+    {
+        let evs = captured_approvals.lock().unwrap();
+        assert_eq!(evs.len(), before_c3 + 1, "C-3 must emit exactly ONE combined modal");
+        let last = &evs[before_c3];
+        let reasons_str = last["details"]["approval_reasons"].to_string();
+        assert!(
+            reasons_str.contains("toolset_disabled"),
+            "C-3 modal must disclose toolset_disabled: {reasons_str}"
+        );
+        if cfg!(windows) {
+            assert!(
+                reasons_str.contains("strict_os_host"),
+                "C-3 modal on Windows must disclose strict_os_host: {reasons_str}"
+            );
+            assert_eq!(
+                last["details"]["live_host"], true,
+                "C-3 modal on Windows must flag live_host: true"
+            );
+            let audit_rows = db.list_audit_events(50, Some("live_host"))?;
+            assert!(
+                audit_rows
+                    .iter()
+                    .any(|r| r.session_id.as_deref() == Some(sid.as_str())
+                        && r.action == "executed_one_shot"),
+                "C-3 must record live_host/executed_one_shot in security_audit_logs: {audit_rows:?}"
+            );
+        }
+    }
+
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }

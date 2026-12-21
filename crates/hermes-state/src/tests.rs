@@ -1924,4 +1924,57 @@ use hermes_types::{Message, Role, ToolCall};
         assert!(db.get_session_runtime_deltas("s-rt-1")?.is_empty());
         Ok(())
     }
+
+    #[test]
+    fn v063_fork_session_records_fork_point_and_parent_fork_msg_ids() -> Result<()> {
+        let db = StateDb::open_in_memory()?;
+        db.create_session("s-parent-fork", "chat", Some("qwen4"))?;
+        let mk = |id: &str, role: Role, text: &str| Message {
+            id: id.into(),
+            role,
+            content: Some(text.into()),
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        };
+        let r1 = db.append_message("s-parent-fork", &mk("m1", Role::User, "Hallo"))?;
+        let r2 = db.append_message("s-parent-fork", &mk("m2", Role::Assistant, "Antwort 1"))?;
+        let _r3 = db.append_message("s-parent-fork", &mk("m3", Role::User, "Spaeter"))?;
+        assert!(r2 > r1);
+
+        let (copied, _) = db.fork_session_with_options(
+            "s-parent-fork",
+            "s-child-fork",
+            Some(r2),
+            Some("Fork ab Antwort 1"),
+            None,
+        )?;
+        assert_eq!(copied, 2);
+
+        let child_summary = db
+            .get_session_summary("s-child-fork")?
+            .expect("forked summary exists");
+        assert_eq!(child_summary.parent_session_id.as_deref(), Some("s-parent-fork"));
+        assert_eq!(child_summary.parent_fork_msg_id, Some(r2));
+        assert!(
+            child_summary.fork_point_msg_id.is_some(),
+            "fork_point_msg_id must be set to last copied child message row id"
+        );
+        let child_msgs = db.get_messages_with_ids("s-child-fork")?;
+        assert_eq!(child_msgs.len(), 2);
+        assert_eq!(child_summary.fork_point_msg_id, Some(child_msgs[1].0));
+
+        // list_sessions must expose the same columns
+        let all = db.list_sessions()?;
+        let listed = all
+            .iter()
+            .find(|s| s.id == "s-child-fork")
+            .expect("child fork listed");
+        assert_eq!(listed.parent_fork_msg_id, Some(r2));
+        assert_eq!(listed.fork_point_msg_id, child_summary.fork_point_msg_id);
+        Ok(())
+    }
 }

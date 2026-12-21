@@ -575,6 +575,10 @@
                 placeholder.streaming = false;
                 placeholder.providerWait = null;
                 placeholder.timestamp = data.timestamp || placeholder.timestamp || new Date().toISOString();
+                const completedRowId = Number(data.assistant_message_id || data.message_id || 0);
+                if (Number.isFinite(completedRowId) && completedRowId > 0) {
+                    placeholder.rowId = completedRowId;
+                }
                 const pt = Number(data.prompt_tokens || 0);
                 const ct = Number(data.completion_tokens || 0);
                 const tt = Number(data.total_tokens || (pt + ct));
@@ -772,6 +776,25 @@
                         duration_secs: Number(m.duration_secs || 0),
                         model: modelVal || (turn.turnUsage && turn.turnUsage.model) || null,
                     };
+                }
+            } else if (m.role === 'system') {
+                const rawSys = typeof m.content === 'string' ? m.content.trim() : '';
+                const markers = [
+                    '[CONTEXT-COMPACTION]',
+                    '[CONTEXT-CHECKPOINT / FAZIT]',
+                    '[MICRO-COMPACTION]',
+                ];
+                const hitMarker = markers.find((mk) => rawSys.startsWith(mk));
+                if (hitMarker) {
+                    flushTurn();
+                    const cleanBody = rawSys.slice(hitMarker.length).trim();
+                    out.push({
+                        role: 'compaction',
+                        marker: hitMarker,
+                        text: cleanBody,
+                        rowId: m.row_id || null,
+                        timestamp: m.timestamp || null,
+                    });
                 }
             } else if (m.role === 'tool') {
                 const turn = ensureTurn(null, m.timestamp);

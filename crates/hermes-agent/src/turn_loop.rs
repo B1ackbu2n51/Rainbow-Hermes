@@ -623,7 +623,7 @@ impl SessionRuntimeStateSnapshot {
                     let meta = format_lease_meta(cur);
                     let desc = if cur.lease_active && cur.lease_scope == "full_host" {
                         let shell_notice = if cfg!(windows) {
-                            " WICHTIG: `terminal_exec` läuft jetzt direkt auf dem Windows-Host in Windows PowerShell 5.1 (KEIN Linux-bash, kein `2>/dev/null` oder `grep`/`head`; nutze `2>$null`, `Select-Object -First` und mische kein `Write-Host` mit unpiped `Select-Object`!)."
+                            " WICHTIG: `terminal_exec` läuft jetzt direkt auf dem Windows-Host in Windows PowerShell 5.1 (KEIN Linux-bash, kein `&&`/`||`, kein `2>/dev/null` oder `grep`/`head`; Variablen sind case-insensitive, vor `?` in Strings immer `${var}?t=...` nutzen und kein `Write-Host` mit unpiped `Select-Object` mischen!)."
                         } else {
                             ""
                         };
@@ -636,7 +636,7 @@ impl SessionRuntimeStateSnapshot {
                         )
                     } else if cur.allow_live_requests {
                         if old.lease_active {
-                            "ACHTUNG: Zeitlich begrenzter Live-Lease ist ABGELAUFEN! Es ist nur noch die blockierende 1-Shot-Einzelbestätigung aktiv — nutze für Dateizugriffe bevorzugt `fs_read`/`fs_list`/`search_files` ohne Shell!".to_string()
+                            "ACHTUNG: Zeitlich begrenzter Live-Lease ist ABGELAUFEN! Projekt-/Arbeitsverzeichnisse sind wieder SCHREIBGESCHÜTZT (RO) — `fs_write`/`patch` auf Projektordner werden ohne neuen Lease sofort blockiert! Schreibe Entwürfe nach `/sandbox` oder bitte den Nutzer vorab kurz um einen neuen Ordner-/Live-Lease (Lesen via `fs_read`/`fs_list`/`search_files` bleibt erlaubt; 1-Shot gilt nur für einzelne Host-Shell-Befehle mit `execution_target=\"live_host\"`).".to_string()
                         } else {
                             "Live-PC-Anfragen je Befehl AKTIV (1-Shot) — Einzelbefehle auf dem Live-PC dürfen per Bestätigung angefragt werden.".to_string()
                         }
@@ -1247,12 +1247,40 @@ impl AgentLoop {
                 .get("security.parent_external_protocol")
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
 
+        let root_sid_turn = crate::delegation::resolve_root_session(session_id);
+        let is_external_or_ancestor = is_external_session
+            || is_external_protocol_or_platform_session(&root_sid_turn);
+        let is_subagent_turn = session_id.starts_with("subagent_")
+            || root_sid_turn != session_id
+            || crate::delegation::get_child_session_overrides(session_id).is_some()
+            || configs.get("security.subagent_deny_mutating").is_some_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1")
+            })
+            || configs
+                .get("_subagent.readonly")
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"))
+            || self
+                .db
+                .get_session_meta(session_id)
+                .is_some_and(|m| m.source.eq_ignore_ascii_case("delegation"));
+        let has_approval_ui_hook = (!cfg!(test)
+            || configs.contains_key("security.approval_mode")
+            || configs.contains_key("permissions.approval_mode"))
+            && crate::turn_runtime::clarify_lock(&crate::turn_runtime::AGENT_EVENT_HOOK).is_some();
+
         // 2b. Direkte CLI-Ausführung unterstützen ("exec: ...") — strikt über execute_tool_guarded,
-        // aber niemals in externen Protokoll-/Plattform-Sessions oder ohne erlaubtes `terminal_exec`.
+        // aber niemals in externen Protokoll-/Plattform-Sessions. Ist `terminal_exec` im Toolset deaktiviert,
+        // darf bei aktiver Desktop-UI (nur Hauptchat, keine Subagenten) per manueller 1-Shot-Ausnahmefreigabe
+        // beim Nutzer angefragt werden (Audit H-2).
         if effective_prompt.starts_with("exec:") {
             let cmd = effective_prompt.trim_start_matches("exec:").trim();
-            if is_external_session || !allowed_tools.contains("terminal_exec") {
-                let response_text = if is_external_session {
+            let allow_override_shortcut = !is_external_or_ancestor
+                && !is_subagent_turn
+                && has_approval_ui_hook
+                && crate::tool_dispatch::is_manual_override_enabled(&configs);
+            let mut exec_allowed_tools = allowed_tools.clone();
+            if is_external_or_ancestor || (!allowed_tools.contains("terminal_exec") && !allow_override_shortcut) {
+                let response_text = if is_external_or_ancestor {
                     "Befehl blockiert: Der direkte 'exec:'-Shortcut ist in externen Protokoll-/Plattform-Sessions deaktiviert.".to_string()
                 } else {
                     "Befehl blockiert: Tool 'terminal_exec' ist im aktiven Toolset deaktiviert.".to_string()
@@ -1282,7 +1310,7 @@ impl AgentLoop {
                     attachments: None,
                     timestamp: chrono::Utc::now(),
                 };
-                self.db.append_message(session_id, &assistant_msg)?;
+                let assistant_row_id = self.db.append_message(session_id, &assistant_msg)?;
                 return Ok(TurnOutput {
                     response: response_text,
                     reasoning: Some("Direkter exec:-Shortcut durch Sicherheitsgrenze abgelehnt".to_string()),
@@ -1294,13 +1322,18 @@ impl AgentLoop {
                     api_calls: 0,
                     tps: None,
                     duration_secs: None,
+                    assistant_message_id: Some(assistant_row_id),
                 });
+            }
+            if !allowed_tools.contains("terminal_exec") && allow_override_shortcut {
+                // `execute_tool_guarded` übernimmt die Zero-Trust-Prüfung + rote 1-Shot-Ausnahmefreigabe!
+                exec_allowed_tools.remove("terminal_exec");
             }
             let args_json = json!({ "cmd": cmd }).to_string();
             let (input_summary, guarded_output) = execute_tool_guarded(
                 "terminal_exec",
                 &args_json,
-                &allowed_tools,
+                &exec_allowed_tools,
                 max_bytes,
                 &approval_mode,
                 &self.db.current(),
@@ -1334,7 +1367,7 @@ impl AgentLoop {
                 attachments: None,
                 timestamp: chrono::Utc::now(),
             };
-            self.db.append_message(session_id, &assistant_msg)?;
+            let assistant_row_id = self.db.append_message(session_id, &assistant_msg)?;
 
             return Ok(TurnOutput {
                 response: response_text,
@@ -1351,15 +1384,22 @@ impl AgentLoop {
                 api_calls: 0,
                 tps: None,
                 duration_secs: None,
+                assistant_message_id: Some(assistant_row_id),
             });
         }
 
-        // 2c. /goal <objective> — legt ein autonomes Langzeitziel für diese Session an (nur wenn `goal_manage` erlaubt ist)
+        // 2c. /goal <objective> — legt ein autonomes Langzeitziel für diese Session an (niemals aus
+        // Subagenten oder externen Protokoll-/Plattform-Sessions; Audit H-2). Ist `goal_manage` deaktiviert,
+        // darf bei aktiver Desktop-UI per 1-Shot-Ausnahmefreigabe beim Nutzer angefragt werden.
         if let Some(goal_obj) = effective_prompt.strip_prefix("/goal ").map(str::trim)
             && !goal_obj.is_empty()
         {
-            if !allowed_tools.contains("goal_manage") {
-                let response_text = "Aktion blockiert: '/goal' ist deaktiviert, da das Tool 'goal_manage' im aktiven Toolset nicht erlaubt ist.".to_string();
+            if is_external_or_ancestor || is_subagent_turn {
+                let response_text = if is_external_or_ancestor {
+                    "Aktion blockiert: '/goal' ist in externen Protokoll-/Plattform-Sessions deaktiviert.".to_string()
+                } else {
+                    "Aktion blockiert: '/goal' ist in Subagent-Sessions nicht erlaubt.".to_string()
+                };
                 if let Err(e) = self.db.current().record_audit_event(
                     Some(session_id),
                     "guardrail",
@@ -1385,10 +1425,10 @@ impl AgentLoop {
                     attachments: None,
                     timestamp: chrono::Utc::now(),
                 };
-                self.db.append_message(session_id, &assistant_msg)?;
+                let assistant_row_id = self.db.append_message(session_id, &assistant_msg)?;
                 return Ok(TurnOutput {
                     response: response_text,
-                    reasoning: Some("'/goal' abgelehnt: goal_manage nicht erlaubt".to_string()),
+                    reasoning: Some("'/goal' durch Subagent-/Grenzgard abgelehnt".to_string()),
                     tool_calls: Vec::new(),
                     aborted: false,
                     prompt_tokens: 0,
@@ -1397,7 +1437,80 @@ impl AgentLoop {
                     api_calls: 0,
                     tps: None,
                     duration_secs: None,
+                    assistant_message_id: Some(assistant_row_id),
                 });
+            }
+            if !allowed_tools.contains("goal_manage") {
+                let allow_goal_override =
+                    has_approval_ui_hook && crate::tool_dispatch::is_manual_override_enabled(&configs);
+                let approved_once = if allow_goal_override {
+                    let goal_args = json!({ "objective": goal_obj });
+                    let reason_text = "Tool 'goal_manage' ist im aktiven Toolset deaktiviert — '/goal' einmalig manuell freigeben?";
+                    crate::tool_dispatch::request_guardrail_override_one_shot_approval(
+                        &self.db.current(),
+                        session_id,
+                        "goal_manage",
+                        &format!("/goal {}", goal_obj.chars().take(160).collect::<String>()),
+                        &goal_args,
+                        "toolset_disabled",
+                        "Deaktiviertes Tool (Toolset-Toggle)",
+                        reason_text,
+                        &[format!("Nicht standardmäßig erlaubt (Deaktiviertes Tool): {reason_text}")],
+                        false,
+                        None,
+                        approval_timeout_secs,
+                    )
+                    .await
+                    .is_ok()
+                } else {
+                    false
+                };
+                if !approved_once {
+                    let response_text = if allow_goal_override {
+                        "Aktion abgelehnt: '/goal' wurde vom Nutzer nicht freigegeben (Tool 'goal_manage' ist deaktiviert).".to_string()
+                    } else {
+                        "Aktion blockiert: '/goal' ist deaktiviert, da das Tool 'goal_manage' im aktiven Toolset nicht erlaubt ist.".to_string()
+                    };
+                    if let Err(e) = self.db.current().record_audit_event(
+                        Some(session_id),
+                        "guardrail",
+                        "blocked",
+                        Some("goal_manage"),
+                        Some("mutating"),
+                        &response_text,
+                    ) {
+                        hermes_state::runtime_log::append_log(
+                            "WARN",
+                            "audit_log",
+                            &format!("record_audit_event (goal-block, session={session_id}) fehlgeschlagen: {e}"),
+                        );
+                    }
+                    let assistant_msg = Message {
+                        reasoning: None,
+                        id: uuid::Uuid::new_v4().to_string(),
+                        role: Role::Assistant,
+                        content: Some(response_text.clone()),
+                        tool_calls: None,
+                        tool_call_id: None,
+                        name: None,
+                        attachments: None,
+                        timestamp: chrono::Utc::now(),
+                    };
+                    let assistant_row_id = self.db.append_message(session_id, &assistant_msg)?;
+                    return Ok(TurnOutput {
+                        response: response_text,
+                        reasoning: Some("'/goal' abgelehnt: goal_manage nicht erlaubt".to_string()),
+                        tool_calls: Vec::new(),
+                        aborted: false,
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        last_prompt_tokens: 0,
+                        api_calls: 0,
+                        tps: None,
+                        duration_secs: None,
+                        assistant_message_id: Some(assistant_row_id),
+                    });
+                }
             }
             let title: String = goal_obj.chars().take(60).collect();
             let goal = self.db.current().create_goal(&hermes_state::CreateGoalInput {
@@ -1424,7 +1537,7 @@ impl AgentLoop {
                 attachments: None,
                 timestamp: chrono::Utc::now(),
             };
-            self.db.append_message(session_id, &assistant_msg)?;
+            let assistant_row_id = self.db.append_message(session_id, &assistant_msg)?;
             return Ok(TurnOutput {
                 response: response_text,
                 reasoning: Some("Autonomes Ziel über /goal registriert".to_string()),
@@ -1436,6 +1549,7 @@ impl AgentLoop {
                 api_calls: 0,
                 tps: None,
                 duration_secs: None,
+                assistant_message_id: Some(assistant_row_id),
             });
         }
 
@@ -1608,8 +1722,17 @@ impl AgentLoop {
             sid_hash ^= *b as u64;
             sid_hash = sid_hash.wrapping_mul(0x0100_0000_01b3);
         }
+        let is_subagent_turn = configs
+            .get("_subagent.active")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
         let kv_cache_slot = if kv_affinity_enabled && kv_slots > 1 {
-            Some((sid_hash % (kv_slots as u64)) as u32)
+            if is_subagent_turn {
+                // v0.6.3 (P0-8/P1-10): Subagenten nutzen den dedizierten Neben-Slot (`kv_slots - 1`),
+                // damit sie den Hauptchat-KV-Cache auf Slot 0 nicht verdrängen.
+                Some(kv_slots - 1)
+            } else {
+                Some((sid_hash % ((kv_slots - 1) as u64)) as u32)
+            }
         } else {
             configs
                 .get("agent.kv_cache_slot")
@@ -2123,40 +2246,21 @@ impl AgentLoop {
                                 &summary_text,
                                 comp_cfg.summary_max_chars,
                             );
-                            // Persist: bestehende Summary an Ort und Stelle aktualisieren, sonst neu anhängen
-                            if let Some(si) = plan.summary_index {
-                                let rowid = history_ids[si].0;
-                                let _ = self.db.update_message_content(
-                                    rowid,
-                                    &format!("{}{}", compression::COMPACTION_MARKER, summary_text),
-                                );
-                            } else {
-                                let sys_msg = Message {
-                                    reasoning: None,
-                                    id: uuid::Uuid::new_v4().to_string(),
-                                    role: Role::System,
-                                    content: Some(format!(
-                                        "{}{}",
-                                        compression::COMPACTION_MARKER,
-                                        summary_text
-                                    )),
-                                    tool_calls: None,
-                                    tool_call_id: None,
-                                    name: None,
-                                    attachments: None,
-                                    timestamp: chrono::Utc::now(),
-                                };
-                                let _ = self.db.append_message(session_id, &sys_msg);
-                            }
-                            // Mittelteil weich deaktivieren (bleibt in DB + FTS-Index, nicht mehr aktive History)
+                            // Persist: Summary atomar an ihrer korrekten chronologischen Stelle zwischen Head und Tail
+                            // speichern (bewahrt FTS5-Volltextsuche für alle komprimierten Originalnachrichten).
                             let middle_ids: Vec<i64> = (plan.head_end..plan.tail_start)
                                 .filter(|&i| Some(i) != plan.summary_index)
                                 .map(|i| history_ids[i].0)
                                 .collect();
-                            let deactivated = self
+                            let (deactivated, _) = self
                                 .db
-                                .deactivate_messages(session_id, &middle_ids)
-                                .unwrap_or(0);
+                                .persist_compaction_summary(
+                                    session_id,
+                                    plan.summary_index.map(|si| history_ids[si].0),
+                                    &middle_ids,
+                                    &format!("{}{}", compression::COMPACTION_MARKER, summary_text),
+                                )
+                                .unwrap_or((0, 0));
 
                             let configured_max_active_cap = configs
                                 .get("compression.max_active_tokens")
@@ -2786,14 +2890,20 @@ impl AgentLoop {
                             peer_body
                         );
                         (wrapped_peer.clone(), wrapped_peer)
+                    } else if safe_text.trim().is_empty() && att_count > 0 {
+                        // v0.6.3 (P1-12): Bild-Live-Steer ohne Text darf kein „Bitte beschreibe...“ erfinden,
+                        // sondern bleibt im laufenden Aufgabenkontext auf Deutsch.
+                        let steer_img_note = "[Zwischen-Anhang vom Nutzer im laufenden Turn — bitte direkt für die aktuelle Aufgabe berücksichtigen und auf Deutsch fortfahren.]".to_string();
+                        (steer_img_note.clone(), steer_img_note)
                     } else {
                         // KV-Cache-Stabilität + saubere Chat-History: menschliche Live-Steer-Nachricht
                         // geht als `safe_text` byte-identisch in `api_messages` und SQLite (kein Wrapper-Drift).
                         (safe_text.clone(), safe_text)
                     };
+                    let steer_msg_id = uuid::Uuid::new_v4().to_string();
                     let api_msg = Message {
                         reasoning: None,
-                        id: uuid::Uuid::new_v4().to_string(),
+                        id: steer_msg_id.clone(),
                         role: Role::User,
                         content: Some(api_text),
                         tool_calls: None,
@@ -2806,7 +2916,7 @@ impl AgentLoop {
 
                     let persist_msg = Message {
                         reasoning: None,
-                        id: uuid::Uuid::new_v4().to_string(),
+                        id: steer_msg_id,
                         role: Role::User,
                         content: Some(persist_text),
                         tool_calls: None,
@@ -2831,6 +2941,12 @@ impl AgentLoop {
             };
 
         let mut prev_step_tool_row_id: Option<i64> = None;
+        let mut length_cutoff_recoveries: u8 = 0;
+        let step_max_tokens_cap: u32 = configs
+            .get("agent.step_max_tokens")
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|v| *v >= 1024)
+            .unwrap_or(24_576);
         for step in 0..=max_steps {
             last_step_reasoning.clear();
             // Kooperative Pause (z. B. delegation.pause) + Stop-Anfrage + Out-of-Band-Steering/Inbox
@@ -2858,6 +2974,38 @@ impl AgentLoop {
             let effective_in_turn_threshold = comp_cfg
                 .threshold_tokens()
                 .max(sys_prompt_tokens.saturating_add(4_096));
+            // v0.6.3 (P0-5): Bei sehr langen Tool-Schleifen (>75 % Kontextfüllstand ab Schritt 8)
+            // alte `reasoning_content`-Echos vor den letzten 6 Assistant-Schritten ausdünnen,
+            // damit 50–100 alte <think>-Monologe nicht das halbe Kontextfenster fressen.
+            if step >= 8 && include_reasoning_echo {
+                let high_water = (comp_cfg.context_length * 3) / 4;
+                if last_prompt_tokens > high_water
+                    || compression::estimate_api_messages_tokens(&api_messages) > high_water
+                {
+                    let reasoning_indices: Vec<usize> = api_messages
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, m)| {
+                            if m.get("role").and_then(Value::as_str) == Some("assistant")
+                                && m.get("reasoning_content")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|s| !s.is_empty())
+                            {
+                                Some(idx)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    if reasoning_indices.len() > 6 {
+                        for &idx in &reasoning_indices[..reasoning_indices.len() - 6] {
+                            if let Some(obj) = api_messages[idx].as_object_mut() {
+                                obj.remove("reasoning_content");
+                            }
+                        }
+                    }
+                }
+            }
             if step > 0
                 && !is_final_summary_step
                 && comp_cfg.enabled
@@ -2872,18 +3020,57 @@ impl AgentLoop {
                         Some(last_prompt_tokens as usize),
                     )
             {
-                // v0.6.2: Aktuelle Turn-User-Nachricht (inkl. [AUTO-SKILL-PRELOAD] / großer Anhänge)
-                // darf während In-Turn-Compaction NIEMALS wegkomprimiert werden!
-                let current_user_idx = api_messages
-                    .iter()
-                    .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user"));
-                let tail_start = match current_user_idx {
-                    Some(u_idx) => raw_tail_start.min(u_idx),
-                    None => raw_tail_start,
+                // v0.6.3 (P0-5): Aktuelle echte Turn-User-Nachricht im HEAD schützen (`eff_head_end = u_idx + 1`),
+                // NICHT `tail_start` auf `u_idx` herunterklemmen — sonst können lange ReAct-Tool-Schleifen
+                // (alle Schritte > u_idx) während eines einzelnen Turns niemals komprimiert werden!
+                let current_user_idx = api_messages.iter().rposition(|m| {
+                    if m.get("role").and_then(Value::as_str) != Some("user") {
+                        return false;
+                    }
+                    let txt = m.get("content").and_then(Value::as_str).unwrap_or("").trim();
+                    !txt.starts_with(compression::COMPACTION_MARKER)
+                        && !txt.starts_with(compression::FAZIT_CHECKPOINT_MARKER)
+                        && !txt.starts_with("[SYSTEM:")
+                        && !txt.starts_with("[BERECHTIGUNGS-FEEDBACK")
+                });
+                let mut eff_head_end = match current_user_idx {
+                    Some(u_idx) if u_idx >= head_end => (u_idx + 1).min(api_messages.len()),
+                    _ => head_end,
                 };
-                if tail_start > head_end + 2 {
-                    let turns_text = if tail_start < raw_tail_start {
-                        api_messages[head_end..tail_start]
+                while eff_head_end < api_messages.len()
+                    && api_messages[eff_head_end].get("role").and_then(Value::as_str) == Some("tool")
+                {
+                    eff_head_end += 1;
+                }
+                let mut tail_start = raw_tail_start.min(api_messages.len());
+                while tail_start < api_messages.len()
+                    && api_messages[tail_start].get("role").and_then(Value::as_str) == Some("tool")
+                {
+                    tail_start += 1;
+                }
+                // LOW-2: Falls ein später Live-Steer (`u_idx`) nach vielen ReAct-Schritten kam und
+                // `eff_head_end = u_idx + 1` kaum noch Spielraum vor `tail_start` lässt, komprimieren wir
+                // stattdessen den älteren Block `head_end..u_idx` (der Live-Steer bleibt im Tail geschützt).
+                if tail_start <= eff_head_end + 2
+                    && let Some(u_idx) = current_user_idx
+                    && u_idx > head_end + 2
+                {
+                    eff_head_end = head_end;
+                    tail_start = u_idx;
+                    while eff_head_end < tail_start
+                        && api_messages[eff_head_end].get("role").and_then(Value::as_str) == Some("tool")
+                    {
+                        eff_head_end += 1;
+                    }
+                    while tail_start < api_messages.len()
+                        && api_messages[tail_start].get("role").and_then(Value::as_str) == Some("tool")
+                    {
+                        tail_start += 1;
+                    }
+                }
+                if tail_start > eff_head_end + 2 {
+                    let turns_text = if eff_head_end != head_end || tail_start != raw_tail_start {
+                        api_messages[eff_head_end..tail_start]
                             .iter()
                             .filter_map(|m| {
                                 let role = m.get("role").and_then(Value::as_str)?;
@@ -2954,7 +3141,7 @@ impl AgentLoop {
                         aborted = true;
                         break;
                     }
-                    let summarized_count = tail_start.saturating_sub(head_end);
+                    let summarized_count = tail_start.saturating_sub(eff_head_end);
                     let summary_block = match summary_opt {
                         Some(s) => format!(
                             "{}{}",
@@ -2969,8 +3156,8 @@ impl AgentLoop {
                         ),
                     };
                     let mut compacted =
-                        Vec::with_capacity(head_end + 1 + (api_messages.len() - tail_start));
-                    compacted.extend_from_slice(&api_messages[..head_end]);
+                        Vec::with_capacity(eff_head_end + 1 + (api_messages.len() - tail_start));
+                    compacted.extend_from_slice(&api_messages[..eff_head_end]);
                     compacted.push(json!({ "role": "user", "content": summary_block }));
                     compacted.extend_from_slice(&api_messages[tail_start..]);
                     let before_tok = compression::estimate_api_messages_tokens(&api_messages);
@@ -3058,6 +3245,13 @@ impl AgentLoop {
                     let mut vision_retried_for_cand = false;
                     let mut overflow_retried_for_cand: u8 = 0;
                     let mut step_inf_options = inf_options.clone();
+                    if tools_to_pass.is_some()
+                        && !is_final_summary_step
+                        && let Some(cur_mt) = step_inf_options.max_tokens
+                        && cur_mt > step_max_tokens_cap
+                    {
+                        step_inf_options.max_tokens = Some(step_max_tokens_cap);
+                    }
                     let mut cand_terminal_err = false;
                     let mut cand_succeeded = false;
                     loop {
@@ -4677,12 +4871,33 @@ impl AgentLoop {
                                         }));
                                         blocked_terminal_permission = None;
                                         loop_guard.reset_window();
+                                        let fb_text = format!(
+                                            "[BERECHTIGUNGS-FEEDBACK: Der Nutzer hat Stufe 1 (Arbeitsverzeichnisse-Lease, {lease_mins} Min., nur dieser Chat) gestartet. Deine konfigurierten Projekt-/Arbeitsverzeichnisse sind jetzt RW; der Rest des PCs bleibt isoliert. Wiederhole den benötigten Schreibschritt jetzt sauber.]"
+                                        );
                                         api_messages.push(json!({
                                             "role": "user",
-                                            "content": format!(
-                                                "[BERECHTIGUNGS-FEEDBACK: Der Nutzer hat Stufe 1 (Arbeitsverzeichnisse-Lease, {lease_mins} Min., nur dieser Chat) gestartet. Deine konfigurierten Projekt-/Arbeitsverzeichnisse sind jetzt RW; der Rest des PCs bleibt isoliert. Wiederhole den benötigten Schreibschritt jetzt sauber.]"
-                                            )
+                                            "content": fb_text.clone()
                                         }));
+                                        let fb_msg = Message {
+                                            reasoning: None,
+                                            id: uuid::Uuid::new_v4().to_string(),
+                                            role: Role::User,
+                                            content: Some(fb_text),
+                                            tool_calls: None,
+                                            tool_call_id: None,
+                                            name: None,
+                                            attachments: None,
+                                            timestamp: chrono::Utc::now(),
+                                        };
+                                        let _ = db_cur.append_message(session_id, &fb_msg);
+                                        let new_snap = SessionRuntimeStateSnapshot::from_runtime(
+                                            &configs,
+                                            session_cwd_override.as_deref(),
+                                            &st,
+                                        );
+                                        if let Ok(snap_json) = serde_json::to_string(&new_snap) {
+                                            let _ = db_cur.set_session_last_runtime_state(session_id, &snap_json);
+                                        }
                                     } else if outcome == "submitted"
                                         && can_offer_sandbox_fallback
                                         && picked == use_sandbox_opt
@@ -4766,12 +4981,38 @@ impl AgentLoop {
                                         }));
                                         blocked_terminal_permission = None;
                                         loop_guard.reset_window();
+                                        let shell_notice = if cfg!(windows) {
+                                            " WICHTIG: `terminal_exec` läuft ab sofort direkt auf dem Windows-Host in Windows PowerShell 5.1 (KEIN Linux-bash, kein `/workspace`, kein `&&`/`||`, kein `grep`/`head`/`2>/dev/null`; nutze `2>$null`, `Select-Object -First` und `${var}?t=...`)."
+                                        } else {
+                                            ""
+                                        };
+                                        let fb_text = format!(
+                                            "[BERECHTIGUNGS-FEEDBACK: Der Nutzer hat direkt Stufe 2 (Vollen Live-PC-Lease, {lease_mins} Min., nur dieser Chat) gestartet. Wiederhole den benötigten Schritt jetzt direkt sauber mit `{blocked_tool}` — blocked_paths, Destruktiv-Schutz und Audit-Log bleiben aktiv.{shell_notice}]"
+                                        );
                                         api_messages.push(json!({
                                             "role": "user",
-                                            "content": format!(
-                                                "[BERECHTIGUNGS-FEEDBACK: Der Nutzer hat direkt Stufe 2 (Vollen Live-PC-Lease, {lease_mins} Min., nur dieser Chat) gestartet. Wiederhole den benötigten Schritt jetzt direkt sauber mit `{blocked_tool}` — blocked_paths, Destruktiv-Schutz und Audit-Log bleiben aktiv.]"
-                                            )
+                                            "content": fb_text.clone()
                                         }));
+                                        let fb_msg = Message {
+                                            reasoning: None,
+                                            id: uuid::Uuid::new_v4().to_string(),
+                                            role: Role::User,
+                                            content: Some(fb_text),
+                                            tool_calls: None,
+                                            tool_call_id: None,
+                                            name: None,
+                                            attachments: None,
+                                            timestamp: chrono::Utc::now(),
+                                        };
+                                        let _ = db_cur.append_message(session_id, &fb_msg);
+                                        let new_snap = SessionRuntimeStateSnapshot::from_runtime(
+                                            &configs,
+                                            session_cwd_override.as_deref(),
+                                            &st,
+                                        );
+                                        if let Ok(snap_json) = serde_json::to_string(&new_snap) {
+                                            let _ = db_cur.set_session_last_runtime_state(session_id, &snap_json);
+                                        }
                                     } else if outcome == "submitted" && picked == ask_grant_opt {
                                         force_summary_next_step = true;
                                         api_messages.push(json!({
@@ -4980,6 +5221,32 @@ impl AgentLoop {
 
                             prev_step_tool_row_id = last_step_tool_row_id;
                             // Nächster Schritt im ReAct Loop
+                            continue;
+                        }
+
+                        // v0.6.3 (P0-6): Unclosed `<think>` / `finish_reason == "length"` ohne Toolcall & ohne
+                        // sichtbaren Antworttext sauber per Einmal-Nudge fortsetzen statt rohen `fs_read`-Dump auszugeben.
+                        let finish_reason_len = c
+                            .get("finish_reason")
+                            .and_then(Value::as_str)
+                            .is_some_and(|fr| fr.eq_ignore_ascii_case("length"));
+                        let unclosed_think_cutoff = content.contains("<think>")
+                            && !content.contains("</think>");
+                        let visible_candidate = text_plain
+                            .as_deref()
+                            .unwrap_or(&cleaned_content)
+                            .trim();
+                        if !is_final_summary_step
+                            && visible_candidate.is_empty()
+                            && !last_step_reasoning.is_empty()
+                            && (finish_reason_len || unclosed_think_cutoff)
+                            && length_cutoff_recoveries < 2
+                        {
+                            length_cutoff_recoveries = length_cutoff_recoveries.saturating_add(1);
+                            api_messages.push(json!({
+                                "role": "user",
+                                "content": "[SYSTEM: Dein Denkprozess hat das Tokenlimit für diesen Einzelschritt erreicht, bevor ein Tool-Aufruf oder Text ausgegeben wurde. Plane NICHT erneut von vorn, sondern führe JETZT direkt den nächsten konkreten Tool-Aufruf oder deine Antwort aus.]"
+                            }));
                             continue;
                         }
 
@@ -5213,6 +5480,7 @@ impl AgentLoop {
             api_calls,
             tps,
             duration_secs: Some((elapsed * 100.0).round() / 100.0),
+            assistant_message_id: Some(assistant_row_id),
         })
     }
 }

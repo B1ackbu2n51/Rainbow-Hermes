@@ -820,16 +820,25 @@
         const argObj = parsedArgs || {};
         const delId = (m && m.delId) || delObj.delegation_id || delObj.id || argObj.id || argObj.delegation_id || '';
         const childSid = (m && m.childSid) || delObj.child_session_id || delObj.child_session || '';
-        const rawStatus = (m && m.status) || delObj.status || (done ? 'started' : 'running');
+        const rawOutStr = (done && tc && tc.output !== null && tc.output !== undefined) ? String(tc.output).trim() : '';
+        const looksLikePlainError = done && !parsed && /^(?:Fehler\b|Delegation(?:s-|\b.*(?:abgelehnt|blockiert|fehlgeschlagen|gescheitert))|Subagent\b.*(?:abgelehnt|blockiert|fehlgeschlagen)|Befehl blockiert|Unbekannte delegate_task)/i.test(rawOutStr);
+        const isJsonError = Boolean(parsed && (parsed.ok === false || parsed.status === 'failed' || (parsed.error && !parsed.delegation_id && !parsed.child_session_id)));
+        const rawStatus = (m && m.status)
+            || (isJsonError ? 'failed' : '')
+            || (looksLikePlainError ? 'failed' : '')
+            || delObj.status
+            || (done ? 'started' : 'running');
         const statusLabel = rawStatus === 'completed'
             ? '✅ Abgeschlossen'
-            : rawStatus === 'stopped'
-              ? '⏹ Gestoppt'
-              : rawStatus === 'failed' || rawStatus === 'timed_out'
-                ? '⚠️ Fehlgeschlagen'
-                : rawStatus === 'started'
-                  ? '🤖 Gestartet (Asynchron)'
-                  : '⏳ Läuft…';
+            : rawStatus === 'queued'
+              ? '🕒 In Warteschlange'
+              : rawStatus === 'stopped'
+                ? '⏹ Gestoppt'
+                : rawStatus === 'failed' || rawStatus === 'timed_out'
+                  ? '⚠️ Abgelehnt / Fehlgeschlagen'
+                  : rawStatus === 'started'
+                    ? '🤖 Gestartet (Asynchron)'
+                    : '⏳ Läuft…';
         const statusCls = rawStatus === 'completed'
             ? 'is-done'
             : (rawStatus === 'failed' || rawStatus === 'timed_out' || rawStatus === 'stopped')
@@ -883,7 +892,10 @@
                 fallbackOutput = String(tc.output || '');
             }
         }
-        const summaryText = resultText || descFromArgs || fallbackOutput || (rawAction === 'wait' ? 'Warte auf Ergebnis des Subagenten…' : 'Subagent arbeitet…');
+        const isErrStatus = rawStatus === 'failed' || rawStatus === 'timed_out' || rawStatus === 'stopped';
+        const summaryText = isErrStatus
+            ? (resultText || fallbackOutput || descFromArgs || 'Subagent fehlgeschlagen.')
+            : (resultText || descFromArgs || fallbackOutput || (rawAction === 'wait' ? 'Warte auf Ergebnis des Subagenten…' : 'Subagent arbeitet…'));
         const contextBlock = (descFromArgs && resultText && descFromArgs !== resultText)
             ? `<div class="delegate-tool-context">${esc(String(descFromArgs).slice(0, 400))}</div>`
             : '';

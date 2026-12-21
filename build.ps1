@@ -8,13 +8,15 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$extraPathDirs = @(
+$frontPathDirs = @(
     (Join-Path $env:USERPROFILE ".cargo\bin"),
-    "C:\msys64\mingw64\bin",
-    "C:\msys64\usr\bin"
+    "C:\msys64\mingw64\bin"
 ) | Where-Object { $_ -and (Test-Path $_) }
-if ($extraPathDirs.Count -gt 0) {
-    $env:PATH = ($extraPathDirs -join ";") + ";" + $env:PATH
+if ($frontPathDirs.Count -gt 0) {
+    $env:PATH = ($frontPathDirs -join ";") + ";" + $env:PATH
+}
+if (Test-Path "C:\msys64\usr\bin") {
+    $env:PATH = $env:PATH + ";C:\msys64\usr\bin"
 }
 
 $projectRoot = $PSScriptRoot

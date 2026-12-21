@@ -100,7 +100,21 @@ pub fn image_key(image_url: &str) -> String {
     format!("file:{normalized}")
 }
 
-/// Per-session native-embed budget (upstream `repeat_refusal` / `record_embed` /
+/// Content-aware image key for local files (`P0-8`): appends a short SHA-256 content prefix so
+/// overwriting a rendered screenshot on the same filename (`shot.png`) is allowed while repeated
+/// analysis of the exact same unchanged pixels remains capped.
+pub fn image_key_for_bytes(image_url: &str, bytes: &[u8]) -> String {
+    let base = image_key(image_url);
+    if base.starts_with("data:") {
+        return base;
+    }
+    let mut h = Sha256::new();
+    h.update(bytes);
+    let hex = format!("{:x}", h.finalize());
+    format!("sha256:{}", &hex[..32])
+}
+
+/// Per-session vision repeat budget (upstream `repeat_refusal` / `record_embed` /
 /// `release_embed`). Check-and-count is one lock section so a parallel tool batch on the
 /// same image cannot all pass.
 #[derive(Debug, Default)]
@@ -113,13 +127,28 @@ impl VisionHistoryBudget {
         Self::default()
     }
 
-    /// Reserve one native embed of `image_url` for the session; returns a German refusal
+    /// Reserve one embed/analysis of `image_url` for the session; returns a German refusal
     /// message when the per-session cap is already spent, else None. `cap == 0` = unlimited.
     pub fn repeat_refusal(&self, session_id: &str, image_url: &str, cap: u32) -> Option<String> {
+        self.repeat_refusal_with_key(session_id, image_key(image_url), cap)
+    }
+
+    /// Content-aware variant of [`Self::repeat_refusal`] keyed by `(normalized_path, content_sha256)`.
+    pub fn repeat_refusal_for_bytes(
+        &self,
+        session_id: &str,
+        image_url: &str,
+        bytes: &[u8],
+        cap: u32,
+    ) -> Option<String> {
+        self.repeat_refusal_with_key(session_id, image_key_for_bytes(image_url, bytes), cap)
+    }
+
+    fn repeat_refusal_with_key(&self, session_id: &str, img_key: String, cap: u32) -> Option<String> {
         if cap == 0 {
             return None;
         }
-        let key = (session_id.to_string(), image_key(image_url));
+        let key = (session_id.to_string(), img_key);
         let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
         let count = counts.get(&key).copied().unwrap_or(0);
         if count < cap {
@@ -127,10 +156,9 @@ impl VisionHistoryBudget {
             return None;
         }
         Some(format!(
-            "vision_analyze abgelehnt: Dieses Bild wurde in dieser Session bereits {count}× in den \
-             Kontext geladen (auch Region-Crops desselben Files zählen), und jeder native Load sendet \
-             das komplette Bild bei jedem späteren API-Call erneut. Antworte aus dem, was du schon \
-             sehen kannst, oder frage den Nutzer. (vision.max_calls_per_image = {cap}; 0 = unbegrenzt)"
+            "vision_analyze abgelehnt: Genau dieses unveränderte Bild wurde in dieser Session bereits {count}× \
+             analysiert (auch Region-Crops desselben unveränderten Inhalts zählen). Antworte aus dem, was du \
+             bereits analysiert hast, oder rendere zuerst eine neue Datei/Änderung. (vision.max_calls_per_image = {cap}; 0 = unbegrenzt)"
         ))
     }
 
@@ -143,7 +171,15 @@ impl VisionHistoryBudget {
 
     /// Give back a slot reserved by [`repeat_refusal`] when the embed did not happen.
     pub fn release_embed(&self, session_id: &str, image_url: &str) {
-        let key = (session_id.to_string(), image_key(image_url));
+        self.release_embed_key(session_id, image_key(image_url));
+    }
+
+    pub fn release_embed_for_bytes(&self, session_id: &str, image_url: &str, bytes: &[u8]) {
+        self.release_embed_key(session_id, image_key_for_bytes(image_url, bytes));
+    }
+
+    fn release_embed_key(&self, session_id: &str, img_key: String) {
+        let key = (session_id.to_string(), img_key);
         let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
         match counts.get_mut(&key) {
             Some(c) if *c > 1 => *c -= 1,
@@ -847,28 +883,27 @@ pub async fn run_vision_analyze_with_guardrails(
         .to_string();
     }
 
-    // History budget: reserve one native embed for the session (subagents capped by default).
+    // v0.6.3 (P0-8): Resolve bytes first so local overwritten screenshots (`shot.png`) get a
+    // content-hash key, and count each successful call exactly once (fixes earlier double-count).
     let sid = session_id.unwrap_or("default");
     static BUDGET: std::sync::OnceLock<VisionHistoryBudget> = std::sync::OnceLock::new();
     let budget = BUDGET.get_or_init(VisionHistoryBudget::new);
-    if let Some(refusal) = budget.repeat_refusal(sid, image_url, SUBAGENT_REPEAT_CAP) {
-        return json!({"success": false, "error": refusal, "analysis": ""}).to_string();
-    }
-
     let source = match resolve_image_source_with_guardrails(image_url, guard).await {
         Ok(s) => s,
         Err(e) => {
-            budget.release_embed(sid, image_url);
             return json!({"success": false, "error": e, "analysis": ""}).to_string();
         }
     };
+    if let Some(refusal) = budget.repeat_refusal_for_bytes(sid, image_url, &source.bytes, SUBAGENT_REPEAT_CAP) {
+        return json!({"success": false, "error": refusal, "analysis": ""}).to_string();
+    }
 
     // Region crop: validated against the real dimensions (pixel crop not available — no codec).
     let crop_offset = match (&args["region"], source.dims) {
         (Value::Array(_), Some((w, h))) => match validate_region(&args["region"], w, h) {
             Ok(c) => c,
             Err(e) => {
-                budget.release_embed(sid, image_url);
+                budget.release_embed_for_bytes(sid, image_url, &source.bytes);
                 return json!({"success": false, "error": e, "analysis": ""}).to_string();
             }
         },
@@ -878,14 +913,13 @@ pub async fn run_vision_analyze_with_guardrails(
     let prepared = match prepare_image(&source, MAX_BASE64_BYTES, Some(MAX_IMAGE_DIMENSION)) {
         Ok(p) => p,
         Err(e) => {
-            budget.release_embed(sid, image_url);
+            budget.release_embed_for_bytes(sid, image_url, &source.bytes);
             return json!({"success": false, "error": e, "analysis": ""}).to_string();
         }
     };
 
     let scale_note = build_scale_note(prepared.scale_info.as_ref(), crop_offset.as_ref());
     let payload = build_media_messages(question, &prepared.data_url);
-    budget.record_embed(sid, image_url);
 
     let mut result = json!({
         "success": true,
@@ -1294,5 +1328,86 @@ mod tests {
         .await
         .unwrap_err();
         assert!(big_err.contains("zu groß"), "got: {big_err}");
+    }
+
+    #[tokio::test]
+    async fn v063_vision_budget_content_hash_allows_modified_file_and_stops_double_count() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "hermes_vision_hash_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_root).unwrap();
+        let img_a = tmp_root.join("shot.png");
+        let img_b = tmp_root.join("shot_copy.png");
+        // Valid minimal 1x1 PNG bytes (two distinct pixel payloads)
+        let png_v1: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE,
+            0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54,
+            0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00,
+            0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44,
+            0xAE, 0x42, 0x60, 0x82,
+        ];
+        let mut png_v2 = png_v1.clone();
+        png_v2.extend_from_slice(b"extra-frame-2");
+        std::fs::write(&img_a, &png_v1).unwrap();
+        std::fs::write(&img_b, &png_v1).unwrap();
+
+        let guard = crate::guardrails::GuardrailConfig {
+            sandbox_mode: "project".to_string(),
+            project_dir: Some(tmp_root.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let sid = format!("vision-hash-test-{}", uuid::Uuid::new_v4());
+
+        // 1st, 2nd, and 3rd calls on identical bytes succeed (SUBAGENT_REPEAT_CAP = 3; no double-counting!)
+        for idx in 1..=3 {
+            let r: Value = serde_json::from_str(
+                &run_vision_analyze_with_guardrails(
+                    &json!({"image_url": img_a.to_string_lossy(), "question": format!("check {idx}")}),
+                    Some(&sid),
+                    &guard,
+                )
+                .await,
+            )
+            .unwrap();
+            assert_eq!(r["success"], json!(true), "vision call #{idx} must succeed (no double-count): {r}");
+        }
+
+        // 4th call on identical bytes (even via a different filename!) is refused
+        let r4_refused: Value = serde_json::from_str(
+            &run_vision_analyze_with_guardrails(
+                &json!({"image_url": img_b.to_string_lossy(), "question": "check 4"}),
+                Some(&sid),
+                &guard,
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(
+            r4_refused["success"],
+            json!(false),
+            "4th call on identical bytes via different filename must be refused: {r4_refused}"
+        );
+
+        // Overwriting shot.png with NEW bytes gets a fresh content hash and succeeds!
+        std::fs::write(&img_a, &png_v2).unwrap();
+        let r5_updated: Value = serde_json::from_str(
+            &run_vision_analyze_with_guardrails(
+                &json!({"image_url": img_a.to_string_lossy(), "question": "check updated"}),
+                Some(&sid),
+                &guard,
+            )
+            .await,
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        assert_eq!(
+            r5_updated["success"],
+            json!(true),
+            "updated bytes at same path must succeed: {r5_updated}"
+        );
     }
 }

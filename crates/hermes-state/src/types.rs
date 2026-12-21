@@ -11,6 +11,12 @@ pub struct SessionSummary {
     /// Phase 4: Parent-Session (Delegation/Branch) — für die Starmap.
     #[serde(default)]
     pub parent_session_id: Option<String>,
+    /// v0.6.3: Letzte übernommene Nachrichten-ID in der geforkten Session (für Fork-Punkt-Trenner).
+    #[serde(default)]
+    pub fork_point_msg_id: Option<i64>,
+    /// v0.6.3: Nachrichten-ID in der Ursprungs-Session, ab der geforkt wurde.
+    #[serde(default)]
+    pub parent_fork_msg_id: Option<i64>,
 }
 
 /// Stage B: Vault-Eintrag (Credential/Secret). `value` wird nur bei `include_values=true` geliefert.

@@ -327,7 +327,9 @@
                     || (typeof currentLiveSessionId === 'function' ? currentLiveSessionId() : '')
                     || (typeof window !== 'undefined' && window.__activeSessionId ? window.__activeSessionId : '');
                 const sidParam = sid ? `&session_id=${encodeURIComponent(sid)}` : '';
-                const res = await fetch(`${base}/api/files/read?path=${encodeURIComponent(cleanUrl)}${sidParam}`);
+                const isHtmlFile = /\.html?(?:[?#].*)?$/i.test(String(cleanUrl || '').trim());
+                const bundleParam = isHtmlFile ? '&bundle_preview=1' : '';
+                const res = await fetch(`${base}/api/files/read?path=${encodeURIComponent(cleanUrl)}${sidParam}${bundleParam}`);
                 if (res && res.ok) {
                     const data = await res.json();
                     if (data && data.ok && typeof data.content === 'string') {
@@ -1161,7 +1163,9 @@
         try {
             if (typeof fetch !== 'function') throw new Error('fetch nicht verfügbar');
             const sidParam = sid ? `&session_id=${encodeURIComponent(sid)}` : '';
-            const res = await fetch(`${base}/api/files/read?path=${encodeURIComponent(target)}${sidParam}`);
+            const isHtmlFile = /\.html?(?:[?#].*)?$/i.test(String(target || '').trim());
+            const bundleParam = isHtmlFile ? '&bundle_preview=1' : '';
+            const res = await fetch(`${base}/api/files/read?path=${encodeURIComponent(target)}${sidParam}${bundleParam}`);
             const data = await res.json();
             if (res.ok && data && data.ok && typeof data.content === 'string') {
                 inlinePreviewCache.set(cacheKey, { status: 'ok', content: data.content });

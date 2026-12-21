@@ -234,6 +234,133 @@ impl StateDb {
         )?)
     }
 
+    /// Persistiert eine Compaction-Summary atomar an ihrer korrekten chronologischen Stelle
+    /// (zwischen `head` und `tail`), bewahrt dabei die FTS5-Suchbarkeit aller komprimierten
+    /// Originalnachrichten und räumt verwaiste `session_runtime_deltas` auf.
+    /// Liefert `(deactivated_original_messages, summary_rowid)`.
+    pub fn persist_compaction_summary(
+        &self,
+        session_id: &str,
+        existing_summary_rowid: Option<i64>,
+        middle_ids: &[i64],
+        summary_content: &str,
+    ) -> Result<(usize, i64)> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+
+        let deactivate_slice = |tx: &rusqlite::Transaction<'_>, ids: &[i64]| -> Result<usize> {
+            if ids.is_empty() {
+                return Ok(0);
+            }
+            let placeholders = vec!["?"; ids.len()].join(",");
+            let sql = format!(
+                "UPDATE messages SET active = 0 WHERE session_id = ?1 AND id IN ({})",
+                placeholders
+            );
+            let mut p: Vec<Box<dyn rusqlite::types::ToSql>> =
+                vec![Box::new(session_id.to_string())];
+            for id in ids {
+                p.push(Box::new(*id));
+            }
+            let refs: Vec<&dyn rusqlite::types::ToSql> = p.iter().map(|v| v.as_ref()).collect();
+            Ok(tx.execute(&sql, refs.as_slice())?)
+        };
+
+        let cleanup_deltas = |tx: &rusqlite::Transaction<'_>| {
+            let deleted_deltas = tx
+                .execute(
+                    r#"DELETE FROM session_runtime_deltas
+                       WHERE session_id = ?1
+                         AND message_uid IN (
+                             SELECT message_uid FROM messages
+                             WHERE session_id = ?1 AND active = 0 AND message_uid IS NOT NULL
+                         )"#,
+                    params![session_id],
+                )
+                .unwrap_or(0);
+            if deleted_deltas > 0 {
+                let _ = tx.execute(
+                    "DELETE FROM session_runtime_state WHERE session_id = ?1",
+                    params![session_id],
+                );
+            }
+        };
+
+        let (deactivated, summary_rowid) = if let Some(rowid) = existing_summary_rowid {
+            tx.execute(
+                r#"UPDATE messages
+                   SET role = 'system', content = ?3, reasoning = NULL, tool_call_id = NULL,
+                       tool_calls = NULL, tool_name = NULL, attachments = NULL, active = 1
+                   WHERE id = ?1 AND session_id = ?2"#,
+                params![rowid, session_id, summary_content],
+            )?;
+            let to_deactivate: Vec<i64> = middle_ids
+                .iter()
+                .copied()
+                .filter(|&id| id != rowid)
+                .collect();
+            let deact = deactivate_slice(&tx, &to_deactivate)?;
+            if deact > 0 {
+                cleanup_deltas(&tx);
+            }
+            (deact, rowid)
+        } else if let Some(&anchor_id) = middle_ids.first() {
+            // Original-Anchor zuerst als `active = 0` archivieren, damit FTS5 (`session_search`)
+            // den Volltext der ersetzten Nachricht 100 % behält.
+            let archived = tx.execute(
+                r#"INSERT INTO messages (
+                       session_id, role, content, reasoning, tool_call_id, tool_calls, tool_name,
+                       attachments, timestamp, token_count, active, message_uid, model,
+                       prompt_tokens, completion_tokens, tps
+                   )
+                   SELECT session_id, role, content, reasoning, tool_call_id, tool_calls, tool_name,
+                          attachments, timestamp, token_count, 0, message_uid, model,
+                          prompt_tokens, completion_tokens, tps
+                   FROM messages
+                   WHERE id = ?1 AND session_id = ?2"#,
+                params![anchor_id, session_id],
+            )?;
+            let _ = tx.execute(
+                "DELETE FROM message_embeddings WHERE message_id = ?1",
+                params![anchor_id],
+            );
+            let fresh_uid = uuid::Uuid::new_v4().to_string();
+            let updated_anchor = tx.execute(
+                r#"UPDATE messages
+                   SET role = 'system', content = ?3, reasoning = NULL, tool_call_id = NULL,
+                       tool_calls = NULL, tool_name = NULL, attachments = NULL, token_count = NULL,
+                       active = 1, message_uid = ?4, model = NULL, prompt_tokens = NULL,
+                       completion_tokens = NULL, tps = NULL
+                   WHERE id = ?1 AND session_id = ?2"#,
+                params![anchor_id, session_id, summary_content, fresh_uid],
+            )?;
+            let deact_rest = if middle_ids.len() > 1 {
+                deactivate_slice(&tx, &middle_ids[1..])?
+            } else {
+                0
+            };
+            let total_deact = updated_anchor.max(archived).min(1) + deact_rest;
+            if total_deact > 0 {
+                cleanup_deltas(&tx);
+            }
+            (total_deact, anchor_id)
+        } else {
+            let fresh_uid = uuid::Uuid::new_v4().to_string();
+            tx.execute(
+                r#"INSERT INTO messages (
+                       session_id, role, content, reasoning, tool_call_id, tool_calls, tool_name,
+                       attachments, timestamp, active, message_uid
+                   ) VALUES (?1, 'system', ?2, NULL, NULL, NULL, NULL, NULL, ?3, 1, ?4)"#,
+                params![session_id, summary_content, now, fresh_uid],
+            )?;
+            (0, tx.last_insert_rowid())
+        };
+
+        tx.commit()?;
+        Ok((deactivated, summary_rowid))
+    }
+
     /// Speichert Modell-, Token- und Geschwindigkeitsmetadaten für eine persistierte Nachricht.
     pub fn set_message_meta(&self, row_id: i64, meta: &MessageMeta) -> Result<()> {
         let conn = self.conn.lock();
@@ -721,6 +848,7 @@ impl StateDb {
         model_override: Option<&str>,
     ) -> Result<(usize, String)> {
         struct ForkMessageRow {
+            src_row_id: i64,
             role: String,
             content: Option<String>,
             reasoning: Option<String>,
@@ -839,26 +967,27 @@ impl StateDb {
         let rows: Vec<ForkMessageRow> = {
             let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ForkMessageRow> {
                 Ok(ForkMessageRow {
-                    role: r.get(0)?,
-                    content: r.get(1)?,
-                    reasoning: r.get(2)?,
-                    tool_call_id: r.get(3)?,
-                    tool_calls: r.get(4)?,
-                    tool_name: r.get(5)?,
-                    attachments: r.get(6)?,
-                    timestamp: r.get(7)?,
-                    token_count: r.get(8)?,
-                    model: r.get(9)?,
-                    prompt_tokens: r.get(10)?,
-                    completion_tokens: r.get(11)?,
-                    tps: r.get(12)?,
-                    source_uid: r.get(13)?,
+                    src_row_id: r.get(0)?,
+                    role: r.get(1)?,
+                    content: r.get(2)?,
+                    reasoning: r.get(3)?,
+                    tool_call_id: r.get(4)?,
+                    tool_calls: r.get(5)?,
+                    tool_name: r.get(6)?,
+                    attachments: r.get(7)?,
+                    timestamp: r.get(8)?,
+                    token_count: r.get(9)?,
+                    model: r.get(10)?,
+                    prompt_tokens: r.get(11)?,
+                    completion_tokens: r.get(12)?,
+                    tps: r.get(13)?,
+                    source_uid: r.get(14)?,
                 })
             };
             let mut collected = Vec::new();
             if let Some(max_id) = up_to_message_id {
                 let mut stmt = tx.prepare(
-                    r#"SELECT role, content, reasoning, tool_call_id, tool_calls, tool_name, attachments, timestamp,
+                    r#"SELECT id, role, content, reasoning, tool_call_id, tool_calls, tool_name, attachments, timestamp,
                               token_count, model, prompt_tokens, completion_tokens, tps, message_uid
                        FROM messages
                        WHERE session_id = ?1 AND active = 1 AND id <= ?2
@@ -870,7 +999,7 @@ impl StateDb {
                 }
             } else {
                 let mut stmt = tx.prepare(
-                    r#"SELECT role, content, reasoning, tool_call_id, tool_calls, tool_name, attachments, timestamp,
+                    r#"SELECT id, role, content, reasoning, tool_call_id, tool_calls, tool_name, attachments, timestamp,
                               token_count, model, prompt_tokens, completion_tokens, tps, message_uid
                        FROM messages
                        WHERE session_id = ?1 AND active = 1
@@ -913,6 +1042,8 @@ impl StateDb {
         }
 
         let mut total_tool_calls: i64 = 0;
+        let mut last_inserted_row_id: Option<i64> = None;
+        let last_parent_row_id: Option<i64> = up_to_message_id.or_else(|| rows.last().map(|r| r.src_row_id));
         {
             let mut insert_stmt = tx.prepare(
                 r#"INSERT INTO messages (
@@ -949,6 +1080,7 @@ impl StateDb {
                     row.completion_tokens,
                     row.tps
                 ])?;
+                last_inserted_row_id = Some(tx.last_insert_rowid());
                 if let Some(ref src_uid) = row.source_uid
                     && let Some((delta_text, created_at)) = src_deltas.get(src_uid)
                 {
@@ -959,8 +1091,8 @@ impl StateDb {
 
         let count = rows.len();
         tx.execute(
-            "UPDATE sessions SET message_count = ?2, tool_call_count = ?3 WHERE id = ?1",
-            params![new_id, count as i64, total_tool_calls],
+            "UPDATE sessions SET message_count = ?2, tool_call_count = ?3, fork_point_msg_id = ?4, parent_fork_msg_id = ?5 WHERE id = ?1",
+            params![new_id, count as i64, total_tool_calls, last_inserted_row_id, last_parent_row_id],
         )?;
         tx.commit()?;
         Ok((count, derived_title))
@@ -1032,5 +1164,76 @@ mod append_tx_tests {
             .find(|s| s.id == "tx_s1")
             .unwrap();
         assert_eq!(sess.message_count, 0);
+    }
+
+    #[test]
+    fn persist_compaction_summary_places_summary_before_tail_preserves_fts_and_updates_tokens() {
+        let db = StateDb::open_in_memory().unwrap();
+        db.create_session("comp_s1", "chat", Some("qwen4-35b-a3b")).unwrap();
+        db.record_session_usage_with_context("comp_s1", "qwen4-35b-a3b", 307_000, 1_200, 307_000, 1)
+            .unwrap();
+
+        let mk = |role: Role, text: &str| Message {
+            id: uuid::Uuid::new_v4().to_string(),
+            role,
+            content: Some(text.to_string()),
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+            timestamp: chrono::Utc::now(),
+        };
+
+        let id_head = db.append_message("comp_s1", &mk(Role::User, "Ursprungsfrage")).unwrap();
+        let id_m1 = db
+            .append_message("comp_s1", &mk(Role::Assistant, "Erster Schritt mit einzigartigemTokenXYZ99"))
+            .unwrap();
+        let id_m2 = db
+            .append_message("comp_s1", &mk(Role::User, "Zweiter Schritt mit DetailABC77"))
+            .unwrap();
+        let id_tail_u = db.append_message("comp_s1", &mk(Role::User, "Letzte Frage")).unwrap();
+        let id_tail_a = db.append_message("comp_s1", &mk(Role::Assistant, "Letzte Antwort")).unwrap();
+
+        let (deact, summary_rowid) = db
+            .persist_compaction_summary(
+                "comp_s1",
+                None,
+                &[id_m1, id_m2],
+                "[CONTEXT-COMPACTION]Kompaktes Zwischenfazit",
+            )
+            .unwrap();
+        assert_eq!(deact, 2);
+        assert_eq!(summary_rowid, id_m1, "Summary must reuse first middle rowid for chronological slot");
+
+        let active = db.get_messages_with_ids("comp_s1").unwrap();
+        assert_eq!(active.len(), 4);
+        assert_eq!(active[0].0, id_head);
+        assert_eq!(active[1].0, id_m1);
+        assert_eq!(active[1].1.role, Role::System);
+        assert_eq!(
+            active[1].1.content.as_deref(),
+            Some("[CONTEXT-COMPACTION]Kompaktes Zwischenfazit")
+        );
+        assert_eq!(active[2].0, id_tail_u);
+        assert_eq!(active[3].0, id_tail_a);
+
+        // FTS5 recall must still find the original archived anchor message (`einzigartigemTokenXYZ99`)
+        // as well as the second deactivated middle message (`DetailABC77`).
+        let fts_anchor = db.search_messages("einzigartigemTokenXYZ99", 10).unwrap();
+        assert!(
+            !fts_anchor.is_empty(),
+            "Archived anchor message must remain searchable in FTS5"
+        );
+        let fts_m2 = db.search_messages("DetailABC77", 10).unwrap();
+        assert!(
+            !fts_m2.is_empty(),
+            "Deactivated middle message must remain searchable in FTS5"
+        );
+
+        // Setting last_prompt_tokens must update get_session_token_details immediately.
+        db.set_session_last_prompt_tokens("comp_s1", 4_200).unwrap();
+        let (_, _, lpt, _) = db.get_session_token_details("comp_s1").unwrap();
+        assert_eq!(lpt, 4_200);
     }
 }

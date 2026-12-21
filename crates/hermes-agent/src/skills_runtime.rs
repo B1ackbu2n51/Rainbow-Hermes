@@ -1698,11 +1698,48 @@ pub fn select_and_preload_skills_for_turn(
         }
 
         // 5. Treffer auf YAML-Beschreibung (v0.6.1 + v0.6.2: 3-Zeichen-Fachtokens wie `sql`/`dms`/`xml`/`who`/`dsd` zulassen)
-        let has_strong_anchor = exact_name_hit
-            || fuzzy_slug_hit
-            || name_hits >= 1
-            || tag_hits >= 2
-            || (has_raw_sql_query && name_tokens.iter().any(|t| t == "sql"));
+        // P2-16: TimeLine-Skills (`timeline*` / `tl-*` / Gruppe `timeline*`) nicht durch generische
+        // Standardbegriffe (wie `workflow`, `analyse`, `bericht`, `tabelle`) fehltriggern — sie
+        // benötigen mindestens einen TimeLine-Domänenanker (außer bei explizitem Skill-Namen).
+        let is_timeline_skill = name_lower.starts_with("timeline")
+            || name_lower.starts_with("tl-")
+            || meta.group.as_deref().is_some_and(|g| {
+                let gl = g.trim().to_ascii_lowercase();
+                gl.starts_with("timeline") || gl.starts_with("tl-") || gl == "tl"
+            });
+        const TIMELINE_DOMAIN_ANCHORS: &[&str] = &[
+            "timeline",
+            "tl",
+            "tlcustom",
+            "tlcustom16",
+            "tlcustomv16",
+            "tlx",
+            "xaml",
+            "bo",
+            "dsd",
+            "dataset",
+            "e4",
+            "erp",
+            "sqlanywhere",
+            "einvoice",
+            "zugferd",
+            "xrechnung",
+        ];
+        let has_timeline_domain_anchor = !is_timeline_skill
+            || exact_name_hit
+            || prompt_lower.contains(".who")
+            || (has_raw_sql_query && name_tokens.iter().any(|t| t == "sql"))
+            || query_tokens.iter().any(|qt| {
+                TIMELINE_DOMAIN_ANCHORS.contains(&qt.as_str())
+                    || qt.starts_with("tlcustom")
+                    || qt.starts_with("timeline")
+            });
+        let has_strong_anchor = has_timeline_domain_anchor
+            && (exact_name_hit
+                || fuzzy_slug_hit
+                || name_hits >= 1
+                || tag_hits >= 2
+                || (has_raw_sql_query && name_tokens.iter().any(|t| t == "sql")));
         let desc_text = meta.description.as_deref().or(desc_opt.as_deref()).unwrap_or("");
         if !desc_text.is_empty() {
             let desc_tokens = tokenize_for_skill_match(desc_text);
@@ -2640,5 +2677,63 @@ mod tests {
         assert!(renamed.contains("name: new-skill\n"), "{renamed}");
         assert!(!renamed.contains("name: old-skill"), "{renamed}");
         assert!(renamed.contains("description: Test"), "{renamed}");
+    }
+
+    #[test]
+    fn v063_timeline_skills_require_domain_anchor_for_auto_preload() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "hermes_tl_anchor_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let tl_dir = tmp_root.join("timeline").join("timeline-workflow-review");
+        std::fs::create_dir_all(&tl_dir).unwrap();
+        let md_path = tl_dir.join("SKILL.md");
+        std::fs::write(
+            &md_path,
+            "---\nname: timeline-workflow-review\ngroup: timeline\ntags: [workflow, review, analyse, bericht]\ndescription: Workflow Review Analyse Bericht fuer Projekte.\n---\n# TimeLine Workflow Review\nNutze WHO/DSD/TLCustom.\n",
+        )
+        .unwrap();
+
+        let active_skills = vec![(
+            "timeline-workflow-review".to_string(),
+            Some("Workflow Review Analyse Bericht fuer Projekte.".to_string()),
+            Some(md_path),
+        )];
+        let already = std::collections::HashSet::new();
+
+        // Generic prompt without any TimeLine domain anchor MUST NOT preload timeline-* skill
+        let generic_plan = select_and_preload_skills_for_turn(
+            "Bitte mache eine Analyse und einen Review Bericht fuer diesen Workflow in Three.js",
+            None,
+            &active_skills,
+            &already,
+            2,
+        );
+        assert!(
+            !generic_plan
+                .preloaded
+                .iter()
+                .any(|m| m.0.name == "timeline-workflow-review"),
+            "generic non-TimeLine prompt must not auto-preload timeline-* skill: {:?}",
+            generic_plan.preloaded
+        );
+
+        // Prompt WITH a TimeLine domain anchor (TLCustom / XAML) MUST preload cleanly
+        let tl_plan = select_and_preload_skills_for_turn(
+            "Bitte mache eine Review Analyse fuer unseren TLCustom Workflow in XAML",
+            None,
+            &active_skills,
+            &already,
+            2,
+        );
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        assert!(
+            tl_plan
+                .preloaded
+                .iter()
+                .any(|m| m.0.name == "timeline-workflow-review"),
+            "TimeLine-anchored prompt must preload timeline-workflow-review: {:?}",
+            tl_plan.preloaded
+        );
     }
 }

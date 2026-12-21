@@ -152,6 +152,11 @@ function applyLanguage() {
     const renameBtn = document.getElementById('sctx-rename');
     if (renameBtn) renameBtn.innerHTML = `✎ ${escExtrasAttr(t('sctx_rename'))} <span style="margin-left:auto; font-size:0.68rem; color:var(--text-secondary);">F2</span>`;
     const sctxMap = [
+        ['sctx-tab-close', '✕ ', 'sctx_tab_close'],
+        ['sctx-tab-close-others', '⇄ ', 'sctx_tab_close_others'],
+        ['sctx-tab-close-left', '⇤ ', 'sctx_tab_close_left'],
+        ['sctx-tab-close-right', '⇥ ', 'sctx_tab_close_right'],
+        ['sctx-tab-close-all', '✖ ', 'sctx_tab_close_all'],
         ['sctx-pin', '📌 ', 'sctx_pin'],
         ['sctx-new-tab', '📑 ', 'sctx_new_tab'],
         ['sctx-fork', '⑂ ', 'fork_session_action'],
@@ -188,6 +193,7 @@ function applyLanguage() {
     if (typeof syncSecurityFailClosedBadges === 'function') syncSecurityFailClosedBadges();
     if (typeof updateForkProvenanceBanner === 'function') updateForkProvenanceBanner();
     if (typeof syncSessionsSidebarToggleUi === 'function') syncSessionsSidebarToggleUi();
+    if (typeof refreshGitStatusBar === 'function') refreshGitStatusBar();
 }
 function setLanguage(code, opts) {
     const o = opts || {};
@@ -832,11 +838,37 @@ async function forkActiveSession(customTitle) {
 
 async function forkFromMessageBtn(btn) {
     const bubble = btn && typeof btn.closest === 'function' ? btn.closest('.msg-bubble') : null;
-    const rowId = bubble && bubble.dataset ? Number(bubble.dataset.rowId) : NaN;
+    let rowId = bubble && bubble.dataset ? Number(bubble.dataset.rowId) : NaN;
+    const msgIdx = bubble && bubble.dataset ? Number(bubble.dataset.msgIdx) : NaN;
     const curTab = (typeof chatTabs !== 'undefined' && Array.isArray(chatTabs) && typeof activeChatTabIndex === 'number')
         ? chatTabs[activeChatTabIndex]
         : null;
-    if (!curTab || !curTab.sessionId || !Number.isFinite(rowId) || rowId <= 0) {
+    if (!curTab || !curTab.sessionId) {
+        if (typeof showButterbarNotice === 'function') showButterbarNotice(t('fork_no_session'));
+        return null;
+    }
+    if ((!Number.isFinite(rowId) || rowId <= 0) && Number.isInteger(msgIdx) && msgIdx >= 0) {
+        try {
+            const mRes = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(curTab.sessionId)}/messages`);
+            const mData = await mRes.json().catch(() => ({}));
+            const rawList = Array.isArray(mData && mData.messages) ? mData.messages : [];
+            const normList = (window.HermesChatStream && typeof window.HermesChatStream.normalizeSessionMessages === 'function')
+                ? window.HermesChatStream.normalizeSessionMessages(rawList)
+                : rawList;
+            const matched = normList[msgIdx] || null;
+            const resolved = Number(matched && (matched.rowId || matched.row_id || matched.id));
+            if (Number.isFinite(resolved) && resolved > 0) {
+                rowId = resolved;
+                if (curTab.messages && curTab.messages[msgIdx]) {
+                    curTab.messages[msgIdx].rowId = resolved;
+                }
+                if (bubble && bubble.dataset) {
+                    bubble.dataset.rowId = String(resolved);
+                }
+            }
+        } catch (_) {}
+    }
+    if (!Number.isFinite(rowId) || rowId <= 0) {
         if (typeof showButterbarNotice === 'function') showButterbarNotice(t('fork_no_session'));
         return null;
     }

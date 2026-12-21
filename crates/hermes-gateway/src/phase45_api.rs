@@ -2111,9 +2111,11 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
                     md.push_str("\n\n");
                 }
                 if let Some(delta_raw) = runtime_deltas.get(&m.id) {
-                    md.push_str("<details>\n<summary>🔐 Laufzeit-/Berechtigungs-Update</summary>\n\n");
-                    md.push_str(&esc_details(&clean_text(delta_raw.trim())));
-                    md.push_str("\n\n</details>\n\n");
+                    let safe_delta = esc_details(&clean_text(delta_raw.trim()));
+                    let fence = dynamic_backtick_fence(&safe_delta);
+                    md.push_str(&format!(
+                        "<details>\n<summary>🔐 Laufzeit-/Berechtigungs-Update</summary>\n\n{fence}text\n{safe_delta}\n{fence}\n\n</details>\n\n"
+                    ));
                 }
             }
             hermes_types::Role::Assistant => {
@@ -2141,6 +2143,7 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
                     && !tcs.is_empty()
                 {
                     const MAX_EXPORT_TOOL_ARGS_CHARS: usize = 32_768;
+                    let mut deferred_details: Vec<String> = Vec::new();
                     md.push_str("**Aufgerufene Werkzeuge:**\n");
                     for tc in tcs {
                         let safe_tool = esc_inline_meta(&tc.function.name);
@@ -2163,24 +2166,35 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
                                 suffix
                             ));
                             if red_chars > 180 || red_args.contains('\n') {
-                                let bounded_args = if red_chars > MAX_EXPORT_TOOL_ARGS_CHARS {
-                                    let head: String = red_args
+                                let formatted_args = if (red_args.starts_with('{') || red_args.starts_with('['))
+                                    && let Ok(parsed_v) = serde_json::from_str::<Value>(&red_args)
+                                    && let Ok(pretty) = serde_json::to_string_pretty(&parsed_v)
+                                {
+                                    pretty
+                                } else {
+                                    red_args
+                                };
+                                let bounded_args = if formatted_args.chars().count() > MAX_EXPORT_TOOL_ARGS_CHARS {
+                                    let head: String = formatted_args
                                         .chars()
                                         .take(MAX_EXPORT_TOOL_ARGS_CHARS)
                                         .collect();
                                     format!("{head}\n… [gekürzt bei {MAX_EXPORT_TOOL_ARGS_CHARS} Zeichen]")
                                 } else {
-                                    red_args
+                                    formatted_args
                                 };
                                 let safe_body = esc_details(&bounded_args);
                                 let fence = dynamic_backtick_fence(&safe_body);
-                                md.push_str(&format!(
-                                    "\n<details>\n<summary>📋 Vollständige Tool-Argumente: {safe_tool}</summary>\n\n{fence}json\n{safe_body}\n{fence}\n\n</details>\n\n"
+                                deferred_details.push(format!(
+                                    "<details>\n<summary>📋 Vollständige Tool-Argumente: {safe_tool}</summary>\n\n{fence}json\n{safe_body}\n{fence}\n\n</details>\n\n"
                                 ));
                             }
                         }
                     }
                     md.push('\n');
+                    for block in deferred_details {
+                        md.push_str(&block);
+                    }
                 }
                 if let Some(mt) = meta {
                     let mut badges = Vec::new();
@@ -2204,10 +2218,19 @@ pre { margin: 8px 0 0 0; overflow-x: auto; white-space: pre-wrap; word-break: br
                     continue;
                 }
                 let tname = esc_inline_meta(m.name.as_deref().unwrap_or("tool"));
-                let redacted_out = esc_details(&clean_text(m.content.as_deref().unwrap_or("").trim()));
+                let cleaned_out = clean_text(m.content.as_deref().unwrap_or("").trim());
+                let (lang, formatted_out) = if (cleaned_out.starts_with('{') || cleaned_out.starts_with('['))
+                    && let Ok(parsed_v) = serde_json::from_str::<Value>(&cleaned_out)
+                    && let Ok(pretty) = serde_json::to_string_pretty(&parsed_v)
+                {
+                    ("json", pretty)
+                } else {
+                    ("text", cleaned_out)
+                };
+                let redacted_out = esc_details(&formatted_out);
                 let fence = dynamic_backtick_fence(&redacted_out);
                 md.push_str(&format!(
-                    "<details>\n<summary>🛠️ Tool-Ergebnis: {}</summary>\n\n{fence}text\n{}\n{fence}\n\n</details>\n\n",
+                    "<details>\n<summary>🛠️ Tool-Ergebnis: {}</summary>\n\n{fence}{lang}\n{}\n{fence}\n\n</details>\n\n",
                     tname, redacted_out
                 ));
             }
@@ -3634,6 +3657,114 @@ mod tests {
         assert!(
             promoted.to_ascii_lowercase().ends_with("acme_solution"),
             "subfolder under .sln root must promote to project root, got: {promoted}"
+        );
+    }
+
+    #[test]
+    fn v063_markdown_export_defers_tool_details_pretty_prints_json_and_fences_runtime_update() {
+        let db = hermes_state::StateDb::open_in_memory().unwrap();
+        let sid = "sess-v063-md-export";
+        db.ensure_session(sid, "chat", Some("qwen4")).unwrap();
+        db.append_message(
+            sid,
+            &hermes_types::Message {
+                id: "u-md-1".into(),
+                role: hermes_types::Role::User,
+                content: Some("Teste Export".into()),
+                reasoning: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                attachments: None,
+                timestamp: chrono::Utc::now(),
+            },
+        )
+        .unwrap();
+        db.save_message_runtime_delta(sid, "u-md-1", "[RUNTIME-UPDATE]\n- Lease aktiv")
+            .unwrap();
+
+        let long_args = serde_json::json!({
+            "action": "spawn",
+            "role": "lesen",
+            "goal": "A".repeat(220)
+        })
+        .to_string();
+        db.append_message(
+            sid,
+            &hermes_types::Message {
+                id: "a-md-1".into(),
+                role: hermes_types::Role::Assistant,
+                content: Some("Starte Tools".into()),
+                reasoning: None,
+                tool_calls: Some(vec![
+                    hermes_types::ToolCall {
+                        id: "tc-1".into(),
+                        call_type: "function".into(),
+                        function: hermes_types::FunctionCall {
+                            name: "delegate_task".into(),
+                            arguments: long_args,
+                        },
+                    },
+                    hermes_types::ToolCall {
+                        id: "tc-2".into(),
+                        call_type: "function".into(),
+                        function: hermes_types::FunctionCall {
+                            name: "fs_list".into(),
+                            arguments: r#"{"path":"/sandbox"}"#.into(),
+                        },
+                    },
+                ]),
+                tool_call_id: None,
+                name: None,
+                attachments: None,
+                timestamp: chrono::Utc::now() + chrono::Duration::seconds(1),
+            },
+        )
+        .unwrap();
+        db.append_message(
+            sid,
+            &hermes_types::Message {
+                id: "t-md-1".into(),
+                role: hermes_types::Role::Tool,
+                content: Some(r#"{"ok":true,"status":"queued","delegation_id":"del-1"}"#.into()),
+                reasoning: None,
+                tool_calls: None,
+                tool_call_id: Some("tc-1".into()),
+                name: Some("delegate_task".into()),
+                attachments: None,
+                timestamp: chrono::Utc::now() + chrono::Duration::seconds(2),
+            },
+        )
+        .unwrap();
+
+        let opts = SessionExportOptions {
+            format: "md".into(),
+            include_tools: true,
+            include_reasoning: false,
+            redact: false,
+        };
+        let exp = build_session_export_filtered(&db, sid, &opts, None).unwrap();
+        let md = exp["content"].as_str().unwrap();
+
+        // 1) [RUNTIME-UPDATE] fenced in ```text
+        assert!(
+            md.contains("```text\n[RUNTIME-UPDATE]"),
+            "runtime delta must be wrapped in ```text fence: {md}"
+        );
+        // 2) Both `- tool` bullets appear BEFORE the deferred `<details>` tool-arg block
+        let pos_bullet_1 = md.find("- `delegate_task`").expect("first tool bullet");
+        let pos_bullet_2 = md.find("- `fs_list`").expect("second tool bullet");
+        let pos_details = md
+            .find("<summary>📋 Vollständige Tool-Argumente: delegate_task</summary>")
+            .expect("deferred tool arg details");
+        assert!(
+            pos_bullet_1 < pos_bullet_2 && pos_bullet_2 < pos_details,
+            "tool-arg <details> must appear AFTER all tool bullets: {md}"
+        );
+        // 3) JSON tool result pretty-printed inside ```json fence
+        assert!(
+            md.contains("```json\n{\n"),
+            "JSON tool output must be pretty-printed in ```json fence: {md}"
         );
     }
 }

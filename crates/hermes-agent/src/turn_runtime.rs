@@ -2,7 +2,7 @@ use crate::{AgentLoop, compression};
 use anyhow::Result;
 use hermes_providers::InferenceProvider;
 use hermes_state::StateDb;
-use hermes_types::{Message, Role};
+use hermes_types::Message;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -615,10 +615,46 @@ pub(crate) async fn request_compression_summary(
     CompSummaryOutcome::Failed(last_err)
 }
 
+static ACTIVE_COMPACTIONS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+pub(crate) struct CompactionGuard(String);
+impl Drop for CompactionGuard {
+    fn drop(&mut self) {
+        clarify_lock(&ACTIVE_COMPACTIONS).remove(&self.0);
+    }
+}
+
+pub(crate) fn try_acquire_compaction_guard(session_id: &str) -> Option<CompactionGuard> {
+    let mut guard = clarify_lock(&ACTIVE_COMPACTIONS);
+    if guard.insert(session_id.to_string()) {
+        Some(CompactionGuard(session_id.to_string()))
+    } else {
+        None
+    }
+}
+
 /// Führt eine manuelle Session-Komprimierung (`/compact`, `session.compress`) durch:
-/// nutzt `compression.model` (Fallback: Hauptmodell) und bewahrt Kopf- sowie letzte Turn-Gruppe.
+/// nutzt `compression.model` (Fallback: Hauptmodell + deterministischer lokaler Checkpoint),
+/// aktualisiert `sessions.last_prompt_tokens` und bewahrt Kopf- sowie letzte Turn-Gruppe.
+/// Audit M-1: Per-Session `CompactionGuard` + Post-Await Optimistic Concurrency Check verhindern
+/// TOCTOU-Races gegen parallele Komprimierungen oder neu gestartete Turns.
 pub async fn compress_session_manual(db: &Arc<StateDb>, session_id: &str) -> Result<Value> {
+    let Some(_comp_guard) = try_acquire_compaction_guard(session_id) else {
+        return Ok(json!({
+            "ok": false,
+            "reason": "Für diese Session läuft bereits eine Komprimierung."
+        }));
+    };
+    if is_turn_active(session_id) {
+        return Ok(json!({
+            "ok": false,
+            "reason": "Während eines laufenden Turns kann nicht manuell komprimiert werden — bitte kurz warten oder den Turn stoppen."
+        }));
+    }
     let msgs_with_ids = db.get_messages_with_ids(session_id)?;
+    let snapshot_count = msgs_with_ids.len();
+    let snapshot_last_id = msgs_with_ids.last().map(|(id, _)| *id);
     if msgs_with_ids.len() < 4 {
         return Ok(json!({
             "ok": false,
@@ -637,6 +673,7 @@ pub async fn compress_session_manual(db: &Arc<StateDb>, session_id: &str) -> Res
         .cloned()
         .unwrap_or_else(|| main_model.clone());
     let comp_cfg = compression::CompressionConfig::from_configs(&configs);
+    let comp_mode = compression::CompressionMode::from_configs(&configs);
     let (_provider_name, base_url, api_key) = AgentLoop::resolve_primary_endpoint(&configs);
     let timeout_secs = AgentLoop::resolve_timeout_secs(
         &configs,
@@ -646,48 +683,49 @@ pub async fn compress_session_manual(db: &Arc<StateDb>, session_id: &str) -> Res
     let provider = InferenceProvider::new_with_timeout(base_url, api_key, timeout_secs);
 
     let msgs: Vec<Message> = msgs_with_ids.iter().map(|(_, m)| m.clone()).collect();
-    let plan = compression::plan_manual_compression(&msgs);
-    let (middle, middle_ids, prev_summary, summary_rowid, saved_tokens) = match plan {
-        Some(p) => {
-            let prev = p
-                .summary_index
-                .and_then(|i| msgs[i].content.as_deref())
-                .map(|c| {
-                    c.trim_start_matches(compression::COMPACTION_MARKER)
-                        .trim()
-                        .to_string()
-                });
-            let mid: Vec<Message> = (p.head_end..p.tail_start)
-                .filter(|&i| Some(i) != p.summary_index)
-                .map(|i| msgs[i].clone())
-                .collect();
-            let mid_ids: Vec<i64> = (p.head_end..p.tail_start)
-                .filter(|&i| Some(i) != p.summary_index)
-                .map(|i| msgs_with_ids[i].0)
-                .collect();
-            let s_rowid = p.summary_index.map(|i| msgs_with_ids[i].0);
-            (mid, mid_ids, prev, s_rowid, p.middle_tokens)
-        }
-        None => {
-            // Fallback falls alle Nachrichten zu einer einzelnen großen Turn-Gruppe gehören:
-            // letzte 2 Nachrichten behalten, Rest zusammenfassen
-            let keep = msgs.len().saturating_sub(2);
-            if keep < 2 {
-                return Ok(json!({
-                    "ok": false,
-                    "reason": "zu wenige komprimierbare Nachrichten"
-                }));
-            }
-            let mid = msgs[..keep].to_vec();
-            let mid_ids: Vec<i64> = msgs_with_ids[..keep].iter().map(|(id, _)| *id).collect();
-            let tok: u64 = mid.iter().map(|m| compression::message_tokens(m) as u64).sum();
-            (mid, mid_ids, None, None, tok)
-        }
+    let Some(p) = compression::plan_manual_compression(&msgs) else {
+        return Ok(json!({
+            "ok": false,
+            "reason": "zu wenige komprimierbare Nachrichten"
+        }));
     };
+    let prev_summary = p
+        .summary_index
+        .and_then(|i| msgs[i].content.as_deref())
+        .map(|c| {
+            c.trim_start_matches(compression::FAZIT_CHECKPOINT_MARKER)
+                .trim_start_matches(compression::COMPACTION_MARKER)
+                .trim()
+                .to_string()
+        });
+    let middle: Vec<Message> = (p.head_end..p.tail_start)
+        .filter(|&i| Some(i) != p.summary_index)
+        .map(|i| msgs[i].clone())
+        .collect();
+    let middle_ids: Vec<i64> = (p.head_end..p.tail_start)
+        .filter(|&i| Some(i) != p.summary_index)
+        .map(|i| msgs_with_ids[i].0)
+        .collect();
+    if middle_ids.is_empty() {
+        return Ok(json!({
+            "ok": false,
+            "reason": "zu wenige komprimierbare Nachrichten"
+        }));
+    }
+    let summary_rowid = p.summary_index.map(|i| msgs_with_ids[i].0);
+    let saved_tokens = p.middle_tokens;
 
-    let turns_text = compression::render_turns(&middle);
-    let prompt = compression::build_summary_prompt(prev_summary.as_deref(), &turns_text);
-    let summary = match request_compression_summary(
+    let turns_text = if comp_mode == compression::CompressionMode::Fazit {
+        compression::render_turns_visible_fazit(&middle)
+    } else {
+        compression::render_turns(&middle)
+    };
+    let prompt = if comp_mode == compression::CompressionMode::Fazit {
+        compression::build_fazit_summary_prompt(prev_summary.as_deref(), &turns_text)
+    } else {
+        compression::build_summary_prompt(prev_summary.as_deref(), &turns_text)
+    };
+    let (raw_summary, used_fallback) = match request_compression_summary(
         &provider,
         &comp_model,
         &main_model,
@@ -697,33 +735,110 @@ pub async fn compress_session_manual(db: &Arc<StateDb>, session_id: &str) -> Res
     )
     .await
     {
-        CompSummaryOutcome::Summary(s) => s,
-        CompSummaryOutcome::Empty => anyhow::bail!("Kompression: leere Antwort vom Modell"),
-        CompSummaryOutcome::Failed(e) => anyhow::bail!("Kompression fehlgeschlagen: {e}"),
+        CompSummaryOutcome::Summary(s) => (s, false),
+        CompSummaryOutcome::Empty => {
+            hermes_state::runtime_log::append_log(
+                "WARN",
+                "compression",
+                &format!(
+                    "Manuelle Kompression ({session_id}): leere Antwort vom Modell '{comp_model}' — nutze lokalen Deterministik-Checkpoint"
+                ),
+            );
+            (
+                compression::build_deterministic_compaction_fallback(
+                    prev_summary.as_deref(),
+                    &middle,
+                    comp_cfg.summary_max_chars,
+                ),
+                true,
+            )
+        }
+        CompSummaryOutcome::Failed(e) => {
+            hermes_state::runtime_log::append_log(
+                "WARN",
+                "compression",
+                &format!(
+                    "Manuelle Kompression ({session_id}): LLM-Aufruf fehlgeschlagen ({e}) — nutze lokalen Deterministik-Checkpoint"
+                ),
+            );
+            (
+                compression::build_deterministic_compaction_fallback(
+                    prev_summary.as_deref(),
+                    &middle,
+                    comp_cfg.summary_max_chars,
+                ),
+                true,
+            )
+        }
         CompSummaryOutcome::Cancelled => anyhow::bail!("Kompression abgebrochen"),
     };
-    let summary = compression::truncate_chars(&summary, comp_cfg.summary_max_chars);
+    let summary = compression::truncate_chars(&raw_summary, comp_cfg.summary_max_chars);
 
-    let deactivated = db.deactivate_messages(session_id, &middle_ids).unwrap_or(0);
-    if let Some(rowid) = summary_rowid {
-        let _ = db.update_message_content(
-            rowid,
-            &format!("{}{}", compression::COMPACTION_MARKER, summary),
-        );
-    } else {
-        let summary_msg = Message {
-            id: uuid::Uuid::new_v4().to_string(),
-            role: Role::System,
-            content: Some(format!("{}{}", compression::COMPACTION_MARKER, summary)),
-            reasoning: None,
-            tool_call_id: None,
-            tool_calls: None,
-            name: None,
-            attachments: None,
-            timestamp: chrono::Utc::now(),
-        };
-        let _ = db.append_message(session_id, &summary_msg);
+    // Audit M-1: Post-Await TOCTOU-Prüfung — falls während der asynchronen LLM-Zusammenfassung
+    // ein neuer Turn gestartet oder der Verlauf verändert wurde, sauber abbrechen ohne zu überschreiben.
+    if is_turn_active(session_id) {
+        return Ok(json!({
+            "ok": false,
+            "reason": "Während der Komprimierung wurde ein neuer Turn gestartet — Komprimierung verworfen, um den laufenden Turn nicht zu überschreiben."
+        }));
     }
+    let current_msgs_with_ids = db.get_messages_with_ids(session_id)?;
+    if current_msgs_with_ids.len() != snapshot_count
+        || current_msgs_with_ids.last().map(|(id, _)| *id) != snapshot_last_id
+    {
+        return Ok(json!({
+            "ok": false,
+            "reason": "Session-Verlauf wurde während der Komprimierung verändert — bitte erneut komprimieren."
+        }));
+    }
+
+    let (deactivated, _summary_row) = db.persist_compaction_summary(
+        session_id,
+        summary_rowid,
+        &middle_ids,
+        &format!("{}{}", compression::COMPACTION_MARKER, summary),
+    )?;
+
+    let remaining_msgs = db.get_messages(session_id).unwrap_or_default();
+    let frozen_sys = db
+        .get_session_system_prompt(session_id)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let sys_baseline = if frozen_sys.trim().is_empty() {
+        2_048usize
+    } else {
+        0usize
+    };
+    let new_active_tokens =
+        (compression::estimate_history_tokens(&frozen_sys, &remaining_msgs) + sys_baseline) as u64;
+    let _ = db.set_session_last_prompt_tokens(session_id, new_active_tokens as i64);
+
+    let (inp_tok, outp_tok, _, api_calls) = db
+        .get_session_token_details(session_id)
+        .unwrap_or((0, 0, new_active_tokens as i64, 0));
+    emit_agent_event(json!({
+        "type": "context_compressed",
+        "session_id": session_id,
+        "trigger": "manual",
+        "model": comp_model,
+        "deactivated": deactivated,
+        "saved_tokens": saved_tokens,
+        "new_active_tokens": new_active_tokens,
+        "used_fallback": used_fallback,
+        "timestamp": chrono::Utc::now().to_rfc3339()
+    }));
+    emit_agent_event(json!({
+        "type": "session_usage",
+        "session_id": session_id,
+        "prompt_tokens": inp_tok,
+        "completion_tokens": outp_tok,
+        "total_tokens": inp_tok.saturating_add(outp_tok),
+        "last_prompt_tokens": new_active_tokens,
+        "api_calls": api_calls,
+        "model": comp_model,
+        "timestamp": chrono::Utc::now().to_rfc3339()
+    }));
 
     Ok(json!({
         "ok": true,
@@ -731,6 +846,8 @@ pub async fn compress_session_manual(db: &Arc<StateDb>, session_id: &str) -> Res
         "model": comp_model,
         "deactivated_messages": deactivated,
         "saved_tokens": saved_tokens,
+        "new_active_tokens": new_active_tokens,
+        "used_fallback": used_fallback,
     }))
 }
 
@@ -745,6 +862,7 @@ impl Drop for TurnGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hermes_types::Role;
 
     #[tokio::test]
     async fn interrupt_steer_and_pause_resume_work_cooperatively() {
@@ -853,6 +971,125 @@ mod tests {
             bodies[1].get("reasoning_effort").is_none(),
             "second attempt must omit reasoning_effort: {}",
             bodies[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn compress_session_manual_falls_back_updates_tokens_keeps_order_and_blocks_active_turn() {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let sid = format!("sess-manual-compact-{}", uuid::Uuid::new_v4());
+        db.create_session(&sid, "chat", Some("qwen4-35b-a3b")).unwrap();
+        // Point endpoint to a closed local port to force deterministic local fallback.
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+        db.set_config("model.provider", "custom").unwrap();
+        db.set_config("custom.endpoint.url", &format!("http://127.0.0.1:{closed_port}/v1"))
+            .unwrap();
+        db.set_config("agent.timeout", "2").unwrap();
+        db.record_session_usage_with_context(&sid, "qwen4-35b-a3b", 307_000, 5_000, 307_000, 5)
+            .unwrap();
+
+        for i in 0..4 {
+            let u = Message {
+                id: uuid::Uuid::new_v4().to_string(),
+                role: Role::User,
+                content: Some(format!("Turn {i}: Frage {}", "a".repeat(600))),
+                reasoning: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                attachments: None,
+                timestamp: chrono::Utc::now(),
+            };
+            let a = Message {
+                id: uuid::Uuid::new_v4().to_string(),
+                role: Role::Assistant,
+                content: Some(format!("Turn {i}: Antwort {}", "b".repeat(600))),
+                reasoning: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                attachments: None,
+                timestamp: chrono::Utc::now(),
+            };
+            db.append_message(&sid, &u).unwrap();
+            db.append_message(&sid, &a).unwrap();
+        }
+
+        // 1. Active turn guard must refuse concurrent manual compaction cleanly.
+        {
+            let (handle, _rx) = register_turn(&sid);
+            let _guard = TurnGuard(sid.clone(), handle);
+            let blocked = compress_session_manual(&db, &sid).await.unwrap();
+            assert_eq!(blocked["ok"], false);
+            assert!(
+                blocked["reason"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("laufenden Turns")
+            );
+        }
+
+        // 2. Manual compaction succeeds via local fallback, drops last_prompt_tokens, and keeps summary before tail.
+        let res = compress_session_manual(&db, &sid).await.unwrap();
+        assert_eq!(res["ok"], true, "expected fallback success: {res}");
+        assert_eq!(res["used_fallback"], true);
+        let new_tokens = res["new_active_tokens"].as_u64().unwrap_or(0);
+        assert!(
+            new_tokens > 0 && new_tokens < 50_000,
+            "expected drastically reduced active tokens, got {new_tokens}"
+        );
+        let (_, _, db_lpt, _) = db.get_session_token_details(&sid).unwrap();
+        assert_eq!(db_lpt as u64, new_tokens);
+
+        let active_msgs = db.get_messages(&sid).unwrap();
+        let summary_pos = active_msgs
+            .iter()
+            .position(|m| {
+                m.role == Role::System
+                    && m.content
+                        .as_deref()
+                        .unwrap_or("")
+                        .starts_with(compression::COMPACTION_MARKER)
+            })
+            .expect("compaction summary must be present");
+        assert!(
+            summary_pos > 0 && summary_pos < active_msgs.len() - 1,
+            "summary must sit chronologically between head and tail (pos={summary_pos}, len={})",
+            active_msgs.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn compress_session_manual_rejects_overlapping_compaction_guard() {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let sid = format!("sess-compact-guard-{}", uuid::Uuid::new_v4());
+        db.create_session(&sid, "chat", Some("qwen4-35b-a3b")).unwrap();
+
+        {
+            let guard = try_acquire_compaction_guard(&sid)
+                .expect("first compaction guard acquisition must succeed");
+            assert!(
+                try_acquire_compaction_guard(&sid).is_none(),
+                "second overlapping compaction guard on same session must be rejected"
+            );
+            let blocked = compress_session_manual(&db, &sid).await.unwrap();
+            assert_eq!(blocked["ok"], false);
+            assert!(
+                blocked["reason"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("läuft bereits eine Komprimierung"),
+                "expected active compaction rejection reason, got: {blocked}"
+            );
+            drop(guard);
+        }
+
+        let reacquired = try_acquire_compaction_guard(&sid);
+        assert!(
+            reacquired.is_some(),
+            "compaction guard must be released cleanly on Drop"
         );
     }
 }

@@ -568,6 +568,7 @@ pub fn spawn_turn(state: AppState, job: TurnJob) {
                             "aborted": turn.aborted,
                             "tps": turn.tps,
                             "duration_secs": turn.duration_secs,
+                            "assistant_message_id": turn.assistant_message_id,
                             "usage": usage,
                             "timestamp": chrono::Utc::now().to_rfc3339()
                         })

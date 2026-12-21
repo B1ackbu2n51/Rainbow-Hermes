@@ -1311,6 +1311,382 @@ pub(super) async fn request_live_host_one_shot_approval(
     }
 }
 
+/// Parst `permissions.allow_manual_override` (Produktiv-Default: `true`).
+pub(crate) fn parse_allow_manual_override_config(raw: Option<&str>) -> bool {
+    raw.map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "off" | "no"))
+        .unwrap_or(true)
+}
+
+/// Prüft, ob manuelle 1-Shot-Ausnahmefreigaben aktiv sind.
+/// In `#[cfg(test)]` ist der Default opt-in (`permissions.allow_manual_override=true`),
+/// damit parallele Unit-Tests mit prozessglobalem `AGENT_EVENT_HOOK` niemals headless Tests
+/// auf anderen Threads beeinflussen; in Produktion (`!cfg!(test)`) gilt Default `true`.
+pub(crate) fn is_manual_override_enabled(configs: &std::collections::HashMap<String, String>) -> bool {
+    let raw = configs.get("permissions.allow_manual_override").map(String::as_str);
+    if cfg!(test) {
+        raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "on" | "yes"))
+    } else {
+        parse_allow_manual_override_config(raw)
+    }
+}
+
+/// Liefert die unveränderliche Liste kritischer `DEFAULT_BLOCKED_PATHS`-Muster (alle Einträge
+/// aus `hermes_tools::guardrails::DEFAULT_BLOCKED_PATHS` außer den 6 `.env`-Mustern, plus
+/// zusätzliche kritische System-/Credential-Dateien). Niemals durch manuelle 1-Shot-Freigaben
+/// abschwächbar (Audit C-1).
+pub(crate) fn critical_blocked_paths_list() -> Vec<String> {
+    const NON_CRITICAL_ENV_DEFAULTS: &[&str] = &[
+        ".env",
+        r"*\.env",
+        "*.env",
+        ".env.*",
+        r"*\.env.*",
+        "*.env.*",
+    ];
+    let mut out: Vec<String> = hermes_tools::guardrails::DEFAULT_BLOCKED_PATHS
+        .iter()
+        .filter(|pat| !NON_CRITICAL_ENV_DEFAULTS.contains(*pat))
+        .map(|s| (*s).to_string())
+        .collect();
+    for extra in [
+        "authorized_keys",
+        r"*\authorized_keys",
+        "/etc/gshadow",
+        "/etc/sudoers",
+        "ntds.dit",
+        r"*\ntds.dit",
+    ] {
+        out.push(extra.to_string());
+    }
+    out
+}
+
+/// Setzt `guard.blocked_paths` nach einer genehmigten manuellen 1-Shot-Ausnahmefreigabe auf
+/// ausschließlich die vollständige unveränderliche kritische Secret-Blockliste zurück (Audit C-1).
+pub(crate) fn retain_only_critical_blocked_paths(guard: &mut hermes_tools::GuardrailConfig) {
+    guard.blocked_paths = critical_blocked_paths_list();
+}
+
+/// Normalisiert einen Pfad lexikalisch unter vollständiger Auflösung von `.` und `..` (ohne Symlinks
+/// zu folgen) und liefert Kleinbuchstaben mit `/`-Trennern.
+fn collapse_lexical_path_lower(path: &std::path::Path) -> String {
+    use std::path::Component;
+    let mut prefix_str = String::new();
+    let mut has_root = false;
+    let mut parts: Vec<String> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => {
+                prefix_str = p.as_os_str().to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+            }
+            Component::RootDir => {
+                has_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !parts.is_empty() && parts.last().map(String::as_str) != Some("..") {
+                    parts.pop();
+                } else if !has_root {
+                    parts.push("..".to_string());
+                }
+            }
+            Component::Normal(seg) => {
+                parts.push(seg.to_string_lossy().to_ascii_lowercase());
+            }
+        }
+    }
+    let mut out = String::new();
+    if !prefix_str.is_empty() {
+        out.push_str(&prefix_str);
+    }
+    if has_root {
+        out.push('/');
+    }
+    out.push_str(&parts.join("/"));
+    out
+}
+
+/// Prüft nach `..`-Kollabierung UND optionaler Kanonisierung, ob `path_or_target` in den
+/// geschützten internen Hermes-State-Root fällt (z. B. `hermes.db`, `.master.key`, `auth.json`,
+/// `vault`, `configs`). Nur `..`-freie isolierte Unterordner (`sandboxes/`, `attachments/`,
+/// `skills/`, `profiles/<name>/sandboxes/`, `profiles/<name>/attachments/`) sind ausgenommen (Audit C-1).
+pub(crate) fn is_path_in_protected_hermes_state_root(
+    path_or_target: &str,
+    project_dir: Option<&str>,
+) -> bool {
+    let raw = path_or_target.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    let raw_p = std::path::Path::new(raw);
+    let abs_candidate = if raw_p.is_absolute() {
+        raw_p.to_path_buf()
+    } else if let Some(base) = project_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        std::path::Path::new(base).join(raw_p)
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(raw_p)
+    } else {
+        raw_p.to_path_buf()
+    };
+
+    let state_root_path = wp12_state_root();
+    let mut roots: Vec<String> = vec![collapse_lexical_path_lower(&state_root_path)];
+    if let Ok(canon_root) = std::fs::canonicalize(&state_root_path) {
+        let cr = collapse_lexical_path_lower(&canon_root);
+        let stripped = cr.strip_prefix("//?/").unwrap_or(&cr).to_string();
+        if !roots.contains(&stripped) {
+            roots.push(stripped);
+        }
+    }
+
+    let mut candidates: Vec<String> = vec![collapse_lexical_path_lower(&abs_candidate)];
+    if let Ok(canon_target) = std::fs::canonicalize(&abs_candidate) {
+        let ct = collapse_lexical_path_lower(&canon_target);
+        let stripped = ct.strip_prefix("//?/").unwrap_or(&ct).to_string();
+        if !candidates.contains(&stripped) {
+            candidates.push(stripped);
+        }
+    }
+
+    for cand in &candidates {
+        for root in &roots {
+            let root_trim = root.trim_end_matches('/');
+            if root_trim.is_empty() {
+                continue;
+            }
+            if cand == root_trim || cand.starts_with(&format!("{root_trim}/")) {
+                let rel = cand
+                    .strip_prefix(root_trim)
+                    .unwrap_or("")
+                    .trim_start_matches('/');
+                if rel.is_empty() {
+                    return true;
+                }
+                let segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+                if segs.contains(&"..") {
+                    return true;
+                }
+                let is_safe_isolated = match segs.as_slice() {
+                    ["sandboxes", ..] | ["attachments", ..] | ["skills", ..] => true,
+                    ["profiles", prof, "sandboxes", ..]
+                    | ["profiles", prof, "attachments", ..]
+                        if !prof.is_empty() =>
+                    {
+                        true
+                    }
+                    _ => false,
+                };
+                if !is_safe_isolated {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Prüft strukturell auf dem Dateisystem, ob irgendeine existierende Komponente von `path_str`
+/// ein Symlink oder Reparse-Point (Windows Junction) ist (Audit M-2).
+pub(crate) fn has_any_symlink_or_reparse_in_chain(path_str: &str) -> bool {
+    let trimmed = path_str.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let p = std::path::Path::new(trimmed);
+    let mut cur = std::path::PathBuf::new();
+    for comp in p.components() {
+        cur.push(comp.as_os_str());
+        if let Ok(meta) = std::fs::symlink_metadata(&cur)
+            && hermes_tools::GuardrailConfig::is_symlink_or_reparse_at(&cur, &meta)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strukturelle Prüfung (Audit C-1 + M-2), ob ein fehlgeschlagener Host-Pfad-Check ausschließlich
+/// an einer überschreibbaren Sandbox-/RO-/Non-Critical-Blockliste lag — NIEMALS an kritischen
+/// Secrets (`DEFAULT_BLOCKED_PATHS` abzgl. `.env*`), Hermes-State-Root, Symlinks/Junctions,
+/// UNC-/Device-/Drive-Relative-Pfaden, ungültigem `sandbox_mode`, `/attachments`, `/skills`
+/// (bei Schreibzugriff) oder fremden `/sandboxes`.
+pub(crate) fn is_overridable_host_path_violation(
+    base: &hermes_tools::GuardrailConfig,
+    resolved_host_path: &str,
+    is_write: bool,
+) -> bool {
+    if base.validate_sandbox_mode().is_err() {
+        return false;
+    }
+    if is_write
+        && (base.is_path_in_skills_area(resolved_host_path)
+            || base.is_path_in_attachments_area(resolved_host_path))
+    {
+        return false;
+    }
+    if is_path_in_protected_hermes_state_root(resolved_host_path, base.project_dir.as_deref()) {
+        return false;
+    }
+    let effective_chain_path = if !std::path::Path::new(resolved_host_path).is_absolute()
+        && let Some(proj) = base.project_dir.as_deref()
+    {
+        std::path::Path::new(proj)
+            .join(resolved_host_path)
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        resolved_host_path.to_string()
+    };
+    if has_any_symlink_or_reparse_in_chain(&effective_chain_path) {
+        return false;
+    }
+    let mut crit = base.clone();
+    retain_only_critical_blocked_paths(&mut crit);
+    crit.sandbox_mode = "unrestricted".to_string();
+    crit.sandbox_workspace_readonly = false;
+    crit.workspace_lease_only = false;
+    if is_write {
+        crit.write_allowed_host(resolved_host_path).is_ok()
+    } else {
+        crit.read_allowed_host(resolved_host_path).is_ok()
+    }
+}
+
+/// Prüft strukturell (via `is_credential_store_command` + kritischem `GuardrailConfig::command_blocked_path_reason`
+/// inkl. Quote-Coalescing, POSIX/PS-De-Escaping und Home/AppData-Expansion), ob ein Befehl oder
+/// Python-Snippet ein nicht-überschreibbares OS-Credential-Store- oder kritisches Secret-Ziel anspricht (Audit C-1).
+pub(crate) fn is_non_overridable_command_secret(
+    base: &hermes_tools::GuardrailConfig,
+    cmd_or_code: &str,
+) -> bool {
+    if hermes_tools::guardrails::is_credential_store_command(cmd_or_code).is_some() {
+        return true;
+    }
+    let mut crit = base.clone();
+    retain_only_critical_blocked_paths(&mut crit);
+    if crit.command_blocked_path_reason(cmd_or_code).is_some() {
+        return true;
+    }
+    // Zusätzlich direkten Verweis auf custom `RUSTY_HERMES_STATE_ROOT` abfangen
+    let state_root_low = wp12_state_root()
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if !state_root_low.is_empty() {
+        let cmd_norm = cmd_or_code.replace('\\', "/").to_ascii_lowercase();
+        for (idx, _) in cmd_norm.match_indices(&state_root_low) {
+            let rest = &cmd_norm[idx + state_root_low.len()..];
+            let safe_sub = !cmd_norm.contains("..")
+                && (rest.starts_with("/sandboxes/")
+                    || rest.starts_with("/attachments/")
+                    || rest.starts_with("/skills/"));
+            if !safe_sub {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Manuelle 1-Shot-Ausnahmefreigabe für nicht standardmäßig erlaubte Befehle, Tools oder Pfade:
+/// ignoriert `APPROVED_PATTERNS` und `command_allowlist`, speichert niemals dauerhafte Patterns
+/// oder Whitelist-Einträge und markiert das Approval-Payload eindeutig mit
+/// `guardrail_override: true, one_shot_only: true`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn request_guardrail_override_one_shot_approval(
+    db: &Arc<StateDb>,
+    session_id: &str,
+    name: &str,
+    input_summary: &str,
+    args: &Value,
+    override_kind: &str,
+    override_label_de: &str,
+    override_reason: &str,
+    approval_reasons: &[String],
+    is_live_host: bool,
+    cwd: Option<&str>,
+    timeout_secs: u64,
+) -> std::result::Result<(), String> {
+    let mut details =
+        build_approval_details(name, args).unwrap_or_else(|| json!({ "kind": "command" }));
+    let reasons_vec: Vec<String> = if approval_reasons.is_empty() {
+        vec![format!(
+            "Nicht standardmäßig erlaubt ({override_label_de}): {override_reason}"
+        )]
+    } else {
+        approval_reasons.to_vec()
+    };
+    if let Some(obj) = details.as_object_mut() {
+        obj.insert("one_shot_only".to_string(), json!(true));
+        obj.insert("guardrail_override".to_string(), json!(true));
+        obj.insert("override_kind".to_string(), json!(override_kind));
+        obj.insert("override_label".to_string(), json!(override_label_de));
+        obj.insert("override_reason".to_string(), json!(override_reason));
+        obj.insert("approval_reasons".to_string(), json!(reasons_vec));
+        if is_live_host {
+            obj.insert("live_host".to_string(), json!(true));
+        }
+        if let Some(d) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("cwd".to_string(), json!(d));
+        }
+    }
+    match approval::request_approval_with_details(
+        session_id,
+        name,
+        input_summary,
+        approval::RiskLevel::Dangerous,
+        timeout_secs,
+        Some(details),
+    )
+    .await
+    {
+        Some(approval::ApprovalDecision::Approve)
+        | Some(approval::ApprovalDecision::ApprovePattern)
+        | Some(approval::ApprovalDecision::ApproveAllowlist) => {
+            // Niemals Pattern oder Whitelist merken — Ausnahmefreigaben sind strikt 1-Shot!
+            let _ = db.record_audit_event(
+                Some(session_id),
+                "guardrail_override",
+                "approved_one_shot",
+                Some(name),
+                Some("dangerous"),
+                &format!("[{override_kind}] {override_reason} :: {input_summary}"),
+            );
+            hermes_state::runtime_log::append_log(
+                "WARN",
+                "guardrail_override",
+                &format!(
+                    "1-Shot manual override APPROVED for tool='{name}' kind='{override_kind}' session='{session_id}'"
+                ),
+            );
+            Ok(())
+        }
+        Some(approval::ApprovalDecision::Deny) => {
+            let _ = db.record_audit_event(
+                Some(session_id),
+                "guardrail_override",
+                "denied",
+                Some(name),
+                Some("dangerous"),
+                &format!("[{override_kind}] {override_reason} :: {input_summary}"),
+            );
+            Err("Aktion abgelehnt: Der Nutzer hat die manuelle Ausnahmefreigabe verweigert. Führe keine gleichwertige Aktion ohne erneute Bestätigung aus.".to_string())
+        }
+        None => {
+            let _ = db.record_audit_event(
+                Some(session_id),
+                "guardrail_override",
+                "timeout",
+                Some(name),
+                Some("dangerous"),
+                &format!("[{override_kind}] {override_reason} :: {input_summary}"),
+            );
+            Err("Aktion abgelehnt: Die Wartezeit für die manuelle Ausnahmefreigabe ist abgelaufen. Führe keine gleichwertige Aktion ohne erneute Bestätigung aus.".to_string())
+        }
+    }
+}
+
 /// Edge-Case #5: Prüft streng (kanonisiert, nur reguläre Bilddateien, keine gesperrten Pfade),
 /// ob `raw` auf einen Hermes-eigenen `computer_use`- oder `screenshots/`-Screenshot zeigt,
 /// den `vision_analyze` auch im `sandbox_mode=project` schreibgeschützt lesen darf.
@@ -1400,6 +1776,7 @@ mod edge_case_tests {
 
     #[tokio::test]
     async fn audit02_and_audit03_live_host_credential_dump_and_strict_workspace_preset_are_blocked() {
+        let _hook_lock = crate::tests::event_hook_test_lock().await;
         let db = Arc::new(StateDb::open_in_memory().unwrap());
         let sid = format!("s-audit-td-{}", uuid::Uuid::new_v4());
         db.create_session(&sid, "desktop", Some("qwen4-35b-a3b")).unwrap();
@@ -1456,6 +1833,7 @@ mod edge_case_tests {
 
     #[tokio::test]
     async fn v055_live_lease_opens_host_fs_and_shell_respecting_approval_mode_and_blocked_paths() {
+        let _hook_lock = crate::tests::event_hook_test_lock().await;
         let db = Arc::new(StateDb::open_in_memory().unwrap());
         let sid = format!("s-v055-live-lease-{}", uuid::Uuid::new_v4());
         db.create_session(&sid, "desktop", Some("qwen4-35b-a3b")).unwrap();

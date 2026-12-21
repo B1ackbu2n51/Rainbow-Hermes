@@ -86,14 +86,14 @@
 
 <!-- __WARN_BANNER__ -->
 <div class="warn-banner" id="warnBanner" onclick="this.classList.toggle('open')">
-  ⚠️ <b>AMTLICHE WARNUNG</b> – <span class="wb-when">Gültigkeitszeitraum eintragen</span> &nbsp;<span style="color:var(--muted);font-size:.8rem">(klicken zum Aufklappen)</span>
-  <div class="detail"><span class="wb-detail">Warnungstext eintragen. Bei KEINER Warnung: div-Klasse auf "warn-banner ok" stellen, Text z. B. "Keine amtlichen Wetterwarnungen aktiv."</span></div>
+  <span class="wb-when">⚠️ <b>AMTLICHE WARNUNG</b> – Gültigkeitszeitraum eintragen</span> &nbsp;<span style="color:var(--muted);font-size:.8rem">(klicken zum Aufklappen)</span>
+  <div class="detail"><span class="wb-detail">Warnungstext eintragen. Bei KEINER Warnung: div-Klasse auf "warn-banner ok" stellen, wb-when auf "✅ <b>KEINE WARNUNG</b> – Keine amtlichen Wetterwarnungen aktiv." setzen.</span></div>
 </div>
 
 <nav class="tabs">
-  <button class="active" onclick="showTab('morgen',this)">📅 Morgen (stündlich)</button>
-  <button onclick="showTab('woche',this)">🗓️ 7 Tage</button>
-  <button onclick="showTab('tipps',this)">💡 Tipps &amp; Warnung</button>
+  <button id="tab-btn-morgen" class="active" onclick="showTab('morgen',this)">📅 Morgen (stündlich)</button>
+  <button id="tab-btn-woche" class="" onclick="showTab('woche',this)">🗓️ 7 Tage</button>
+  <button id="tab-btn-tipps" class="" onclick="showTab('tipps',this)">💡 Tipps &amp; Warnung</button>
 </nav>
 
 <section class="tab active" id="tab-morgen">

@@ -2237,7 +2237,7 @@ impl GuardrailConfig {
                 return None;
             }
             Some(format!(
-                "Befehl blockiert (permissions.prevent_destructive): destruktives Pattern erkannt — {} ({}) — Hinweis: Führe nicht-destruktive Teile des Befehls (z. B. Build/Test) sofort separat ohne den rekursiven Löschbefehl aus, statt den Turn abzubrechen.",
+                "Befehl blockiert (permissions.prevent_destructive): destruktives Pattern erkannt — {} ({}) — Hinweis: Führe nicht-destruktive Teile des Befehls (z. B. Build/Test) sofort separat ohne den rekursiven Löschbefehl aus, statt den Turn abzubrechen. Temporäre Test-Ordner unter %LOCALAPPDATA%\\rusty-hermes\\scratch\\<unterordner> dürfen als einzelner Remove-Item -Recurse -Force Befehl (ohne Verkettung ;/|/&) bereinigt werden.",
                 pattern_label,
                 cmd.chars().take(120).collect::<String>()
             ))

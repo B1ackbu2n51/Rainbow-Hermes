@@ -35,7 +35,7 @@ pub use schema::SCHEMA_SQL;
 pub use swapped::{SwappedDb, current_scoped_profile_db, scope_profile_db, sync_scope_profile_db};
 pub use types::*;
 
-const CURRENT_SCHEMA_VERSION: i64 = 2;
+const CURRENT_SCHEMA_VERSION: i64 = 3;
 const READ_POOL_SIZE: usize = 4;
 
 fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
@@ -127,6 +127,20 @@ pub(crate) fn run_migrations(conn: &Connection) -> Result<()> {
                 "messages",
                 "tps",
                 "ALTER TABLE messages ADD COLUMN tps REAL;",
+            )?;
+        }
+        if ver < 3 {
+            ensure_column(
+                conn,
+                "sessions",
+                "fork_point_msg_id",
+                "ALTER TABLE sessions ADD COLUMN fork_point_msg_id INTEGER;",
+            )?;
+            ensure_column(
+                conn,
+                "sessions",
+                "parent_fork_msg_id",
+                "ALTER TABLE sessions ADD COLUMN parent_fork_msg_id INTEGER;",
             )?;
         }
         conn.execute("DELETE FROM schema_version", [])?;

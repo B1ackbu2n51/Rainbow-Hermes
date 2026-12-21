@@ -1,9 +1,9 @@
 use crate::delegation::{
-    DELEGATION_RUNNING, DelegationJob, SessionSubagentPolicy, clear_child_session_overrides,
-    clear_session_delegation, get_child_session_overrides, get_session_subagent_policy,
-    queue_delegation_job, register_child_root, register_child_session_overrides,
-    release_tree_spawn_on_error, resolve_root_session, set_session_subagent_policy,
-    track_session_delegation, try_reserve_tree_spawn,
+    DELEGATION_QUEUED, DELEGATION_RUNNING, DelegationJob, SessionSubagentPolicy,
+    clear_child_session_overrides, clear_session_delegation, get_child_session_overrides,
+    get_session_subagent_policy, queue_delegation_job, register_child_root,
+    register_child_session_overrides, release_tree_spawn_on_error, resolve_root_session,
+    set_session_subagent_policy, track_session_delegation, try_reserve_tree_spawn,
 };
 use crate::delegation_matrix::{
     apply_subagent_policy_overrides, effective_delegation_matrix, infer_toolset_from_role,
@@ -32,6 +32,40 @@ use std::sync::Arc;
 
 mod helpers;
 pub use helpers::*;
+
+/// P0-8: Serialisiert lokale `vision_analyze`-Aufrufe gegen den lokalen KV-Cache-Server.
+static LOCAL_VISION_SEMAPHORE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+/// P0-7: Normalisiert `file://`-URLs und optionale `?query`/`#fragment`-Suffixe vor
+/// `resolve_virtual_path` und der Windows-ADS-Prüfung (`:`).
+fn normalize_local_file_arg(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
+        let (base, query_opt) = match without_frag.split_once('?') {
+            Some((a, q)) => (
+                a.trim(),
+                (!q.trim().is_empty()).then(|| q.trim().to_string()),
+            ),
+            None => (without_frag.trim(), None),
+        };
+        if let Some(local_p) = hermes_tools::desktop_ui::local_fs_path(base) {
+            return (local_p.to_string_lossy().into_owned(), query_opt);
+        }
+        return (base.to_string(), query_opt);
+    }
+    if let Some((before_q, after_q)) = trimmed.split_once('?') {
+        let q_only = after_q.split('#').next().unwrap_or(after_q).trim();
+        let before_trim = before_q.trim();
+        if !before_trim.is_empty() && !std::path::Path::new(trimmed).exists() {
+            return (
+                before_trim.to_string(),
+                (!q_only.is_empty()).then(|| q_only.to_string()),
+            );
+        }
+    }
+    (trimmed.to_string(), None)
+}
 
 fn is_config_truthy(configs: &HashMap<String, String>, key: &str) -> bool {
     configs
@@ -521,27 +555,73 @@ async fn execute_tool_guarded_inner(
     approval_timeout_secs: u64,
     guardrails: &hermes_tools::GuardrailConfig,
 ) -> (String, String) {
-    // M-07 + A-08: Unbekannte (halluzinierte) Tool-Namen mit strukturierter Selbstkorrektur beantworten;
-    // bekannte, aber deaktivierte Toolsets klar als Toolset-Toggle melden.
-    if !allowed_tools.contains(name) {
-        if !is_known_tool_name(name) {
-            let msg = json!({
-                "ok": false,
-                "error": format!("Unbekanntes Tool '{}'", name),
-                "hint": "Verwende nur verfügbare Tool-Namen aus den Tool-Definitionen.",
-                "suggestions": closest_tool_names(name, allowed_tools, 5),
-            })
-            .to_string();
-            audit_guardrail_block(db, session_id, name, "unknown_tool", &msg);
-            return (name.to_string(), msg);
+    // M-07 + A-08: Unbekannte (halluzinierte) Tool-Namen sofort mit strukturierter Selbstkorrektur ablehnen.
+    // Bekannte, aber im Toolset deaktivierte Tools können bei aktiver Desktop-UI per roter 1-Shot-Ausnahmefreigabe
+    // angefragt werden (streng erst NACH allen harten Zero-Trust-Prüfungen!).
+    if !allowed_tools.contains(name) && !is_known_tool_name(name) {
+        let msg = json!({
+            "ok": false,
+            "error": format!("Unbekanntes Tool '{}'", name),
+            "hint": "Verwende nur verfügbare Tool-Namen aus den Tool-Definitionen.",
+            "suggestions": closest_tool_names(name, allowed_tools, 5),
+        })
+        .to_string();
+        audit_guardrail_block(db, session_id, name, "unknown_tool", &msg);
+        return (name.to_string(), msg);
+    }
+
+    // Live-Sync: Configs & Session-Grenzen früh auflösen, damit sowohl deaktivierte Toolsets als auch
+    // Guardrail-Ausnahmefreigaben exakt denselben Zero-Trust-Kontext verwenden.
+    let mut all_configs = db.get_all_configs().unwrap_or_default();
+    if let Some(child_ov) = get_child_session_overrides(session_id) {
+        for (k, v) in child_ov {
+            all_configs.insert(k, v);
         }
+    }
+    let live_db_mode = all_configs
+        .get("security.approval_mode")
+        .or_else(|| all_configs.get("permissions.approval_mode"))
+        .or_else(|| all_configs.get("approvals.mode"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let root_sid = resolve_root_session(session_id);
+    let is_external_protocol_only = session_id == "mcp-server"
+        || session_id.starts_with("acp")
+        || root_sid == "mcp-server"
+        || root_sid.starts_with("acp");
+    let is_external_boundary =
+        crate::turn_loop::is_external_protocol_or_platform_session(session_id)
+            || crate::turn_loop::is_external_protocol_or_platform_session(&root_sid)
+            || is_config_truthy(&all_configs, "security.parent_external_protocol");
+    let has_live_ui_hook = !is_external_protocol_only
+        && (!cfg!(test) || live_db_mode.is_some())
+        && clarify_lock(&AGENT_EVENT_HOOK).is_some();
+    let is_subagent_dispatch = session_id.starts_with("subagent_")
+        || root_sid != session_id
+        || crate::delegation::get_child_session_overrides(session_id).is_some()
+        || is_config_truthy(&all_configs, "security.subagent_deny_mutating")
+        || is_config_truthy(&all_configs, "_subagent.readonly")
+        || db
+            .get_session_meta(session_id)
+            .is_some_and(|m| m.source.eq_ignore_ascii_case("delegation"));
+    let allow_manual_override_cfg = is_manual_override_enabled(&all_configs);
+    let can_prompt_manual_override =
+        has_live_ui_hook && !is_external_boundary && !is_subagent_dispatch && allow_manual_override_cfg;
+    let mut manual_override_approved = false;
+
+    let pending_toolset_disabled_reason: Option<String> = if !allowed_tools.contains(name) {
         let msg = format!(
             "Tool '{}' ist in den Einstellungen deaktiviert (Toolset-Toggle).",
             name
         );
-        audit_guardrail_block(db, session_id, name, "gate", &msg);
-        return (name.to_string(), msg);
-    }
+        if !can_prompt_manual_override {
+            audit_guardrail_block(db, session_id, name, "gate", &msg);
+            return (name.to_string(), msg);
+        }
+        Some(msg)
+    } else {
+        None
+    };
 
     // M-03: Ungültige Tool-Argumente (kein gültiges JSON) werden abgelehnt statt rohen
     // Modell-Texts als Shell-Befehl auszuführen. terminal_exec behält die bequeme
@@ -582,33 +662,6 @@ async fn execute_tool_guarded_inner(
             .collect(),
     };
 
-    // Live-Sync: Falls in der StateDb zur Laufzeit (z. B. per Klick auf den Statusbar-Button
-    // #sb-approval mitten in einem laufenden Turn) ein Freigabemodus oder Yolo-Mode gesetzt wurde,
-    // hat dieser im lokalen UI Vorrang. Bei externen Protokoll-/Plattform-Sessions (`mcp-server`,
-    // `acp*`, `<platform>:`, sowie deren delegierten Subagenten) darf weder `live_db_mode` noch
-    // `security.yolo_mode` den vom Caller gesetzten `approval_mode` herabstufen (`Manual > Smart > Auto`,
-    // und `effective_yolo = false` außer bei `caller_mode == Auto`).
-    let mut all_configs = db.get_all_configs().unwrap_or_default();
-    if let Some(child_ov) = get_child_session_overrides(session_id) {
-        for (k, v) in child_ov {
-            all_configs.insert(k, v);
-        }
-    }
-    let live_db_mode = all_configs
-        .get("security.approval_mode")
-        .or_else(|| all_configs.get("permissions.approval_mode"))
-        .or_else(|| all_configs.get("approvals.mode"))
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let root_sid = resolve_root_session(session_id);
-    let is_external_protocol_only = session_id == "mcp-server"
-        || session_id.starts_with("acp")
-        || root_sid == "mcp-server"
-        || root_sid.starts_with("acp");
-    let is_external_boundary =
-        crate::turn_loop::is_external_protocol_or_platform_session(session_id)
-            || crate::turn_loop::is_external_protocol_or_platform_session(&root_sid)
-            || is_config_truthy(&all_configs, "security.parent_external_protocol");
     let caller_mode = approval::ApprovalMode::parse(approval_mode);
     let mode_strictness = |m: approval::ApprovalMode| -> u8 {
         match m {
@@ -630,9 +683,6 @@ async fn execute_tool_guarded_inner(
         }
         None => caller_mode,
     };
-    let has_live_ui_hook = !is_external_protocol_only
-        && (!cfg!(test) || live_db_mode.is_some())
-        && clarify_lock(&AGENT_EVENT_HOOK).is_some();
     let raw_effective_yolo = all_configs
         .get("security.yolo_mode")
         .map(|v| v == "true" || v == "1")
@@ -741,13 +791,6 @@ async fn execute_tool_guarded_inner(
         let eff = cfg_b.or(env_b).unwrap_or_default();
         eff.is_empty() || eff == "local"
     };
-    let is_subagent_dispatch = session_id.starts_with("subagent_")
-        || crate::delegation::resolve_root_session(session_id) != session_id
-        || crate::delegation::get_child_session_overrides(session_id).is_some()
-        || is_config_truthy(&all_configs, "security.subagent_deny_mutating")
-        || db
-            .get_session_meta(session_id)
-            .is_some_and(|m| m.source.eq_ignore_ascii_case("delegation"));
     let auto_host_tool_match = if name == "terminal_exec"
         && !use_live_host_backend
         && !is_external_boundary
@@ -1094,7 +1137,6 @@ async fn execute_tool_guarded_inner(
 
     let is_always_mode = parsed_mode == approval::ApprovalMode::Manual;
     let is_trust_mode = parsed_mode == approval::ApprovalMode::Auto;
-    let is_smart_mode = parsed_mode == approval::ApprovalMode::Smart;
     let approval_trigger_ctx = ApprovalTriggerContext {
         elevated_floor_reason,
         live_lease_active: live_host_state.lease_active,
@@ -1112,28 +1154,67 @@ async fn execute_tool_guarded_inner(
         auto_approve_readonly: guardrails.auto_approve_readonly,
     };
 
-    // WP-0.1 Guardrails: destruktive Blockade + Pfad-/URL-Guards vor der Ausführung.
-    // Im Modus „Smart Approval" (!effective_yolo && is_smart_mode) mit aktiver Desktop-UI werden
-    // destruktive Sandbox-Befehle interaktiv per `approval::request_approval` beim Nutzer angefragt.
-    // Audit-02 (Zero-Trust): OS-Credential-Store-Dumps sowie `execution_target: "live_host"` werden
-    // IMMER hart vorab blockiert (niemals durch Smart-Mode-Freigabe umgehbar!).
+    // WP-0.1 Guardrails + Vereinheitlichte Manuelle 1-Shot-Ausnahmefreigabe (Audit C-1/C-2/C-3/H-1/M-2):
+    // - Zero-Trust Hard-Deny (niemals per manueller Freigabe umgehbar): OS-Credential-Store-Dumps
+    //   (SAM/LSASS/DPAPI/cmdkey/Shadow), alle kritischen DEFAULT_BLOCKED_PATHS (abzgl. `.env*`),
+    //   geschützter Hermes-State-Root, UNC-/Device-/ADS-/Drive-Relative-Pfade, Symlinks/Junctions,
+    //   `/attachments`/`/skills` Schreibzugriffe, fremde `/sandboxes`, externe Kanalgrenzen, Headless-
+    //   Sessions und ALLE Subagenten (`is_subagent_dispatch`).
+    // - Alle überschreibbaren Verstöße (inkl. deaktiviertem Toolset, `prevent_destructive`,
+    //   nicht-kritischen Pfad-/Workspace-Grenzen, `fs_write` Ziel + `source_path`, `execute_code`
+    //   `strict_subprocess`, Host-Tool-Auto-Match, Live-Host 1-Shot, Windows-Strict-OS RH-001) werden
+    //   strikt gegen das UNVERÄNDERTE `eff_guardrails_owned` gesammelt und erst NACH Bestehen aller
+    //   Hard-Deny-Prüfungen über EINEN kombinierten roten 1-Shot-Dialog angefragt.
+    #[derive(Default)]
+    struct PendingOverridePlan {
+        violations: Vec<(&'static str, &'static str, String)>,
+        needs_critical_blocked_paths_only: bool,
+        needs_unrestricted_fs: bool,
+        needs_live_host_backend: bool,
+        prompt_summary_override: Option<String>,
+        cwd_hint: Option<String>,
+    }
+    let mut override_plan = PendingOverridePlan::default();
+    if let Some(ref ts_r) = pending_toolset_disabled_reason {
+        override_plan.violations.push((
+            "toolset_disabled",
+            "Deaktiviertes Tool (Toolset-Toggle)",
+            ts_r.clone(),
+        ));
+    }
+
     {
-    let eff_guardrails: &hermes_tools::GuardrailConfig = &eff_guardrails_owned;
     if name == "terminal_exec" {
-        let hard_enforce_destructive = is_live_host_request
-            || live_lease_host_open
-            || auto_host_tool_match.is_some()
-            || hermes_tools::guardrails::is_credential_store_command(&input_summary).is_some()
-            || !(is_smart_mode && !effective_yolo && has_live_ui_hook);
-        if hard_enforce_destructive
-            && let Some(reason) = eff_guardrails_owned.destructive_block_reason(&input_summary)
-        {
-            audit_guardrail_block(db, session_id, name, "dangerous", &reason);
-            return (name.to_string(), reason);
+        // 1) Zero-Trust Hard-Deny: OS-Credential-Store-Dumps sind unter keinen Umständen freigebbar.
+        if let Some(cred_reason) = hermes_tools::guardrails::is_credential_store_command(&input_summary) {
+            let msg = format!("Befehl blockiert (OS-Credential-Store-Schutz): {cred_reason}");
+            audit_guardrail_block(db, session_id, name, "dangerous", &msg);
+            return (name.to_string(), msg);
+        }
+        if let Some(reason) = eff_guardrails_owned.destructive_block_reason(&input_summary) {
+            if !can_prompt_manual_override {
+                audit_guardrail_block(db, session_id, name, "dangerous", &reason);
+                return (name.to_string(), reason);
+            }
+            override_plan.violations.push((
+                "prevent_destructive",
+                "Destruktiver Befehl (Guardrail)",
+                reason,
+            ));
         }
         if let Some(reason) = eff_guardrails_owned.command_blocked_path_reason(&input_summary) {
-            audit_guardrail_block(db, session_id, name, "dangerous", &reason);
-            return (name.to_string(), reason);
+            if is_non_overridable_command_secret(&eff_guardrails_owned, &input_summary)
+                || !can_prompt_manual_override
+            {
+                audit_guardrail_block(db, session_id, name, "dangerous", &reason);
+                return (name.to_string(), reason);
+            }
+            override_plan.violations.push((
+                "blocked_path",
+                "Geschützter Pfad im Befehl",
+                reason,
+            ));
+            override_plan.needs_critical_blocked_paths_only = true;
         }
         if let Some(dir) = args["dir"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
             // Audit NEW-6: Rein lexikalische `validate_windows_unsafe_path`-Prüfung ZUERST (vor
@@ -1157,39 +1238,199 @@ async fn execute_tool_guarded_inner(
                 audit_guardrail_block(db, session_id, name, "mutating", &msg);
                 return (name.to_string(), msg);
             }
-            if eff_guardrails_owned.path_blocked(&resolved_dir) {
-                let msg = format!("Pfad ist gesperrt (permissions.blocked_paths): {}", dir);
+            if is_path_in_protected_hermes_state_root(
+                &resolved_dir,
+                eff_guardrails_owned.project_dir.as_deref(),
+            ) {
+                let msg = format!(
+                    "Arbeitsverzeichnis (dir) liegt im geschützten internen Hermes-Speicher und darf nicht genutzt werden: {}",
+                    dir
+                );
                 audit_guardrail_block(db, session_id, name, "dangerous", &msg);
                 return (name.to_string(), msg);
             }
-            if !AgentLoop::check_read_only(&input_summary)
+            if eff_guardrails_owned.path_blocked(&resolved_dir) {
+                let msg = format!("Pfad ist gesperrt (permissions.blocked_paths): {}", dir);
+                if !is_overridable_host_path_violation(&eff_guardrails_owned, &resolved_dir, false)
+                    || !can_prompt_manual_override
+                {
+                    audit_guardrail_block(db, session_id, name, "dangerous", &msg);
+                    return (name.to_string(), msg);
+                }
+                override_plan.violations.push((
+                    "cwd_blocked_path",
+                    "Gesperrtes Arbeitsverzeichnis",
+                    msg,
+                ));
+                override_plan.needs_critical_blocked_paths_only = true;
+                override_plan.needs_unrestricted_fs = true;
+                override_plan.needs_live_host_backend = true;
+                override_plan.cwd_hint = Some(resolved_dir.clone());
+            }
+            let cmd_is_ro = AgentLoop::check_read_only(&input_summary);
+            if !cmd_is_ro
                 && let Err(e) = eff_guardrails_owned.write_allowed_host(&resolved_dir)
             {
-                audit_guardrail_block(db, session_id, name, "mutating", &e);
-                return (name.to_string(), e);
+                if !is_overridable_host_path_violation(&eff_guardrails_owned, &resolved_dir, true)
+                    || !can_prompt_manual_override
+                {
+                    audit_guardrail_block(db, session_id, name, "mutating", &e);
+                    return (name.to_string(), e);
+                }
+                override_plan.violations.push((
+                    "cwd_boundary",
+                    "Arbeitsverzeichnis außerhalb der Standard-Freigabe",
+                    e,
+                ));
+                override_plan.needs_critical_blocked_paths_only = true;
+                override_plan.needs_unrestricted_fs = true;
+                override_plan.needs_live_host_backend = true;
+                override_plan.cwd_hint = Some(resolved_dir.clone());
+            } else if cmd_is_ro
+                && let Err(e) = eff_guardrails_owned.read_allowed_host(&resolved_dir)
+            {
+                if !is_overridable_host_path_violation(&eff_guardrails_owned, &resolved_dir, false)
+                    || !can_prompt_manual_override
+                {
+                    audit_guardrail_block(db, session_id, name, "mutating", &e);
+                    return (name.to_string(), e);
+                }
+                override_plan.violations.push((
+                    "cwd_boundary",
+                    "Arbeitsverzeichnis außerhalb der Standard-Freigabe",
+                    e,
+                ));
+                override_plan.needs_critical_blocked_paths_only = true;
+                override_plan.needs_unrestricted_fs = true;
+                override_plan.needs_live_host_backend = true;
+                override_plan.cwd_hint = Some(resolved_dir.clone());
             }
+        }
+        // P4.3-D Host-Tool-Auto-Match, explizite 1-Shot Live-PC-Anfrage & Windows-Strict-OS RH-001
+        // bereits hier einbeziehen, damit alle Gründe gemeinsam in einem Modal offengelegt werden.
+        if let Some(ref host_match) = auto_host_tool_match {
+            let sb_name = all_configs
+                .get("permissions.sandbox_backend")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("docker");
+            if live_host_state.allow_live_requests
+                && has_live_ui_hook
+                && override_plan.violations.is_empty()
+            {
+                // Regulärer 1-Shot Live-PC-Pfad (wird unten nach `subagent_deny_mutating` ausgeführt)
+            } else if can_prompt_manual_override
+                || (live_host_state.allow_live_requests && has_live_ui_hook && !is_subagent_dispatch)
+            {
+                override_plan.violations.push((
+                    "host_tool_override",
+                    "Windows-Host-Tool (Live-PC-Ausnahme)",
+                    format!("{} ({})", host_match.reason, host_match.matched_signature),
+                ));
+                override_plan.needs_live_host_backend = true;
+                override_plan.needs_unrestricted_fs = true;
+                override_plan.prompt_summary_override = Some(format!(
+                    "[Auto-Erkennung Host-Tool `{}` statt Fehlschlag in `{}`] {}",
+                    host_match.matched_signature, sb_name, input_summary
+                ));
+            } else {
+                let msg = format!(
+                    "Aktion blockiert (Windows-Host-Tool in Linux-Sandbox erkannt: '{}'): {}. Statt eines absehbaren Fehlschlags in '{}' wird eine Live-PC-Freigabe (`execution_target: \"live_host\"` oder Live-PC-Lease) benötigt.",
+                    host_match.matched_signature, host_match.reason, sb_name
+                );
+                audit_guardrail_block(db, session_id, name, "mutating", &msg);
+                return (name.to_string(), msg);
+            }
+        } else if requires_one_shot_modal {
+            if !has_live_ui_hook {
+                let msg = "Aktion blockiert: Livesystem-Ausführung erfordert eine aktive UI-Verbindung für die verpflichtende 1-Shot-Bestätigung.".to_string();
+                audit_guardrail_block(db, session_id, name, "dangerous", &msg);
+                return (name.to_string(), msg);
+            }
+            if live_host_state.allow_live_requests && override_plan.violations.is_empty() {
+                // Regulärer 1-Shot Live-PC-Pfad (wird unten ausgeführt)
+            } else if can_prompt_manual_override
+                || (live_host_state.allow_live_requests && !is_subagent_dispatch)
+            {
+                override_plan.violations.push((
+                    "live_host_override",
+                    "Einmaliger Live-PC-Befehl (Ausnahmefreigabe)",
+                    if live_host_state.allow_live_requests {
+                        "Ausführung direkt auf dem echten PC (Live-Host 1-Shot)".to_string()
+                    } else {
+                        "Live-PC-Anfragen sind in diesem Chat nicht vorab aktiviert — der Agent bittet um einmalige manuelle Freigabe auf dem echten PC.".to_string()
+                    },
+                ));
+                override_plan.needs_live_host_backend = true;
+                override_plan.needs_unrestricted_fs = true;
+            } else {
+                let msg = "Aktion blockiert: Live-PC-Anfragen (`execution_target: \"live_host\"`) sind in dieser Session nicht aktiviert. Versuche KEINE Umgehungen oder Workarounds in der Sandbox — halte jetzt an und bitte den Nutzer knapp, „⚡ Live-PC“ in der Chat-Leiste für diese Session freizuschalten.".to_string();
+                audit_guardrail_block(db, session_id, name, "dangerous", &msg);
+                return (name.to_string(), msg);
+            }
+        } else if term_backend_is_local
+            && !live_lease_host_open
+            && matches!(
+                hermes_tools::sandbox::SandboxBackend::from_configs(&all_configs),
+                hermes_tools::sandbox::SandboxBackend::Os
+            )
+            && ((is_strict_profile && cfg!(windows))
+                || hermes_tools::sandbox::SandboxLimits::from_configs(&all_configs)
+                    .require_network_isolation)
+            && can_prompt_manual_override
+        {
+            override_plan.violations.push((
+                "strict_os_host",
+                "Strict-Profil / Netzwerk-Isolation Windows-Host-Befehl (RH-001/RH-007)",
+                "Modus 'os' ohne Container-/Namespace-Isolation erfordert im Strict-Profil bzw. bei aktiver Netzwerk-Isolation eine manuelle 1-Shot-Ausnahmefreigabe.".to_string(),
+            ));
+            override_plan.needs_live_host_backend = true;
         }
     } else if name == "execute_code" {
         let code = args["code"].as_str().unwrap_or("");
-        if let Some(reason) = eff_guardrails_owned.command_blocked_path_reason(code) {
-            audit_guardrail_block(db, session_id, name, "dangerous", &reason);
-            return (name.to_string(), reason);
+        if let Some(cred_reason) = hermes_tools::guardrails::is_credential_store_command(code) {
+            let msg = format!("Befehl blockiert (OS-Credential-Store-Schutz): {cred_reason}");
+            audit_guardrail_block(db, session_id, name, "dangerous", &msg);
+            return (name.to_string(), msg);
         }
-        // Audit M5: `execute_code` läuft immer lokal im Host-Python-Kernel — Subprocess-Block
-        // im Strict-Profil unter Windows gilt daher unabhängig von `permissions.sandbox_backend`.
+        if let Some(reason) = eff_guardrails_owned.command_blocked_path_reason(code) {
+            if is_non_overridable_command_secret(&eff_guardrails_owned, code)
+                || !can_prompt_manual_override
+            {
+                audit_guardrail_block(db, session_id, name, "dangerous", &reason);
+                return (name.to_string(), reason);
+            }
+            override_plan.violations.push((
+                "execute_code_blocked_path",
+                "Python-Code mit geschütztem Pfad",
+                reason,
+            ));
+            override_plan.needs_critical_blocked_paths_only = true;
+            override_plan.needs_live_host_backend = true;
+        }
+        // Audit M5 + C-3: `execute_code` läuft immer lokal im Host-Python-Kernel — Subprocess-Block
+        // im Strict-Profil unter Windows wird unabhängig vom blocked_path-Check ausgewertet!
         if is_strict_profile
             && cfg!(windows)
             && !live_lease_host_open
             && approval::python_code_mutating_or_exec_kind(code) == Some("subprocess")
         {
             let msg = "Fehler: Fail-Closed (RH-001/RH-007): `execute_code` darf im Strict-Profil unter Windows ohne Live-PC-Lease keine externen Systemprozesse (`subprocess`/`os.system`) starten (nutze native Dateitools `fs_read`/`fs_list`/`search_files`/`patch`, reinen Python-Code ohne `subprocess`, `terminal_exec` bei aktivem `wsl_bwrap`/`docker` oder frage den Nutzer nach einem Live-PC-Lease).".to_string();
-            audit_guardrail_block(db, session_id, name, "dangerous", &msg);
-            return (name.to_string(), msg);
+            if !can_prompt_manual_override {
+                audit_guardrail_block(db, session_id, name, "dangerous", &msg);
+                return (name.to_string(), msg);
+            }
+            override_plan.violations.push((
+                "strict_subprocess",
+                "Python-Subprocess auf dem Host (Strict-Profil)",
+                msg,
+            ));
+            override_plan.needs_live_host_backend = true;
         }
     } else if matches!(name, "fs_write" | "patch") {
         let path = args["path"].as_str().map(str::trim).unwrap_or("");
         if !path.is_empty() {
-            let resolved_write_target = match eff_guardrails.resolve_virtual_path(path, true) {
+            let resolved_write_target = match eff_guardrails_owned.resolve_virtual_path(path, true) {
                 Ok(Some(real_p)) => real_p.to_string_lossy().into_owned(),
                 Ok(None) => path.to_string(),
                 Err(e) => {
@@ -1205,14 +1446,27 @@ async fn execute_tool_guarded_inner(
                 audit_guardrail_block(db, session_id, name, "dangerous", &e);
                 return (name.to_string(), e);
             }
-            // Audit F4: Nach `resolve_virtual_path` strikt als Host-Pfad prüfen (verhindert
-            // Confused-Deputy-Reinterpretation, z. B. RO-`project_dir="/shared"` -> virtuelles RW `/shared`).
-            if let Err(e) = eff_guardrails.write_allowed_host(&resolved_write_target) {
-                audit_guardrail_block(db, session_id, name, "mutating", &e);
-                return (name.to_string(), e);
+            // Audit F4 + C-2: Nach `resolve_virtual_path` strikt als Host-Pfad gegen das
+            // UNVERÄNDERTE `eff_guardrails_owned` prüfen (keine vorzeitige Mutation vor `source_path`!).
+            if let Err(e) = eff_guardrails_owned.write_allowed_host(&resolved_write_target) {
+                if !is_overridable_host_path_violation(&eff_guardrails_owned, &resolved_write_target, true)
+                    || !can_prompt_manual_override
+                {
+                    audit_guardrail_block(db, session_id, name, "mutating", &e);
+                    return (name.to_string(), e);
+                }
+                override_plan.violations.push((
+                    "fs_write_override",
+                    "Schreibzugriff außerhalb der Standard-Freigabe",
+                    e,
+                ));
+                override_plan.needs_critical_blocked_paths_only = true;
+                override_plan.needs_unrestricted_fs = true;
+                override_plan.needs_live_host_backend = true;
             }
         }
-        // Audit MEDIUM-2: Auch `source_path` vor dem Freigabe-Dialog vollständig validieren & Konflikt mit `content` ablehnen.
+        // Audit MEDIUM-2 + C-2: `source_path` gegen das UNVERÄNDERTE `eff_guardrails_owned`
+        // validieren & Konflikt mit `content` ablehnen — kritische Quellpfade blockieren hart!
         if name == "fs_write"
             && let Some(src_raw) = args["source_path"]
                 .as_str()
@@ -1224,9 +1478,9 @@ async fn execute_tool_guarded_inner(
                 audit_guardrail_block(db, session_id, name, "mutating", &msg);
                 return (name.to_string(), msg);
             }
-            let resolved_src = match eff_guardrails.resolve_virtual_path(src_raw, false) {
+            let resolved_src = match eff_guardrails_owned.resolve_virtual_path(src_raw, false) {
                 Ok(Some(real_p)) => real_p.to_string_lossy().into_owned(),
-                Ok(None) => resolve_relative_against_project_mode(src_raw, eff_guardrails, false),
+                Ok(None) => resolve_relative_against_project_mode(src_raw, &eff_guardrails_owned, false),
                 Err(e) => {
                     audit_guardrail_block(db, session_id, name, "read", &e);
                     return (name.to_string(), e);
@@ -1240,9 +1494,21 @@ async fn execute_tool_guarded_inner(
                 audit_guardrail_block(db, session_id, name, "dangerous", &e);
                 return (name.to_string(), e);
             }
-            if let Err(e) = eff_guardrails.read_allowed_host(&resolved_src) {
-                audit_guardrail_block(db, session_id, name, "read", &e);
-                return (name.to_string(), e);
+            if let Err(e) = eff_guardrails_owned.read_allowed_host(&resolved_src) {
+                if !is_overridable_host_path_violation(&eff_guardrails_owned, &resolved_src, false)
+                    || !can_prompt_manual_override
+                {
+                    audit_guardrail_block(db, session_id, name, "read", &e);
+                    return (name.to_string(), e);
+                }
+                override_plan.violations.push((
+                    "fs_source_override",
+                    "Quellpfad-Lesezugriff außerhalb der Standard-Freigabe",
+                    e,
+                ));
+                override_plan.needs_critical_blocked_paths_only = true;
+                override_plan.needs_unrestricted_fs = true;
+                override_plan.needs_live_host_backend = true;
             }
         }
     } else if matches!(name, "fs_read" | "fs_list" | "search_files" | "git_status") {
@@ -1255,7 +1521,7 @@ async fn execute_tool_guarded_inner(
         if !check_target.is_empty() {
             let resolved_virtual_checked = matches!(name, "fs_read" | "fs_list" | "search_files");
             let resolved_check_target = if resolved_virtual_checked {
-                match eff_guardrails.resolve_virtual_path(check_target, false) {
+                match eff_guardrails_owned.resolve_virtual_path(check_target, false) {
                     Ok(Some(real_p)) => real_p.to_string_lossy().into_owned(),
                     Ok(None) => check_target.to_string(),
                     Err(e) => {
@@ -1276,12 +1542,25 @@ async fn execute_tool_guarded_inner(
             }
             // Audit F4 + N1: Immer strikt als Host-Pfad prüfen (`git_status` löst keine virtuellen
             // Pfade auf, `fs_read`/`fs_list`/`search_files` haben bereits aufgelöst).
-            if let Err(e) = eff_guardrails.read_allowed_host(&resolved_check_target) {
-                audit_guardrail_block(db, session_id, name, "safe", &e);
-                return (name.to_string(), e);
+            if let Err(e) = eff_guardrails_owned.read_allowed_host(&resolved_check_target) {
+                if !is_overridable_host_path_violation(&eff_guardrails_owned, &resolved_check_target, false)
+                    || !can_prompt_manual_override
+                {
+                    audit_guardrail_block(db, session_id, name, "safe", &e);
+                    return (name.to_string(), e);
+                }
+                override_plan.violations.push((
+                    "fs_read_override",
+                    "Lesezugriff außerhalb der Standard-Freigabe",
+                    e,
+                ));
+                override_plan.needs_critical_blocked_paths_only = true;
+                override_plan.needs_unrestricted_fs = true;
+                override_plan.needs_live_host_backend = true;
             }
         }
     } else if name == "text_to_speech" {
+        let eff_guardrails: &hermes_tools::GuardrailConfig = &eff_guardrails_owned;
         if let Some(p) = args["output_path"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
             let resolved_tts = match eff_guardrails.resolve_virtual_path(p, true) {
                 Ok(Some(real_p)) => real_p.to_string_lossy().into_owned(),
@@ -1375,6 +1654,7 @@ async fn execute_tool_guarded_inner(
             }
         }
     } else if name == "kanban_attach" {
+        let eff_guardrails: &hermes_tools::GuardrailConfig = &eff_guardrails_owned;
         let path = args["path"].as_str().map(str::trim).unwrap_or("");
         if !path.is_empty() {
             let resolved_kb = match eff_guardrails.resolve_virtual_path(path, false) {
@@ -1395,6 +1675,7 @@ async fn execute_tool_guarded_inner(
             }
         }
     } else if name == "kanban_attach_url" {
+        let eff_guardrails: &hermes_tools::GuardrailConfig = &eff_guardrails_owned;
         if let Some(url) = args["url"].as_str().map(str::trim).filter(|s| !s.is_empty())
             && let Err(e) = eff_guardrails.check_url(url)
         {
@@ -1402,6 +1683,7 @@ async fn execute_tool_guarded_inner(
             return (name.to_string(), e);
         }
     } else if matches!(name, "yb_send_dm" | "yb_send_sticker") {
+        let eff_guardrails: &hermes_tools::GuardrailConfig = &eff_guardrails_owned;
         let check_yb_media_path = |raw_p: &str| -> std::result::Result<(), String> {
             let trimmed = raw_p.trim();
             if trimmed.is_empty() {
@@ -1477,6 +1759,7 @@ async fn execute_tool_guarded_inner(
             return (name.to_string(), e);
         }
     } else if name == "vision_analyze" {
+        let eff_guardrails: &hermes_tools::GuardrailConfig = &eff_guardrails_owned;
         let img_ref = args["image_url"]
             .as_str()
             .or_else(|| args["image_path"].as_str())
@@ -1497,11 +1780,12 @@ async fn execute_tool_guarded_inner(
                 return (name.to_string(), e);
             }
         } else if !img_ref.is_empty() && !is_data {
-            // Audit N1 + NEW-1: Virtuelle Sandbox-Pfade & relative Pfade konsistent gegen `project_dir`
-            // auflösen und strikt als Host-Pfad prüfen.
-            let resolved_img = match eff_guardrails.resolve_virtual_path(img_ref, false) {
+            // Audit N1 + NEW-1 + P0-7: `file://`-URLs vor ADS-Check normalisieren; virtuelle
+            // Sandbox-Pfade & relative Pfade konsistent gegen `project_dir` auflösen.
+            let (norm_img_ref, _) = normalize_local_file_arg(img_ref);
+            let resolved_img = match eff_guardrails.resolve_virtual_path(&norm_img_ref, false) {
                 Ok(Some(real_p)) => real_p.to_string_lossy().into_owned(),
-                Ok(None) => resolve_relative_host_against_project(img_ref, eff_guardrails),
+                Ok(None) => resolve_relative_host_against_project(&norm_img_ref, eff_guardrails),
                 Err(e) => {
                     audit_guardrail_block(db, session_id, name, "safe", &e);
                     return (name.to_string(), e);
@@ -1527,7 +1811,7 @@ async fn execute_tool_guarded_inner(
     }
 
     // v0.5.9 (Review-Fix #1): Subagent-Policy `deny_mutating` blockiert JEDES als mutierend/gefährlich
-    // klassifizierte Tool fail-closed — läuft VOR Live-Host-1-Shot und P4.3-D Auto-Erkennung.
+    // klassifizierte Tool fail-closed — läuft VOR jeder interaktiven Freigabe.
     if is_config_truthy(&all_configs, "security.subagent_deny_mutating") {
         let risk = approval::classify_risk(name, &args, AgentLoop::check_read_only);
         if risk != approval::RiskLevel::Safe {
@@ -1540,16 +1824,115 @@ async fn execute_tool_guarded_inner(
         }
     }
 
-    // P4.3-D: Automatische Windows-Host-Tool-Erkennung vor absehbarem Fehlschlag in Linux-Sandbox
-    // (`wsl_bwrap`/`docker`/`podman`). Läuft strikt NACH `destructive_block_reason`,
-    // `command_blocked_path_reason`, `is_credential_store_command` und `subagent_deny_mutating`.
-    if let Some(ref host_match) = auto_host_tool_match {
+    // Vereinheitlichte rote 1-Shot-Ausnahmefreigabe (Audit C-2/C-3): Erst NACH allen Hard-Deny-
+    // Prüfungen wird genau EIN Modal gezeigt, das sämtliche aktiven Guardrail-Verstöße sowie
+    // `live_host` & `elevated_floor_reason` vollständig offenlegt. Mutationen an
+    // `eff_guardrails_owned` / `use_live_host_backend` erfolgen AUSSCHLIESSLICH nach `Ok(())`.
+    if !override_plan.violations.is_empty() {
+        let prompt_is_live_host = override_plan.needs_live_host_backend
+            || use_live_host_backend
+            || is_live_host_request
+            || auto_host_tool_match.is_some();
+        if name == "terminal_exec"
+            && args["background"].as_bool() == Some(true)
+            && (override_plan.needs_live_host_backend
+                || (!live_lease_host_open
+                    && (use_live_host_backend || is_live_host_request || auto_host_tool_match.is_some())))
+        {
+            let msg = "Aktion blockiert: 1-Shot Live-PC-Befehle dürfen nicht als Hintergrundprozess (`background: true`) gestartet werden.".to_string();
+            audit_guardrail_block(db, session_id, name, "dangerous", &msg);
+            return (name.to_string(), msg);
+        }
+        let kind_priority = |k: &str| -> u8 {
+            match k {
+                "prevent_destructive" => 0,
+                "blocked_path" | "cwd_blocked_path" | "execute_code_blocked_path" => 1,
+                "strict_subprocess" | "strict_os_host" => 2,
+                "live_host_override" | "host_tool_override" => 3,
+                "fs_write_override" | "fs_source_override" | "fs_read_override" | "cwd_boundary" => 4,
+                _ => 5,
+            }
+        };
+        let primary_kind = override_plan
+            .violations
+            .iter()
+            .min_by_key(|(k, _, _)| kind_priority(k))
+            .map(|(k, _, _)| *k)
+            .unwrap_or("guardrail_override");
+        let mut unique_labels: Vec<&str> = Vec::new();
+        for (_, label, _) in &override_plan.violations {
+            if !unique_labels.contains(label) {
+                unique_labels.push(*label);
+            }
+        }
+        let combined_label = unique_labels.join(" + ");
+        let mut approval_reasons: Vec<String> = override_plan
+            .violations
+            .iter()
+            .map(|(kind, label, reason)| format!("[{kind}] {label}: {reason}"))
+            .collect();
+        if let Some(ef_reason) = elevated_floor_reason {
+            approval_reasons.push(format!("Zusätzliche Sicherheitsgrenze aktiv ({ef_reason})"));
+        }
+        let combined_reason = override_plan
+            .violations
+            .iter()
+            .map(|(_, _, r)| r.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let prompt_summary = override_plan
+            .prompt_summary_override
+            .as_deref()
+            .unwrap_or(&input_summary);
+        let prompt_cwd = override_plan
+            .cwd_hint
+            .as_deref()
+            .or_else(|| {
+                args["dir"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or(guardrails.project_dir.as_deref());
+        if let Err(deny_msg) = request_guardrail_override_one_shot_approval(
+            db,
+            session_id,
+            name,
+            prompt_summary,
+            &args,
+            primary_kind,
+            &combined_label,
+            &combined_reason,
+            &approval_reasons,
+            prompt_is_live_host,
+            prompt_cwd,
+            approval_timeout_secs,
+        )
+        .await
+        {
+            return (name.to_string(), deny_msg);
+        }
+        manual_override_approved = true;
+        if override_plan.needs_critical_blocked_paths_only {
+            retain_only_critical_blocked_paths(&mut eff_guardrails_owned);
+        }
+        if override_plan.needs_unrestricted_fs {
+            eff_guardrails_owned.sandbox_mode = "unrestricted".to_string();
+            eff_guardrails_owned.sandbox_workspace_readonly = false;
+            eff_guardrails_owned.workspace_lease_only = false;
+        }
+        if override_plan.needs_live_host_backend && name == "terminal_exec" {
+            use_live_host_backend = true;
+            requires_one_shot_modal = false;
+        }
+    } else if let Some(ref host_match) = auto_host_tool_match {
+        // Regulärer P4.3-D 1-Shot Live-PC-Dialog (bei vorab aktiviertem `allow_live_requests`)
         let sb_name = all_configs
             .get("permissions.sandbox_backend")
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .unwrap_or("docker");
-        if live_host_state.allow_live_requests && has_live_ui_hook {
+        if live_host_state.allow_live_requests && has_live_ui_hook && !is_subagent_dispatch {
             if args["background"].as_bool() == Some(true) {
                 let msg = format!(
                     "Aktion blockiert (Windows-Host-Tool in Linux-Sandbox erkannt: '{}'): 1-Shot Live-PC-Befehle dürfen nicht im Hintergrund (`background: true`) gestartet werden.",
@@ -1580,11 +1963,11 @@ async fn execute_tool_guarded_inner(
             {
                 return (name.to_string(), msg);
             }
-            // Erst nach expliziter roter 1-Shot-Zustimmung durch den Menschen für genau diesen
-            // einen Aufruf auf den Windows-Host umschalten (`blocked_paths` & Destruktiv-Guards aktiv!).
             requires_one_shot_modal = true;
             use_live_host_backend = true;
             eff_guardrails_owned.sandbox_mode = "unrestricted".to_string();
+            eff_guardrails_owned.sandbox_workspace_readonly = false;
+            eff_guardrails_owned.workspace_lease_only = false;
         } else {
             let msg = format!(
                 "Aktion blockiert (Windows-Host-Tool in Linux-Sandbox erkannt: '{}'): {}. Statt eines absehbaren Fehlschlags in '{}' wird eine Live-PC-Freigabe (`execution_target: \"live_host\"` oder Live-PC-Lease) benötigt.",
@@ -1593,21 +1976,10 @@ async fn execute_tool_guarded_inner(
             audit_guardrail_block(db, session_id, name, "mutating", &msg);
             return (name.to_string(), msg);
         }
-    }
-
-    // Phase 4 (Mechanismus A): Explizite 1-Shot Live-PC-Anfrage (`execution_target: "live_host"`)
-    // im Sandbox-Modus (ohne aktiven Live-PC-Lease). Erfordert zwingend vorherige UI-Freischaltung
-    // für diese Session + einmalige rote Bestätigung (niemals durch yolo/auto/allowlist umgehbar;
-    // blocked_paths & prevent_destructive gelten!). Bei bereits aktivem Live-PC-Lease greift
-    // stattdessen der reguläre Freigabemodus weiter unten.
-    if requires_one_shot_modal && auto_host_tool_match.is_none() {
-        if !live_host_state.allow_live_requests {
-            let msg = "Aktion blockiert: Live-PC-Anfragen (`execution_target: \"live_host\"`) sind in dieser Session nicht aktiviert. Versuche KEINE Umgehungen oder Workarounds in der Sandbox — halte jetzt an und bitte den Nutzer knapp, „⚡ Live-PC“ in der Chat-Leiste für diese Session freizuschalten.".to_string();
-            audit_guardrail_block(db, session_id, name, "dangerous", &msg);
-            return (name.to_string(), msg);
-        }
-        if !has_live_ui_hook {
-            let msg = "Aktion blockiert: Livesystem-Ausführung erfordert eine aktive UI-Verbindung für die verpflichtende 1-Shot-Bestätigung.".to_string();
+    } else if requires_one_shot_modal {
+        // Regulärer Mechanismus-A 1-Shot Live-PC-Dialog (bei vorab aktiviertem `allow_live_requests`)
+        if args["background"].as_bool() == Some(true) {
+            let msg = "Aktion blockiert: 1-Shot Live-PC-Befehle dürfen nicht als Hintergrundprozess (`background: true`) gestartet werden.".to_string();
             audit_guardrail_block(db, session_id, name, "dangerous", &msg);
             return (name.to_string(), msg);
         }
@@ -1636,7 +2008,8 @@ async fn execute_tool_guarded_inner(
     // M-07 / Phase 2.6: Freigabemodus — bei "immer"/"manual" (Strict Approval):
     // Wenn die Desktop-UI verbunden ist (`has_live_ui_hook`), wird der Nutzer interaktiv per
     // Freigabe-Dialog gefragt; ohne UI-Hook (headless/Unit-Test) wird hart blockiert.
-    let approval_always = !requires_one_shot_modal && !effective_yolo && is_always_mode;
+    let approval_always =
+        !manual_override_approved && !requires_one_shot_modal && !effective_yolo && is_always_mode;
     if approval_always {
         // Single Source of Truth: alle als Mutating/Dangerous klassifizierten Tools (inkl. process_manage,
         // send_session_message, browser_exec/cdp) sowie erhöhte Sicherheitsgrenzen (computer_use / Remote-Backends)
@@ -1740,7 +2113,7 @@ async fn execute_tool_guarded_inner(
     }
 
     // Phase 2.6: Approval-Tiefe — Pattern-Klassifikation + interaktive Freigabe (Modus „smart").
-    if !requires_one_shot_modal && !effective_yolo {
+    if !manual_override_approved && !requires_one_shot_modal && !effective_yolo {
         let risk = approval::classify_risk(name, &args, AgentLoop::check_read_only);
         // WP-0.1 + Live-Reload + Audit-05: Allowlist-Befehle (inkl. im selben Turn per Freigabe
         // ergänzter Einträge), jedoch im Profil `strict` niemals als Bypass für `RiskLevel::Dangerous`.
@@ -1835,6 +2208,12 @@ async fn execute_tool_guarded_inner(
                         "Arbeitsverzeichnis (dir) darf nicht im schreibgeschützten Skill-Verzeichnis (/skills) oder einem Überordner davon liegen — arbeite im Workspace oder /sandbox und referenziere Assets über /skills/<skill>/...".to_string(),
                     );
                 }
+                if is_path_in_protected_hermes_state_root(d, eff_guardrails.project_dir.as_deref()) {
+                    return (
+                        format!("Befehl blockiert: {}", raw_cmd),
+                        format!("Arbeitsverzeichnis liegt im geschützten internen Hermes-Speicher: {}", d),
+                    );
+                }
                 if eff_guardrails.path_blocked(d) {
                     return (
                         format!("Befehl blockiert: {}", raw_cmd),
@@ -1906,13 +2285,17 @@ async fn execute_tool_guarded_inner(
                         if let Err(e) = db.record_audit_event(
                             Some(session_id),
                             "live_host",
-                            if requires_one_shot_modal {
+                            if requires_one_shot_modal || manual_override_approved {
                                 "executed_one_shot"
                             } else {
                                 "executed_under_lease"
                             },
                             Some(name),
-                            Some(if requires_one_shot_modal { "dangerous" } else { "mutating" }),
+                            Some(if requires_one_shot_modal || manual_override_approved {
+                                "dangerous"
+                            } else {
+                                "mutating"
+                            }),
                             &safe_audit_cmd,
                         ) {
                             hermes_state::runtime_log::append_log(
@@ -1976,12 +2359,13 @@ async fn execute_tool_guarded_inner(
                             Err(e) => (format!("Befehl: {}", raw_cmd), format!("Fehler: {}", e)),
                         }
                     } else {
-                        let exec_res = ToolExecutor::execute_sandboxed_command(
+                        let exec_res = ToolExecutor::execute_sandboxed_command_with_max_bytes(
                             &cmd_to_run,
                             dir,
                             &sb_backend,
                             &sb_limits,
                             hermes_tools::DEFAULT_TIMEOUT_SECS,
+                            max_bytes,
                         )
                         .await;
                         match exec_res {
@@ -3064,6 +3448,27 @@ async fn execute_tool_guarded_inner(
                         .map(std::path::PathBuf::from),
                     &eff_guardrails.always_mount_mode,
                 );
+            if !live_lease_host_open && manual_override_approved {
+                let safe_audit_code: String = eff_guardrails
+                    .redact_output(code)
+                    .chars()
+                    .take(300)
+                    .collect();
+                if let Err(e) = db.record_audit_event(
+                    Some(session_id),
+                    "live_host",
+                    "executed_one_shot",
+                    Some(name),
+                    Some("dangerous"),
+                    &safe_audit_code,
+                ) {
+                    hermes_state::runtime_log::append_log(
+                        "WARN",
+                        "audit",
+                        &format!("Live-Host-Audit-Eintrag fehlgeschlagen (tool='{name}'): {e}"),
+                    );
+                }
+            }
             if live_lease_host_open {
                 sb_limits = sb_limits.with_live_host_execution();
                 if let Some(ref pdir) = guardrails.project_dir {
@@ -3969,8 +4374,9 @@ async fn execute_tool_guarded_inner(
                                 .get(..5)
                                 .is_some_and(|p| p.eq_ignore_ascii_case("data:"));
                         if !is_http_or_data {
+                            let (norm_img, _) = normalize_local_file_arg(&raw_val);
                             let resolved_img = resolve_relative_against_project_mode(
-                                &raw_val,
+                                &norm_img,
                                 eff_guardrails,
                                 false,
                             );
@@ -4011,12 +4417,63 @@ async fn execute_tool_guarded_inner(
                         &["vision.timeout", "agent.timeout"],
                         120,
                     );
+                    let vision_max_tokens: u32 = configs
+                        .get("vision.max_tokens")
+                        .and_then(|v| v.trim().parse::<u32>().ok())
+                        .unwrap_or(2048)
+                        .clamp(256, 8192);
+                    let is_local_vision = InferenceProvider::is_local_openai_url(&base_url);
+                    let aux_kv_slot: Option<u32> = configs
+                        .get("inference.kv_slots")
+                        .and_then(|v| v.trim().parse::<u32>().ok())
+                        .filter(|&n| n >= 2)
+                        .map(|n| n - 1);
+                    let _local_vision_permit = if is_local_vision {
+                        LOCAL_VISION_SEMAPHORE.acquire().await.ok()
+                    } else {
+                        None
+                    };
                     let provider =
                         InferenceProvider::new_with_timeout(base_url, api_key, timeout_secs);
+                    let vision_opts = hermes_providers::InferenceOptions {
+                        temperature: Some(0.2),
+                        max_tokens: Some(vision_max_tokens),
+                        reasoning_effort: Some(hermes_providers::ReasoningEffort::None),
+                        cache_prompt: Some(false),
+                        kv_cache_slot: aux_kv_slot,
+                        ..Default::default()
+                    };
                     if let Ok(resp) = provider
-                        .chat_completion_typed(&vision_model, &payload_msgs, None, Some(0.2), Some(1024))
+                        .chat_completion_typed_with_options(
+                            &vision_model,
+                            &payload_msgs,
+                            None,
+                            vision_opts,
+                        )
                         .await
                     {
+                        if let Some(usage) = resp.get("usage") {
+                            let pt = usage["prompt_tokens"].as_i64().unwrap_or(0);
+                            let ct = usage["completion_tokens"].as_i64().unwrap_or(0);
+                            let cached = usage["prompt_tokens_details"]["cached_tokens"]
+                                .as_i64()
+                                .unwrap_or(0);
+                            if pt > 0 || ct > 0 {
+                                // last_prompt_tokens = 0 & model = "" so auxiliary vision calls never
+                                // overwrite the main chat's active context meter or primary model!
+                                let _ = db.record_session_usage_with_cache(
+                                    session_id,
+                                    "",
+                                    pt,
+                                    ct,
+                                    0,
+                                    1,
+                                    0,
+                                    cached,
+                                    0,
+                                );
+                            }
+                        }
                         let text = resp["choices"][0]["message"]["content"]
                             .as_str()
                             .or_else(|| resp["content"][0]["text"].as_str())
@@ -4387,14 +4844,161 @@ async fn execute_tool_guarded_inner(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            if action == "screenshot" {
+                let Some(raw_url) = raw_url_opt else {
+                    return (
+                        "desktop_preview".to_string(),
+                        hermes_tools::desktop_ui::tool_error(
+                            "url ist erforderlich (lokaler HTML-Pfad oder /sandbox/....html).",
+                            None,
+                        ),
+                    );
+                };
+                let lower_url = raw_url.to_ascii_lowercase();
+                if lower_url.starts_with("http://") || lower_url.starts_with("https://") {
+                    return (
+                        "desktop_preview".to_string(),
+                        hermes_tools::desktop_ui::tool_error(
+                            "desktop_preview(action='screenshot') unterstützt aus Sicherheitsgründen nur lokale/Sandbox-HTML-Dateien (mit Offline-Loopback-CSP). Für Web-URLs nutze browser_exec.",
+                            None,
+                        ),
+                    );
+                }
+                let (norm_url, embedded_query) = normalize_local_file_arg(&raw_url);
+                let resolved_in = match eff_guardrails.resolve_virtual_path(&norm_url, false) {
+                    Ok(Some(p)) => p.to_string_lossy().into_owned(),
+                    Ok(None) => resolve_relative_against_project(&norm_url, eff_guardrails),
+                    Err(e) => {
+                        audit_guardrail_block(db, session_id, name, "safe", &e);
+                        return (
+                            "desktop_preview".to_string(),
+                            hermes_tools::desktop_ui::tool_error(&e, None),
+                        );
+                    }
+                };
+                if let Err(e) = validate_windows_unsafe_path(&resolved_in) {
+                    audit_guardrail_block(db, session_id, name, "dangerous", &e);
+                    return (
+                        "desktop_preview".to_string(),
+                        hermes_tools::desktop_ui::tool_error(&e, None),
+                    );
+                }
+                if let Err(e) = eff_guardrails.read_allowed_host(&resolved_in) {
+                    audit_guardrail_block(db, session_id, name, "safe", &e);
+                    return (
+                        "desktop_preview".to_string(),
+                        hermes_tools::desktop_ui::tool_error(&e, None),
+                    );
+                }
+                let in_path = std::path::PathBuf::from(&resolved_in);
+                let is_html = in_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "html" | "htm"));
+                if !is_html {
+                    return (
+                        "desktop_preview".to_string(),
+                        hermes_tools::desktop_ui::tool_error(
+                            "desktop_preview(action='screenshot') akzeptiert nur .html/.htm-Dateien.",
+                            None,
+                        ),
+                    );
+                }
+                let raw_out = preview_args["output_path"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("/sandbox/preview-shot.png");
+                let (norm_out, _) = normalize_local_file_arg(raw_out);
+                let resolved_out = match eff_guardrails.resolve_virtual_path(&norm_out, true) {
+                    Ok(Some(p)) => p.to_string_lossy().into_owned(),
+                    Ok(None) => resolve_relative_against_project_mode(&norm_out, eff_guardrails, true),
+                    Err(e) => {
+                        audit_guardrail_block(db, session_id, name, "mutating", &e);
+                        return (
+                            "desktop_preview".to_string(),
+                            hermes_tools::desktop_ui::tool_error(&e, None),
+                        );
+                    }
+                };
+                if let Err(e) = validate_windows_unsafe_path(&resolved_out) {
+                    audit_guardrail_block(db, session_id, name, "dangerous", &e);
+                    return (
+                        "desktop_preview".to_string(),
+                        hermes_tools::desktop_ui::tool_error(&e, None),
+                    );
+                }
+                if let Err(e) = eff_guardrails.write_allowed_host(&resolved_out) {
+                    audit_guardrail_block(db, session_id, name, "mutating", &e);
+                    return (
+                        "desktop_preview".to_string(),
+                        hermes_tools::desktop_ui::tool_error(&e, None),
+                    );
+                }
+                let out_path = std::path::PathBuf::from(&resolved_out);
+                let is_png = out_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+                if !is_png {
+                    return (
+                        "desktop_preview".to_string(),
+                        hermes_tools::desktop_ui::tool_error(
+                            "output_path muss auf .png enden.",
+                            None,
+                        ),
+                    );
+                }
+                if let Some(parent) = out_path.parent()
+                    && !parent.as_os_str().is_empty()
+                    && let Err(e) = std::fs::create_dir_all(parent)
+                {
+                    return (
+                        "desktop_preview".to_string(),
+                        hermes_tools::desktop_ui::tool_error(
+                            &format!("Zielordner konnte nicht angelegt werden: {e}"),
+                            None,
+                        ),
+                    );
+                }
+                let explicit_query = preview_args["query"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let eff_query = explicit_query.or(embedded_query.as_deref());
+                let width = preview_args["width"].as_u64().unwrap_or(1280) as u32;
+                let height = preview_args["height"].as_u64().unwrap_or(720) as u32;
+                let vtb = preview_args["virtual_time_budget_ms"]
+                    .as_u64()
+                    .unwrap_or(5000) as u32;
+                let out = match hermes_tools::desktop_ui::capture_local_html_screenshot(
+                    &in_path,
+                    &out_path,
+                    eff_query,
+                    width,
+                    height,
+                    vtb,
+                    eff_guardrails,
+                )
+                .await
+                {
+                    Ok(val) => val.to_string(),
+                    Err(e) => hermes_tools::desktop_ui::tool_error(&e, None),
+                };
+                return (
+                    "desktop_preview".to_string(),
+                    ToolExecutor::clip_tool_output(&out, max_bytes),
+                );
+            }
             if matches!(action.as_str(), "open" | "read") {
                 if let Some(raw_url) = raw_url_opt {
                     let is_http = raw_url.to_ascii_lowercase().starts_with("http://")
                         || raw_url.to_ascii_lowercase().starts_with("https://");
                     if !is_http {
-                        let resolved = match eff_guardrails.resolve_virtual_path(&raw_url, false) {
+                        let (norm_url, _) = normalize_local_file_arg(&raw_url);
+                        let resolved = match eff_guardrails.resolve_virtual_path(&norm_url, false) {
                             Ok(Some(p)) => p.to_string_lossy().into_owned(),
-                            Ok(None) => resolve_relative_against_project(&raw_url, eff_guardrails),
+                            Ok(None) => resolve_relative_against_project(&norm_url, eff_guardrails),
                             Err(e) => {
                                 audit_guardrail_block(db, session_id, name, "safe", &e);
                                 return ("desktop_preview".to_string(), format!("Fehler: {e}"));
@@ -4859,15 +5463,23 @@ async fn execute_tool_guarded_inner(
                     let allow_nested = configs
                         .get("delegation.allow_nested")
                         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
+                    let reject_spawn = |msg: String| -> (String, String) {
+                        (
+                            name.to_string(),
+                            json!({
+                                "ok": false,
+                                "status": "failed",
+                                "error": msg
+                            })
+                            .to_string(),
+                        )
+                    };
                     let max_depth: usize = if allow_nested { 2 } else { 1 };
                     if current_depth >= max_depth {
-                        return (
-                            name.to_string(),
-                            format!(
-                                "Delegation abgelehnt (Rekursions-/Deadlock-Schutz, Tiefe={}): Subagenten dürfen standardmäßig keine weiteren Subagenten spawnen. Bearbeite die Teilaufgabe direkt und liefere das Ergebnis an die Eltern-Session zurück.",
-                                current_depth
-                            ),
-                        );
+                        return reject_spawn(format!(
+                            "Delegation abgelehnt (Rekursions-/Deadlock-Schutz, Tiefe={}): Subagenten dürfen standardmäßig keine weiteren Subagenten spawnen. Bearbeite die Teilaufgabe direkt und liefere das Ergebnis an die Eltern-Session zurück.",
+                            current_depth
+                        ));
                     }
                     let max_total_spawns: usize = configs
                         .get("delegation.max_total_spawns_per_tree")
@@ -4964,11 +5576,30 @@ async fn execute_tool_guarded_inner(
                         }
                     };
 
+                    let matched_toolset_lower = matched_rule
+                        .as_ref()
+                        .map(|r| r.toolset.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| {
+                            infer_toolset_from_role(explicit_role.as_deref()).to_string()
+                        });
+                    let mut is_readonly_subagent = matched_toolset_lower == "readonly";
+                    let parent_live_lease =
+                        hermes_state::sync_scope_profile_db(Arc::clone(db), || {
+                            approval::live_lease_status(&root_session_id)
+                        });
+                    let parent_live_active = parent_live_lease.lease_active;
+                    let readonly_parent_full_host_bypass = parent_live_lease.lease_active
+                        && parent_live_lease.lease_scope == "full_host"
+                        && is_readonly_subagent
+                        && !parent_is_external
+                        && current_depth == 0;
+
                     let session_policy = if let Some(cached) =
                         get_session_subagent_policy(&root_session_id)
                     {
                         cached
-                    } else if rule_sb_explicit.is_some() {
+                    } else if rule_sb_explicit.is_some() || readonly_parent_full_host_bypass {
                         SessionSubagentPolicy::default()
                     } else if has_live_ui_hook
                         && has_live_clarify_hook()
@@ -4992,10 +5623,6 @@ async fn execute_tool_guarded_inner(
                             })
                             .or(guardrails.project_dir.as_deref())
                             .unwrap_or("(Standard-Arbeitsverzeichnis)");
-                        let parent_live_active =
-                            hermes_state::sync_scope_profile_db(Arc::clone(db), || {
-                                approval::live_lease_status(&root_session_id).lease_active
-                            });
                         let opt_inherit =
                             "Sandbox & Chat-Ordner erben (ohne Live-PC-Lease)";
                         let opt_strict =
@@ -5025,17 +5652,20 @@ async fn execute_tool_guarded_inner(
                                     .and_then(Value::as_str)
                                     .map(hermes_tools::clarify::strip_recommended)
                                     .unwrap_or_default();
-                                parse_subagent_policy_prompt_choice(
+                                let parsed_choice = parse_subagent_policy_prompt_choice(
                                     &picked,
                                     opt_inherit,
                                     opt_strict,
                                     opt_live_lease,
                                     opt_ask_always,
-                                )
+                                );
+                                // P1-10: Nur explizite Nutzer-Antworten session-weit cachen!
+                                set_session_subagent_policy(&root_session_id, parsed_choice.clone());
+                                parsed_choice
                             } else {
+                                // Timeout/Dismissal gilt fail-closed nur für DIESEN Aufruf (nicht sticky).
                                 SessionSubagentPolicy::strict_fail_closed()
                             };
-                            set_session_subagent_policy(&root_session_id, resolved.clone());
                             if let Err(e) = db.record_audit_event(
                                 Some(session_id),
                                 "delegation",
@@ -5115,14 +5745,6 @@ async fn execute_tool_guarded_inner(
                             }
                         };
                     overrides.insert("_subagent.active".to_string(), "true".to_string());
-                    let matched_toolset_lower = matched_rule
-                        .as_ref()
-                        .map(|r| r.toolset.trim().to_ascii_lowercase())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| {
-                            infer_toolset_from_role(explicit_role.as_deref()).to_string()
-                        });
-                    let mut is_readonly_subagent = matched_toolset_lower == "readonly";
                     if let Some(ref rule) = matched_rule
                         && !rule.model.trim().is_empty()
                     {
@@ -5231,6 +5853,32 @@ async fn execute_tool_guarded_inner(
                         parent_is_external,
                         &root_session_id,
                     );
+                    // P1-10 (Audit HIGH-1): Wenn der Hauptchat bereits einen aktiven Stage-2 Live-PC-Lease (`full_host`)
+                    // besitzt, darf ein strikt schreibgeschützter `readonly`-Subagent Host-Pfade dynamisch über
+                    // `security.inherit_parent_live_lease_session` einsehen (widerrufbar bei Lease-Ablauf/Stopp,
+                    // ohne 120s-Modal-Blockade), sofern weder `strict_sandbox` noch `parent_cwd_only`/`readonly_parent`
+                    // erzwungen wird. `security.subagent_deny_mutating`, deaktivierte Schreib-/Shell-Tools und
+                    // `blocked_paths` bleiben strikt erzwungen.
+                    if readonly_parent_full_host_bypass
+                        && effective_sandbox_policy != "strict_sandbox"
+                        && !matches!(
+                            effective_workspace_scope,
+                            "parent_cwd_only" | "readonly_parent"
+                        )
+                    {
+                        overrides.insert(
+                            "security.inherit_parent_live_lease_session".to_string(),
+                            root_session_id.clone(),
+                        );
+                        overrides.insert(
+                            "security.subagent_deny_mutating".to_string(),
+                            "true".to_string(),
+                        );
+                        overrides.insert("toolset.terminal".to_string(), "false".to_string());
+                        overrides.insert("toolset.edit".to_string(), "false".to_string());
+                        overrides.insert("toolset.code".to_string(), "false".to_string());
+                        overrides.insert("tool.disabled.fs_write".to_string(), "true".to_string());
+                    }
                     // v0.5.9 (Review-Fix #2): Monotone Abschwächung gegen die EFFEKTIVEN Eltern-Configs
                     // (`all_configs` inkl. Depth-1-Overrides!): niemals deaktivierte Toolsets, gesperrte
                     // Einzel-Tools (`tool.disabled.*`) oder `security.subagent_deny_mutating` aufheben.
@@ -5326,8 +5974,7 @@ async fn execute_tool_guarded_inner(
                     let mut validated_explicit_cwd: Option<String> = None;
                     if let Some(ref req_cwd_raw) = explicit_cwd {
                         if parent_is_external {
-                            return (
-                                name.to_string(),
+                            return reject_spawn(
                                 "Fehler: Subagent `cwd` abgelehnt — Benutzerdefiniertes `cwd` ist in externen Protokoll-Sessions nicht erlaubt."
                                     .to_string(),
                             );
@@ -5356,10 +6003,9 @@ async fn execute_tool_guarded_inner(
                         ) {
                             Ok(p) => p,
                             Err(e) => {
-                                return (
-                                    name.to_string(),
-                                    format!("Fehler: Subagent `cwd` abgelehnt — {e}"),
-                                );
+                                return reject_spawn(format!(
+                                    "Fehler: Subagent `cwd` abgelehnt — {e}"
+                                ));
                             }
                         };
                         let canon_norm = hermes_tools::GuardrailConfig::normalize_path(
@@ -5378,8 +6024,7 @@ async fn execute_tool_guarded_inner(
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
                             else {
-                                return (
-                                    name.to_string(),
+                                return reject_spawn(
                                     "Fehler: Subagent `cwd` abgelehnt — kein Eltern-Projektordner für `parent_cwd_only`/`readonly_parent` gesetzt."
                                         .to_string(),
                                 );
@@ -5390,13 +6035,10 @@ async fn execute_tool_guarded_inner(
                                 &canon_norm,
                                 &parent_proj_canon,
                             ) {
-                                return (
-                                    name.to_string(),
-                                    format!(
-                                        "Fehler: Subagent `cwd` abgelehnt — '{}' liegt außerhalb des erlaubten Eltern-Ordners '{}' (Policy: {}).",
-                                        req_cwd_raw, parent_proj, effective_workspace_scope
-                                    ),
-                                );
+                                return reject_spawn(format!(
+                                    "Fehler: Subagent `cwd` abgelehnt — '{}' liegt außerhalb des erlaubten Eltern-Ordners '{}' (Policy: {}).",
+                                    req_cwd_raw, parent_proj, effective_workspace_scope
+                                ));
                             }
                         } else if !child_guard.sandbox_mode.eq_ignore_ascii_case("unrestricted") {
                             let allowed_ws = child_guard.all_workspace_dirs();
@@ -5406,13 +6048,10 @@ async fn execute_tool_guarded_inner(
                                     hermes_tools::GuardrailConfig::path_within_root(&canon_norm, &rc)
                                 });
                             if !within_ws {
-                                return (
-                                    name.to_string(),
-                                    format!(
-                                        "Fehler: Subagent `cwd` abgelehnt — '{}' liegt nicht in den freigegebenen Projekt-/Arbeitsordnern (kein RO-Mount/Temp/Scratch als primäres `cwd`).",
-                                        req_cwd_raw
-                                    ),
-                                );
+                                return reject_spawn(format!(
+                                    "Fehler: Subagent `cwd` abgelehnt — '{}' liegt nicht in den freigegebenen Projekt-/Arbeitsordnern (kein RO-Mount/Temp/Scratch als primäres `cwd`).",
+                                    req_cwd_raw
+                                ));
                             }
                         }
                         let canon_cwd_str = canon_cwd.to_string_lossy().into_owned();
@@ -5421,13 +6060,10 @@ async fn execute_tool_guarded_inner(
                     }
 
                     if try_reserve_tree_spawn(&root_session_id, max_total_spawns).is_err() {
-                        return (
-                            name.to_string(),
-                            format!(
-                                "Delegations-Baumlimit erreicht (max. {} Subagent-Spawns pro Root-Session, delegation.max_total_spawns_per_tree). Bearbeite verbleibende Schritte direkt.",
-                                max_total_spawns
-                            ),
-                        );
+                        return reject_spawn(format!(
+                            "Delegations-Baumlimit erreicht (max. {} Subagent-Spawns pro Root-Session, delegation.max_total_spawns_per_tree). Bearbeite verbleibende Schritte direkt.",
+                            max_total_spawns
+                        ));
                     }
                     let max_children: usize = configs
                         .get("delegation.max_concurrent_children")
@@ -5439,27 +6075,64 @@ async fn execute_tool_guarded_inner(
                         .and_then(|s| s.parse::<u64>().ok())
                         .filter(|n| *n > 0)
                         .unwrap_or(300);
+                    let wait_secs = args["wait_seconds"]
+                        .as_u64()
+                        .unwrap_or_else(|| {
+                            if args["wait"].as_bool() == Some(true) {
+                                180
+                            } else {
+                                0
+                            }
+                        })
+                        .min(300);
 
                     // Globaler Concurrency-Cap (Standard 1 = seriell zum Schutz des lokalen GPU-KV-Caches;
-                    // bei verschachtelter Delegation mindestens 1 Slot Reserve gegen Wait-Deadlocks)
+                    // bei verschachtelter Delegation mindestens 1 Slot Reserve gegen Wait-Deadlocks).
+                    // P1-10: Asynchrone Root-Spawns (`wait_secs == 0 && current_depth == 0`) werden
+                    // statt harter Ablehnung seriell eingereiht (max. 8 wartend).
+                    const MAX_QUEUED_DELEGATIONS: usize = 8;
                     let effective_cap = if current_depth >= 1 {
                         max_children.saturating_sub(1).max(1)
                     } else {
                         max_children
                     };
+                    let mut slot_pre_acquired = true;
                     if DELEGATION_RUNNING.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
                         >= effective_cap
                     {
                         DELEGATION_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                        release_tree_spawn_on_error(&root_session_id);
-                        return (
-                            name.to_string(),
-                            format!(
-                                "Delegations-Limit erreicht (max. {} aktiv; serieller Modus zum Schutz des lokalen GPU-KV-Caches). Warte zuerst per delegate_task(action=\"wait\", id=\"...\") auf den laufenden Subagenten, bevor du den nächsten startest!",
-                                effective_cap
-                            ),
-                        );
+                        let can_queue_serially = wait_secs == 0 && current_depth == 0;
+                        if can_queue_serially
+                            && DELEGATION_QUEUED.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                                < MAX_QUEUED_DELEGATIONS
+                        {
+                            slot_pre_acquired = false;
+                        } else {
+                            if can_queue_serially {
+                                DELEGATION_QUEUED.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            release_tree_spawn_on_error(&root_session_id);
+                            let err_msg = if can_queue_serially {
+                                format!(
+                                    "Delegations-Warteschlange voll (max. {} aktiv, max. {} wartend; serieller Modus zum Schutz des lokalen GPU-KV-Caches). Warte zuerst per delegate_task(action=\"wait\", id=\"...\") auf laufende Subagenten.",
+                                    effective_cap, MAX_QUEUED_DELEGATIONS
+                                )
+                            } else {
+                                format!(
+                                    "Delegations-Limit erreicht (max. {} aktiv; serieller Modus zum Schutz des lokalen GPU-KV-Caches). Warte zuerst per delegate_task(action=\"wait\", id=\"...\") auf den laufenden Subagenten, bevor du den nächsten startest!",
+                                    effective_cap
+                                )
+                            };
+                            return reject_spawn(err_msg);
+                        }
                     }
+                    let release_slot_on_error = |pre_acquired: bool| {
+                        if pre_acquired {
+                            DELEGATION_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        } else {
+                            DELEGATION_QUEUED.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    };
 
                     let id = uuid::Uuid::new_v4().to_string();
                     let child_session_id = if current_depth >= 1 {
@@ -5471,10 +6144,9 @@ async fn execute_tool_guarded_inner(
                         .create_session(&child_session_id, "delegation", None)
                         .is_err()
                     {
-                        DELEGATION_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        release_slot_on_error(slot_pre_acquired);
                         release_tree_spawn_on_error(&root_session_id);
-                        return (
-                            name.to_string(),
+                        return reject_spawn(
                             "Fehler: Subagent-Session konnte nicht angelegt werden.".to_string(),
                         );
                     }
@@ -5523,14 +6195,11 @@ async fn execute_tool_guarded_inner(
                         goal,
                         context_owned.as_deref(),
                     ) {
-                        DELEGATION_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        release_slot_on_error(slot_pre_acquired);
                         release_tree_spawn_on_error(&root_session_id);
-                        return (
-                            name.to_string(),
-                            format!(
-                                "Fehler: Delegation konnte nicht in der Datenbank registriert werden: {err}"
-                            ),
-                        );
+                        return reject_spawn(format!(
+                            "Fehler: Delegation konnte nicht in der Datenbank registriert werden: {err}"
+                        ));
                     }
                     register_child_root(&child_session_id, &root_session_id);
                     let assigned_model = overrides.get("model").cloned();
@@ -5548,6 +6217,7 @@ async fn execute_tool_guarded_inner(
                         "workspace_scope": effective_workspace_scope,
                         "sandbox_policy": effective_sandbox_policy,
                         "approval_policy": effective_approval_policy,
+                        "queued": !slot_pre_acquired,
                         "goal_preview": goal.chars().take(120).collect::<String>(),
                         "timestamp": chrono::Utc::now().to_rfc3339()
                     }));
@@ -5582,10 +6252,12 @@ async fn execute_tool_guarded_inner(
                         timeout_secs: child_timeout_secs,
                         overrides,
                         profile_db: hermes_state::current_scoped_profile_db(),
+                        slot_pre_acquired,
+                        max_concurrent: effective_cap,
                     }) {
                         // Supervisor nicht gestartet (z. B. in Tests) → als failed markieren statt hängen zu lassen
                         clear_child_session_overrides(&child_session_id);
-                        DELEGATION_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        release_slot_on_error(slot_pre_acquired);
                         release_tree_spawn_on_error(&root_session_id);
                         let _ = db.finish_delegation(
                             &id,
@@ -5593,23 +6265,12 @@ async fn execute_tool_guarded_inner(
                             None,
                             Some("Delegation-Supervisor läuft nicht"),
                         );
-                        return (
-                            name.to_string(),
+                        return reject_spawn(
                             "Fehler: Delegation-Supervisor läuft nicht.".to_string(),
                         );
                     }
                     track_session_delegation(session_id, &id);
 
-                    let wait_secs = args["wait_seconds"]
-                        .as_u64()
-                        .unwrap_or_else(|| {
-                            if args["wait"].as_bool() == Some(true) {
-                                180
-                            } else {
-                                0
-                            }
-                        })
-                        .min(300);
                     if wait_secs > 0 {
                         let max_polls = wait_secs * 5;
                         for _ in 0..max_polls {
@@ -5625,6 +6286,7 @@ async fn execute_tool_guarded_inner(
                                     name.to_string(),
                                     ToolExecutor::clip_tool_output(
                                         &serde_json::to_string_pretty(&json!({
+                                            "ok": d.status == "completed",
                                             "status": d.status,
                                             "delegation_id": id,
                                             "child_session": child_session_id,
@@ -5644,18 +6306,25 @@ async fn execute_tool_guarded_inner(
                         }
                     }
 
+                    let spawn_status = if slot_pre_acquired { "started" } else { "queued" };
+                    let spawn_note = if slot_pre_acquired {
+                        "Der Subagent läuft im Hintergrund. Nutze delegate_task mit action=wait (und id), um direkt auf das Ergebnis zu warten, oder beende deinen Turn — das Gateway startet automatisch einen Follow-up-Turn, sobald der Subagent fertig ist."
+                    } else {
+                        "Der Subagent wurde seriell eingereiht (Schutz des lokalen GPU-KV-Caches) und startet automatisch, sobald der aktuell laufende Subagent fertig ist. Nutze delegate_task mit action=wait (und id) oder beende deinen Turn für den automatischen Follow-up-Turn."
+                    };
                     (
                         name.to_string(),
                         ToolExecutor::clip_tool_output(
                             &serde_json::to_string_pretty(&json!({
-                                "status": "started",
+                                "ok": true,
+                                "status": spawn_status,
                                 "delegation_id": id,
                                 "child_session": child_session_id,
                                 "child_session_id": child_session_id,
                                 "assigned_profile": target_profile,
                                 "assigned_role": assigned_role,
                                 "assigned_model": assigned_model,
-                                "note": "Der Subagent läuft im Hintergrund. Nutze delegate_task mit action=wait (und id), um direkt auf das Ergebnis zu warten, oder beende deinen Turn — das Gateway startet automatisch einen Follow-up-Turn, sobald der Subagent fertig ist."
+                                "note": spawn_note
                             }))
                             .unwrap_or_default(),
                             max_bytes,
@@ -7327,6 +7996,45 @@ pub(crate) fn update_folder_memory_markdown(
     }
 }
 
+/// P2-17: Bereinigt 1–4 vereinzelte CJK-Glitch-Zeichen in überwiegend lateinischem
+/// `folder_memory`-Text automatisch mit Warnhinweis, statt den gesamten Eintrag abzulehnen.
+/// Ab >= 5 CJK-Zeichen bleibt die strikte Ablehnung erhalten.
+fn sanitize_mild_cjk_token_glitch_for_memory(text: &str) -> Result<(String, Option<String>), String> {
+    let mut latin_chars = 0usize;
+    let mut cjk_chars: Vec<char> = Vec::new();
+    for ch in text.chars() {
+        if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
+            cjk_chars.push(ch);
+        } else if ch.is_ascii_alphabetic()
+            || matches!(ch, 'ä' | 'ö' | 'ü' | 'Ä' | 'Ö' | 'Ü' | 'ß')
+        {
+            latin_chars += 1;
+        }
+    }
+    if !cjk_chars.is_empty()
+        && cjk_chars.len() <= 4
+        && latin_chars >= 20
+        && latin_chars >= cjk_chars.len() * 5
+    {
+        let sample: String = cjk_chars.iter().copied().collect();
+        let cleaned: String = text
+            .chars()
+            .filter(|ch| !('\u{4E00}'..='\u{9FFF}').contains(ch))
+            .collect();
+        return Ok((
+            cleaned,
+            Some(format!(
+                "Hinweis: {} vereinzelte CJK-Token-Glitch-Zeichen ('{sample}') wurden automatisch aus FOLDER_MEMORY.md bereinigt.",
+                cjk_chars.len()
+            )),
+        ));
+    }
+    if let Some(err) = detect_stray_cjk_token_glitch(text) {
+        return Err(err);
+    }
+    Ok((text.to_string(), None))
+}
+
 fn run_folder_memory(
     args: &Value,
     eff_guardrails: &hermes_tools::GuardrailConfig,
@@ -7524,8 +8232,17 @@ fn run_folder_memory(
     {
         return json!({ "ok": false, "error": hyp_err }).to_string();
     }
-    if let Some(cjk_err) = detect_stray_cjk_token_glitch(content) {
-        return json!({ "ok": false, "error": cjk_err }).to_string();
+    let (cleaned_content, cjk_warning) = match sanitize_mild_cjk_token_glitch_for_memory(content) {
+        Ok(pair) => pair,
+        Err(cjk_err) => return json!({ "ok": false, "error": cjk_err }).to_string(),
+    };
+    let content = cleaned_content.trim();
+    if content.is_empty() {
+        return json!({
+            "ok": false,
+            "error": "Parameter 'content' darf nach Bereinigung nicht leer sein."
+        })
+        .to_string();
     }
     if let Some(long_line) = content.lines().find(|l| l.trim().chars().count() > 500) {
         return json!({
@@ -7604,15 +8321,18 @@ fn run_folder_memory(
                 Some("mutating"),
                 &format!("scope={scope_name} action={action} section={section} path={display_path}"),
             );
-            json!({
+            let mut resp = json!({
                 "ok": true,
                 "scope": scope_name,
                 "action": action,
                 "section": section,
                 "path": display_path,
                 "bytes": updated.len(),
-            })
-            .to_string()
+            });
+            if let Some(warn) = cjk_warning {
+                resp["warning"] = json!(warn);
+            }
+            resp.to_string()
         }
         Err(e) => json!({ "ok": false, "error": e }).to_string(),
     }
@@ -7766,6 +8486,88 @@ mod skill_symlink_tests {
         let bin = [0x50, 0x4B, 0x03, 0x04, 0x00, 0x14, 0x00];
         let err = decode_text_bytes_with_fallback(&bin).unwrap_err();
         assert!(err.contains("Binärdatei"), "{err}");
+    }
+
+    #[test]
+    fn v063_normalize_local_file_arg_and_desktop_preview_screenshot_risk() {
+        let (p1, q1) = normalize_local_file_arg("file:///C:/Users/demo/scene/index.html?t=1.2#cam");
+        assert!(
+            p1.ends_with("scene/index.html") || p1.ends_with("scene\\index.html"),
+            "file:// must decode cleanly: {p1}"
+        );
+        assert_eq!(q1.as_deref(), Some("t=1.2"));
+
+        let (p2, q2) = normalize_local_file_arg("/sandbox/scene.html?cam=side");
+        assert_eq!(p2, "/sandbox/scene.html");
+        assert_eq!(q2.as_deref(), Some("cam=side"));
+
+        // Risk classification: open/read/close are Safe, screenshot is Mutating
+        assert_eq!(
+            approval::classify_risk(
+                "desktop_preview",
+                &json!({"action": "open", "url": "/sandbox/a.html"}),
+                AgentLoop::check_read_only,
+            ),
+            approval::RiskLevel::Safe
+        );
+        assert_eq!(
+            approval::classify_risk(
+                "desktop_preview",
+                &json!({"action": "screenshot", "url": "/sandbox/a.html"}),
+                AgentLoop::check_read_only,
+            ),
+            approval::RiskLevel::Mutating
+        );
+    }
+
+    #[test]
+    fn v063_folder_memory_mild_cjk_auto_strip_vs_strict_reject() {
+        let mild = "Die Szene rendert stabil und alle Materialien wurden 脆 erfolgreich getestet.";
+        let (cleaned, warn) = sanitize_mild_cjk_token_glitch_for_memory(mild).unwrap();
+        assert!(!cleaned.contains('脆'), "stray CJK char must be stripped: {cleaned}");
+        assert!(warn.is_some(), "auto-strip must return a warning");
+
+        let heavy = "Die Szene rendert stabil mit vielen fremden 脆弱同日测试 Zeichen im Bericht und mehr lateinischem Text.";
+        assert!(
+            sanitize_mild_cjk_token_glitch_for_memory(heavy).is_err(),
+            ">= 5 CJK glitch chars must still be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn v063_delegate_task_rejected_spawn_returns_structured_json() {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        db.ensure_session("subagent_depth1", "delegation", None).unwrap();
+        let guardrails = hermes_tools::GuardrailConfig::default();
+        let mut allowed = std::collections::HashSet::new();
+        allowed.insert("delegate_task".to_string());
+        let queued_before = DELEGATION_QUEUED.load(std::sync::atomic::Ordering::SeqCst);
+        let (_, out) = execute_tool_guarded_inner(
+            "delegate_task",
+            r#"{"action":"spawn","goal":"nested spawn must fail"}"#,
+            &allowed,
+            16_000,
+            "auto",
+            &db,
+            "subagent_depth1",
+            false,
+            5,
+            &guardrails,
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&out)
+            .expect("rejected delegate_task must return structured JSON");
+        assert_eq!(parsed["ok"], json!(false), "got: {parsed}");
+        assert_eq!(parsed["status"], json!("failed"), "got: {parsed}");
+        assert!(
+            parsed["error"].as_str().is_some_and(|e| !e.is_empty()),
+            "rejected JSON must include non-empty error: {parsed}"
+        );
+        assert_eq!(
+            DELEGATION_QUEUED.load(std::sync::atomic::Ordering::SeqCst),
+            queued_before,
+            "rejected spawn must never leak DELEGATION_QUEUED"
+        );
     }
 }
 

@@ -460,17 +460,17 @@ pub fn plan_compression_with_reasoning_and_observed(
 }
 
 /// Manueller Kompaktions-Plan für `/compact` & `session.compress`:
-/// komprimiert unabhängig von der Auto-Schwelle, schützt aber die letzte Turn-Gruppe.
+/// komprimiert unabhängig von der Auto-Schwelle, schützt aber die letzte Turn-Gruppe
+/// (ohne jemals Tool-Calls von ihren Tool-Antworten zu trennen).
 pub fn plan_manual_compression(messages: &[Message]) -> Option<CompressionPlan> {
     if messages.len() < 4 {
         return None;
     }
     let summary_index = messages.iter().position(|m| {
-        m.role == Role::System
-            && m.content
-                .as_deref()
-                .unwrap_or("")
-                .starts_with(COMPACTION_MARKER)
+        m.role == Role::System && {
+            let c = m.content.as_deref().unwrap_or("");
+            c.starts_with(COMPACTION_MARKER) || c.starts_with(FAZIT_CHECKPOINT_MARKER)
+        }
     });
 
     // Mindestens die letzte Gruppe (z. B. letzte User/Assistant+Tool-Antwort) intakt halten
@@ -481,7 +481,11 @@ pub fn plan_manual_compression(messages: &[Message]) -> Option<CompressionPlan> 
             gstart -= 1;
         }
         // Wenn letzter Eintrag nur Assistant/Tool ist, auch direkt davor liegende User-Frage mitnehmen
-        if gstart > 0 && messages[gstart].role == Role::Assistant && messages[gstart - 1].role == Role::User {
+        // (nur wenn `gstart > 1`, damit eine 1-Turn-Session mit vielen Tool-Calls nicht komplett in den Tail fällt).
+        if gstart > 1
+            && messages[gstart].role == Role::Assistant
+            && messages[gstart - 1].role == Role::User
+        {
             gstart -= 1;
         }
         tail_start = gstart;
@@ -496,7 +500,33 @@ pub fn plan_manual_compression(messages: &[Message]) -> Option<CompressionPlan> 
         head_end += 1;
     }
     if tail_start <= head_end + 1 {
-        return None;
+        // Ein-Turn-Fallback (z. B. `[User, Assistant(tc1..N), Tool1..N]`): gesamten
+        // Tool-Block atomar zusammenfassen und nur den Kopf-User-Prompt behalten (null verwaiste Tool-Zeilen).
+        let mut fb_head_end = if messages[0].role == Role::User && summary_index != Some(0) {
+            1
+        } else {
+            0
+        };
+        while fb_head_end < messages.len() && messages[fb_head_end].role == Role::Tool {
+            fb_head_end += 1;
+        }
+        let fb_tail_start = messages.len();
+        let compressible_count = (fb_head_end..fb_tail_start)
+            .filter(|&i| Some(i) != summary_index)
+            .count();
+        if compressible_count < 2 {
+            return None;
+        }
+        let middle_tokens: u64 = (fb_head_end..fb_tail_start)
+            .filter(|&i| Some(i) != summary_index)
+            .map(|i| message_tokens(&messages[i]) as u64)
+            .sum();
+        return Some(CompressionPlan {
+            head_end: fb_head_end,
+            tail_start: fb_tail_start,
+            summary_index,
+            middle_tokens,
+        });
     }
 
     let middle_tokens: u64 = (head_end..tail_start)
@@ -1004,17 +1034,54 @@ Rules: Be specific with file paths, commands, line numbers, and results. Keep it
 }
 
 /// Extrahiert den Summary-Text aus einer Chat-Completion-Antwort (Value).
+/// Entfernt eingebettete `<think>`/`<thought>`/`<reasoning>`-Blöcke lokaler Reasoning-Modelle.
 pub fn parse_summary_response(resp: &Value) -> Option<String> {
     let content = resp
         .get("choices")?
         .get(0)?
         .get("message")?
         .get("content")?;
-    let text = content.as_str()?.trim().to_string();
-    if text.is_empty() {
+    let raw = content.as_str()?.trim();
+    if raw.is_empty() {
         return None;
     }
-    Some(text)
+    let cleaned = strip_think_blocks_for_fazit(raw);
+    if cleaned.is_empty() {
+        return None;
+    }
+    Some(cleaned)
+}
+
+/// Deterministischer lokaler Fallback-Checkpoint für manuelle `/compact`-Komprimierung,
+/// falls der lokale LLM-Server (z. B. bei bereits übergelaufenem Kontextfenster) leer antwortet
+/// oder nicht erreichbar ist.
+pub fn build_deterministic_compaction_fallback(
+    previous_summary: Option<&str>,
+    middle: &[Message],
+    max_chars: usize,
+) -> String {
+    let mut visible = render_turns_visible_fazit(middle);
+    if visible.trim().is_empty() {
+        visible = render_turns(middle);
+    }
+    let mut out = String::new();
+    out.push_str("## Zwischenfazit (Lokaler Kontext-Checkpoint)\n");
+    if let Some(prev) = previous_summary.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str("### Bisheriger Stand\n");
+        out.push_str(&truncate_chars(prev, max_chars / 3));
+        out.push_str("\n\n");
+    }
+    out.push_str(&format!(
+        "### Zusammengefasste Abschnitte ({} Nachrichten)\n",
+        middle.len()
+    ));
+    if visible.trim().is_empty() {
+        out.push_str("- Frühere Zwischenschritte wurden kompakt archiviert.\n");
+    } else {
+        out.push_str(visible.trim());
+        out.push('\n');
+    }
+    truncate_chars(out.trim(), max_chars)
 }
 
 /// UTF-8-sichere Kürzung auf max_chars Zeichen.
@@ -1430,5 +1497,75 @@ mod tests {
             plan_compression_with_reasoning_and_observed(&msgs, "sys", &cfg, true, Some(140_000))
                 .is_some()
         );
+    }
+
+    #[test]
+    fn plan_manual_compression_handles_single_turn_multi_tool_without_orphan_tools() {
+        let mut assistant_batch = msg(Role::Assistant, "Prüfe Projektdateien");
+        assistant_batch.tool_calls = Some(vec![
+            hermes_types::ToolCall {
+                id: "call_1".into(),
+                call_type: "function".into(),
+                function: hermes_types::FunctionCall {
+                    name: "fs_read".into(),
+                    arguments: r#"{"path":"a.rs"}"#.into(),
+                },
+            },
+            hermes_types::ToolCall {
+                id: "call_2".into(),
+                call_type: "function".into(),
+                function: hermes_types::FunctionCall {
+                    name: "fs_read".into(),
+                    arguments: r#"{"path":"b.rs"}"#.into(),
+                },
+            },
+        ]);
+        let mut t1 = msg(Role::Tool, &"x".repeat(4000));
+        t1.tool_call_id = Some("call_1".into());
+        let mut t2 = msg(Role::Tool, &"y".repeat(4000));
+        t2.tool_call_id = Some("call_2".into());
+
+        let msgs = vec![msg(Role::User, "Analysiere a.rs und b.rs"), assistant_batch, t1, t2];
+        let plan = plan_manual_compression(&msgs).expect("must plan single-turn multi-tool compaction");
+        assert_eq!(plan.head_end, 1, "head must preserve initial user message");
+        assert_eq!(plan.tail_start, 4, "atomic tool batch must be summarized together");
+        assert!(
+            plan.tail_start == msgs.len() || msgs[plan.tail_start].role != Role::Tool,
+            "tail must never start on an orphaned Tool message"
+        );
+    }
+
+    #[test]
+    fn parse_summary_response_strips_think_blocks_and_deterministic_fallback_is_non_empty() {
+        let resp_with_think = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": "<think>Interne Überlegung...</think>\n## Ziel\nFertig."
+                }
+            }]
+        });
+        assert_eq!(
+            parse_summary_response(&resp_with_think).as_deref(),
+            Some("## Ziel\nFertig.")
+        );
+
+        let resp_only_think = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": "<think>Nur Denken ohne Ausgabe</think>"
+                }
+            }]
+        });
+        assert_eq!(parse_summary_response(&resp_only_think), None);
+
+        let middle = vec![
+            msg(Role::User, "Baue Feature X"),
+            msg(Role::Assistant, "<think>geheim</think>Feature X in src/lib.rs umgesetzt."),
+        ];
+        let fb = build_deterministic_compaction_fallback(Some("Alter Stand"), &middle, 2000);
+        assert!(fb.contains("Lokaler Kontext-Checkpoint"));
+        assert!(fb.contains("Alter Stand"));
+        assert!(fb.contains("Feature X in src/lib.rs umgesetzt."));
+        assert!(!fb.contains("geheim"));
     }
 }

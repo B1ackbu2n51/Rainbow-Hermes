@@ -198,6 +198,8 @@ pub struct FileQuery {
     pub path: String,
     #[serde(default)]
     pub session_id: Option<String>,
+    #[serde(default)]
+    pub bundle_preview: Option<String>,
 }
 
 #[derive(Deserialize)]

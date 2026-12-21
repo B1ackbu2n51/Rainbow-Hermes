@@ -265,25 +265,71 @@
         }
 
         async function triggerQuickCompact() {
-            const curTab = chatTabs[activeChatTabIndex];
-            if (!curTab || !curTab.sessionId) {
+            if (window.__compactInFlight) return;
+            const targetTab = chatTabs[activeChatTabIndex];
+            const targetSid = targetTab && targetTab.sessionId ? targetTab.sessionId : '';
+            if (!targetTab || !targetSid) {
                 showButterbarNotice("Noch keine aktive Session zum Komprimieren.");
                 return;
             }
+            if (typeof isSessionTurnRunning === 'function' && isSessionTurnRunning(targetSid)) {
+                showButterbarNotice("⏳ Während eines laufenden Turns kann nicht komprimiert werden — bitte kurz warten oder Turn stoppen.");
+                return;
+            }
+            const isTargetActiveTab = () => {
+                const active = chatTabs[activeChatTabIndex];
+                return Boolean(active && active.sessionId === targetSid);
+            };
+            window.__compactInFlight = true;
+            const btn = document.getElementById('sb-compact-btn');
+            const origText = btn ? btn.textContent : '🗜️ Compact';
+            if (btn) {
+                btn.disabled = true;
+                btn.textContent = '⏳ Compact…';
+                btn.style.opacity = '0.7';
+            }
             showButterbarNotice("🗜️ Komprimiere Session-Kontext...");
             try {
-                const res = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(curTab.sessionId)}/compress`, { method: 'POST' });
+                const res = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(targetSid)}/compress`, { method: 'POST' });
                 const data = await res.json();
                 if (data && data.ok) {
-                    curTab.messages.push({ role: 'assistant', text: `🗜️ **Kontext komprimiert** — ${data.deactivated_messages || 0} Messages durch Summary ersetzt.` });
-                    renderActiveTabMessages();
-                    reloadActiveTabMessages(curTab.sessionId);
-                    showButterbarNotice("✔ Kontext erfolgreich komprimiert");
+                    if (window.HermesStatusMetrics) {
+                        const prevUsage = (typeof window.HermesStatusMetrics.getSessionUsage === 'function'
+                            ? window.HermesStatusMetrics.getSessionUsage(targetSid)
+                            : null) || {};
+                        window.HermesStatusMetrics.setSessionUsage(targetSid, {
+                            ...prevUsage,
+                            last_prompt_tokens: Number(data.new_active_tokens || 0)
+                        });
+                        if (isTargetActiveTab()) {
+                            window.HermesStatusMetrics.refreshContextMeter(null, targetTab.messages, targetSid, document);
+                        }
+                    }
+                    await reloadActiveTabMessages(targetSid, { force: true });
+                    if (window.HermesStatusMetrics && isTargetActiveTab()) {
+                        window.HermesStatusMetrics.refreshContextMeter(null, targetTab.messages, targetSid, document);
+                    }
+                    const savedHint = Number(data.saved_tokens || 0) > 0 && typeof formatCompactTok === 'function'
+                        ? ` · ~${formatCompactTok(data.saved_tokens)} Tokens frei`
+                        : '';
+                    const fbHint = data.used_fallback ? ' · lokaler Checkpoint' : '';
+                    showButterbarNotice(`✔ Kontext komprimiert (${data.deactivated_messages || 0} Nachrichten zusammengefasst${savedHint}${fbHint})`);
                 } else {
                     showButterbarNotice(`ℹ️ ${(data && (data.error || data.reason)) || 'Kontext liegt noch unterhalb der Komprimierungsschwelle.'}`);
                 }
             } catch (e) {
                 showButterbarNotice(`⚠️ Fehler beim Komprimieren: ${e.message || e}`);
+            } finally {
+                window.__compactInFlight = false;
+                if (btn) {
+                    btn.disabled = false;
+                    btn.textContent = origText;
+                    btn.style.opacity = '';
+                }
+                const activeNow = chatTabs[activeChatTabIndex];
+                if (window.HermesStatusMetrics && activeNow && activeNow.sessionId) {
+                    window.HermesStatusMetrics.refreshContextMeter(null, activeNow.messages, activeNow.sessionId, document);
+                }
             }
         }
 
@@ -1157,20 +1203,12 @@
                     await stopCurrentTurn();
                     return;
                 } else if (command === '/compact') {
-                    // WP-8.2a: Kontext-Komprimierung via REST-Alias von session.compress
-                    try {
-                        const res = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(curTab.sessionId)}/compress`, { method: 'POST' });
-                        const data = await res.json();
-                        if (data.ok) {
-                            curTab.messages.push({ role: 'assistant', text: `🗜️ **Kontext komprimiert** — ${data.deactivated_messages} Messages durch Summary ersetzt.` });
-                            renderActiveTabMessages();
-                            reloadActiveTabMessages(curTab.sessionId);
-                        } else {
-                            showButterbarNotice('Kompression fehlgeschlagen: ' + (data.reason || data.error || '?'));
-                        }
-                    } catch {
-                        showButterbarNotice('Kompression nicht möglich (Gateway offline?).');
+                    // WP-8.2a: Einheitlicher Kompaktions-Flow über triggerQuickCompact()
+                    if (curTab.messages[curTab.messages.length - 1] === userMsg) {
+                        curTab.messages.pop();
+                        renderActiveTabMessages();
                     }
+                    await triggerQuickCompact();
                     return;
                 } else if (SLASH_NAV_VIEWS[command]) {
                     // WP-8.2a: View-Navigation (/chat /center /capabilities /messaging /artifacts /cron /agents /about)
@@ -4845,6 +4883,155 @@
             renderSettingsNav();
         }
 
+        const ENV_PASSTHROUGH_GROUPS = [
+            { id: 'base', labelDe: 'System-Basis:', labelEn: 'System base:', vars: ['PATH', 'TEMP', 'TMP', 'LOCALAPPDATA', 'APPDATA', 'USERPROFILE', 'HOME', 'SYSTEMROOT'] },
+            { id: 'locale', labelDe: 'Sprache & Proxy:', labelEn: 'Locale & proxy:', vars: ['LANG', 'TZ', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY'] },
+            { id: 'dev', labelDe: 'Entwickler-Pfade:', labelEn: 'Dev toolchains:', vars: ['CARGO_HOME', 'RUSTUP_HOME', 'GOPATH', 'NPM_CONFIG_PREFIX', 'VIRTUAL_ENV', 'CONDA_PREFIX', 'JAVA_HOME', 'DOTNET_ROOT'] }
+        ];
+        const ENV_PASSTHROUGH_BLOCKED_KEYS = new Set([
+            'LD_PRELOAD', 'LD_LIBRARY_PATH', 'LD_AUDIT', 'NODE_OPTIONS',
+            'PYTHONSTARTUP', 'PYTHONPATH', 'RUBYOPT', 'PERL5OPT', 'PERL5LIB', 'PERL5DB',
+            'BASH_ENV', 'ENV', 'ZDOTDIR', 'PROMPT_COMMAND', 'SSLKEYLOGFILE', 'OPENSSL_CONF',
+            'OPENSSL_ENGINES', 'PSMODULEPATH', 'IFS', 'HERMES_GATEWAY_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN',
+            'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN'
+        ]);
+
+        function isSafePassthroughEnvKey(rawName) {
+            const name = String(rawName || '').trim().toUpperCase();
+            if (!/^[A-Z_][A-Z0-9_]{0,63}$/.test(name)) return false;
+            if (ENV_PASSTHROUGH_BLOCKED_KEYS.has(name)) return false;
+            if (name.startsWith('DYLD_')) return false;
+            if (
+                name.endsWith('_API_KEY')
+                || name.endsWith('_BOT_TOKEN')
+                || name.endsWith('_SIGNING_SECRET')
+                || name.endsWith('_SECRET')
+                || name.endsWith('_TOKEN')
+                || name.endsWith('_PASSWORD')
+                || name.endsWith('_PASSWD')
+                || name.endsWith('_PRIVATE_KEY')
+                || name.endsWith('_CREDENTIAL')
+                || name.endsWith('_CREDENTIALS')
+            ) return false;
+            if (name.startsWith('HERMES_') && (name.endsWith('_TOKEN') || name.endsWith('_SECRET') || name.endsWith('_KEY'))) return false;
+            return true;
+        }
+
+        function parseEnvPassthroughList(rawVal) {
+            const raw = String(rawVal ?? '').trim();
+            if (!raw || raw.toLowerCase() === 'none' || raw.toLowerCase() === 'false') return [];
+            const seen = new Set();
+            const list = [];
+            raw.split(/[,;\s]+/).forEach(part => {
+                const clean = part.trim().toUpperCase();
+                if (!clean || seen.has(clean)) return;
+                if (!isSafePassthroughEnvKey(clean)) return;
+                seen.add(clean);
+                list.push(clean);
+            });
+            return list;
+        }
+
+        function commitEnvPassthroughList(list) {
+            const cleanList = [];
+            const seen = new Set();
+            (Array.isArray(list) ? list : []).forEach(v => {
+                const up = String(v || '').trim().toUpperCase();
+                if (!up || seen.has(up) || !isSafePassthroughEnvKey(up)) return;
+                seen.add(up);
+                cleanList.push(up);
+            });
+            const csv = cleanList.length > 0 ? cleanList.join(',') : 'none';
+            if (typeof saveConfigField === 'function') {
+                saveConfigField('terminal.env_passthrough', csv);
+            }
+            const hiddenInp = document.getElementById('setting-input-terminal-env-passthrough');
+            if (hiddenInp) hiddenInp.value = csv;
+            const mount = document.getElementById('env-passthrough-picker-mount');
+            if (mount) {
+                mount.innerHTML = buildEnvPassthroughPickerInnerHtml(csv);
+            }
+        }
+
+        function toggleEnvPassthroughChip(varName) {
+            const up = String(varName || '').trim().toUpperCase();
+            if (!isSafePassthroughEnvKey(up)) return;
+            const hiddenInp = document.getElementById('setting-input-terminal-env-passthrough');
+            const curVal = hiddenInp ? hiddenInp.value : ((window.__configCache && window.__configCache['terminal.env_passthrough']) || 'PATH,LOCALAPPDATA,TEMP');
+            const cur = parseEnvPassthroughList(curVal);
+            const idx = cur.indexOf(up);
+            if (idx >= 0) cur.splice(idx, 1);
+            else cur.push(up);
+            commitEnvPassthroughList(cur);
+        }
+
+        function applyEnvPassthroughPreset(preset) {
+            if (preset === 'none') {
+                commitEnvPassthroughList([]);
+            } else if (preset === 'dev') {
+                commitEnvPassthroughList(['PATH', 'LOCALAPPDATA', 'APPDATA', 'TEMP', 'TMP', 'USERPROFILE', 'HOME', 'CARGO_HOME', 'RUSTUP_HOME', 'GOPATH', 'NPM_CONFIG_PREFIX', 'VIRTUAL_ENV', 'JAVA_HOME', 'DOTNET_ROOT']);
+            } else {
+                commitEnvPassthroughList(['PATH', 'LOCALAPPDATA', 'TEMP']);
+            }
+        }
+
+        function addCustomEnvPassthroughVar() {
+            const inp = document.getElementById('env-passthrough-custom-input');
+            const raw = inp ? String(inp.value || '').trim().toUpperCase() : '';
+            if (!raw) return;
+            const isEn = typeof window.getUiLang === 'function' && window.getUiLang() === 'en';
+            if (!isSafePassthroughEnvKey(raw)) {
+                if (typeof showButterbarNotice === 'function') {
+                    showButterbarNotice(isEn
+                        ? `⚠️ Variable "${raw}" is invalid or blocked for security reasons (no API keys, tokens, or injection vars like NODE_OPTIONS / LD_PRELOAD).`
+                        : `⚠️ Variable „${raw}“ ist ungültig oder aus Sicherheitsgründen gesperrt (keine API-Keys, Tokens oder Injection-Variablen wie NODE_OPTIONS / LD_PRELOAD).`);
+                }
+                return;
+            }
+            const hiddenInp = document.getElementById('setting-input-terminal-env-passthrough');
+            const cur = parseEnvPassthroughList(hiddenInp ? hiddenInp.value : '');
+            if (!cur.includes(raw)) cur.push(raw);
+            if (inp) inp.value = '';
+            commitEnvPassthroughList(cur);
+        }
+
+        function buildEnvPassthroughPickerInnerHtml(rawVal) {
+            const isEn = typeof window.getUiLang === 'function' && window.getUiLang() === 'en';
+            const selected = parseEnvPassthroughList(rawVal);
+            const selectedSet = new Set(selected);
+            const knownVars = new Set(ENV_PASSTHROUGH_GROUPS.flatMap(g => g.vars));
+            const customVars = selected.filter(v => !knownVars.has(v));
+            const groupsHtml = ENV_PASSTHROUGH_GROUPS.map(g => {
+                const chipsHtml = g.vars.map(v => {
+                    const active = selectedSet.has(v);
+                    return `<button type="button" class="env-chip ${active ? 'is-active' : ''}" data-env-var="${escComposerAttr(v)}" data-on-click="toggleEnvPassthroughChip(this.dataset.envVar)">${active ? '✓ ' : '+ '}${escapeHtml(v)}</button>`;
+                }).join('');
+                return `<div class="env-passthrough-chips"><span class="env-passthrough-group-label">${escapeHtml(isEn ? g.labelEn : g.labelDe)}</span>${chipsHtml}</div>`;
+            }).join('');
+            const customChipsHtml = customVars.length > 0
+                ? `<div class="env-passthrough-chips"><span class="env-passthrough-group-label">${escapeHtml(isEn ? 'Custom:' : 'Eigene:')}</span>${customVars.map(v => `<button type="button" class="env-chip is-active" data-env-var="${escComposerAttr(v)}" data-on-click="toggleEnvPassthroughChip(this.dataset.envVar)" title="${escapeHtml(isEn ? 'Click to remove' : 'Klick zum Entfernen')}">✕ ${escapeHtml(v)}</button>`).join('')}</div>`
+                : '';
+            const activeSummary = selected.length > 0
+                ? selected.join(', ')
+                : (isEn ? 'none (minimal OS boot variables only)' : 'none (nur minimale OS-Startvariablen)');
+            return `
+                <div class="env-passthrough-presets">
+                    <button type="button" class="btn-outline" style="font-size:0.72rem; padding:3px 9px;" data-on-click="applyEnvPassthroughPreset('standard')">⚡ ${escapeHtml(isEn ? 'Standard' : 'Standard')}</button>
+                    <button type="button" class="btn-outline" style="font-size:0.72rem; padding:3px 9px;" data-on-click="applyEnvPassthroughPreset('dev')">🛠️ ${escapeHtml(isEn ? 'Developer Tools' : 'Entwickler-Tools')}</button>
+                    <button type="button" class="btn-outline" style="font-size:0.72rem; padding:3px 9px;" data-on-click="applyEnvPassthroughPreset('none')">🔒 ${escapeHtml(isEn ? 'Minimal / None' : 'Minimal / Keine')}</button>
+                </div>
+                ${groupsHtml}
+                ${customChipsHtml}
+                <div style="display:flex; gap:0.4rem; align-items:center; flex-wrap:wrap; margin-top:0.15rem;">
+                    <input type="text" id="env-passthrough-custom-input" class="input-text" style="flex:1; min-width:190px; font-family:monospace; font-size:0.76rem;" placeholder="${escapeHtml(isEn ? 'Add custom variable (e.g. CMAKE_PREFIX_PATH)…' : 'Eigene Variable hinzufügen (z. B. CMAKE_PREFIX_PATH)…')}" data-on-keydown="if(event.key==='Enter'){event.preventDefault();addCustomEnvPassthroughVar();}">
+                    <button type="button" class="btn-outline" style="font-size:0.74rem; padding:4px 10px;" data-on-click="addCustomEnvPassthroughVar()">+ ${escapeHtml(isEn ? 'Add' : 'Hinzufügen')}</button>
+                </div>
+                <div style="font-size:0.71rem; color:var(--text-secondary);">
+                    ${escapeHtml(isEn ? 'Active:' : 'Aktiv:')} <code style="font-size:0.71rem;">${escapeHtml(activeSummary)}</code>
+                </div>
+            `;
+        }
+
         function renderSettingsContent(secId, subId) {
             const body = document.getElementById("settings-body-pane");
             const sec = SETTINGS_SECTIONS.find(s => s.id === secId);
@@ -4994,6 +5181,14 @@
                                 </div>
                             `;
                         }
+                    } else if (f.key === 'terminal.env_passthrough') {
+                        const rawCsv = String((window.__configCache && window.__configCache['terminal.env_passthrough'] !== undefined) ? window.__configCache['terminal.env_passthrough'] : f.def);
+                        chips = `
+                            <div class="env-passthrough-picker" id="env-passthrough-picker-mount">
+                                ${buildEnvPassthroughPickerInnerHtml(rawCsv)}
+                            </div>
+                        `;
+                        control = `<input type="hidden" id="${safeFieldId}" data-config-key="${safeFieldKey}" value="${escComposerAttr(rawCsv)}">`;
                     } else if (f.type === 'boolean') {
                         control = `<label class="switch"><input type="checkbox" id="${safeFieldId}" data-config-key="${safeFieldKey}" ${f.def ? 'checked' : ''} data-on-change="saveConfigField(this.dataset.configKey, this.checked)"><span class="slider"></span></label>`;
                     } else if (f.type === 'select') {

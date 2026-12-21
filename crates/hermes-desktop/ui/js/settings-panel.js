@@ -159,7 +159,8 @@
                         { key: 'permissions.sandbox_max_memory_mb', label: 'Max. Speicher pro Prozess (MB)', hint: 'Speicherlimit für Kindprozesse (0 = deaktiviert).', type: 'number', def: '2048' },
                         { key: 'permissions.sandbox_max_processes', label: 'Max. Kindprozesse (PIDs-Limit)', hint: 'Maximale gleichzeitige Prozesse pro Befehl (Fork-Bomb-Schutz).', type: 'number', def: '64' },
                         { key: 'permissions.blocked_paths', label: 'Gesperrte Pfade', hint: 'Verzeichnisse, auf die der Agent unter keinen Umständen zugreifen darf.', type: 'text', def: 'C:\\Windows, C:\\Program Files, C:\\Users\\*\\.ssh' },
-                        { key: 'permissions.prevent_destructive', label: 'Zerstörerische Befehle blockieren', hint: 'Blockiert rm -rf, del /f /s /q, format, diskpart automatisch.', type: 'boolean', def: true }
+                        { key: 'permissions.prevent_destructive', label: 'Zerstörerische Befehle blockieren', hint: 'Blockiert rm -rf, del /f /s /q, format, diskpart automatisch.', type: 'boolean', def: true },
+                        { key: 'permissions.allow_manual_override', label: 'Manuelle 1-Shot-Ausnahmefreigabe für gesperrte Befehle erlauben', hint: 'Wenn aktiv, darf bei blockierten/destruktiven Befehlen, Pfaden außerhalb des Arbeitsbereichs oder deaktivierten Tools interaktiv eine rote Einmal-Freigabe (1-Shot) beim Nutzer angefragt werden. Kritische System-/Credential-Schutzregeln (SSH, Vault, SAM/LSASS, Symlinks) bleiben immer hart gesperrt.', type: 'boolean', def: true }
                     ]},
                     { id: 'guardrails', title: 'Tool Loop & Guardrails', fields: [
                         { key: 'permissions.max_tool_loops', label: 'Maximale Werkzeug-Schritte pro Turn', hint: 'Stoppt Endlosschleifen bei Werkzeugaufrufen.', type: 'number', def: '30' },

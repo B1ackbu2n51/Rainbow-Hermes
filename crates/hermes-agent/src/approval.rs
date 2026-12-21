@@ -311,9 +311,18 @@ pub fn classify_risk(
         | "gui_tour"
         | "focus_pane"
         | "annotate_preview"
-        | "desktop_preview"
         | "langflow_list_flows"
         | "x_search" => RiskLevel::Safe,
+        "desktop_preview" => {
+            if args["action"]
+                .as_str()
+                .is_some_and(|a| a.trim().eq_ignore_ascii_case("screenshot"))
+            {
+                RiskLevel::Mutating
+            } else {
+                RiskLevel::Safe
+            }
+        }
         // Datei-Mutationen: Schreibzugriffe auf Agent-Instruktionsdateien (AGENTS.md / CLAUDE.md / SOUL.md)
         // werden gemäß Audit F1 immer als Dangerous eingestuft (Bestätigung auch im Smart-Modus).
         "fs_write" | "patch" => {

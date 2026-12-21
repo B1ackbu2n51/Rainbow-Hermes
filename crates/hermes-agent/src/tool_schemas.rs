@@ -614,14 +614,14 @@ impl AgentLoop {
                 "type": "function",
                 "function": {
                     "name": "delegate_task",
-                    "description": "Delegiert eine unabhängige Teilaufgabe an einen isolierten Subagenten (eigene Agent-Instanz + eigene Session). WICHTIG: Subagenten SERIELL nacheinander ausführen (am besten direkt mit wait=true oder erst nach Abschluss des vorherigen starten — Standardlimit ist 1 aktiver Subagent zum Schutz des lokalen GPU-KV-Caches, NICHT mehrere parallel spawnen!). Für lange Subagent-Berichte (>16k Zeichen) nutze action='result' mit offset/limit. Aktionen: spawn, status, wait, result, list, stop.",
+                    "description": "Delegiert eine unabhängige Teilaufgabe an einen isolierten Subagenten (eigene Agent-Instanz + eigene Session). WICHTIG: Standardlimit ist 1 aktiv laufender Subagent zum Schutz des lokalen GPU-KV-Caches — mehrere asynchrone Aufrufe (`wait=false`) werden automatisch seriell in die Warteschlange eingereiht und nacheinander ausgeführt. ACHTUNG zu Rollen: `role=\"lesen\"` / `\"readonly\"` hat KEIN `terminal_exec` / keine Shell (nur `fs_read`, `fs_list`, `search_files`, `skills`) — nutze für Shell-/Git-/Build-Aufgaben `role=\"coding\"` oder führe kurze Host-Kommandos direkt aus. Für lange Subagent-Berichte (>16k Zeichen) nutze action='result' mit offset/limit. Aktionen: spawn, status, wait, result, list, stop.",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "action": {"type": "string", "description": "spawn (Default) | status | wait | result | list | stop"},
                             "goal": {"type": "string", "description": "Selbstständige, vollständige Aufgabenbeschreibung für den Subagenten (Pflicht bei spawn)."},
                             "context": {"type": "string", "description": "Hintergrund, den der Subagent braucht: Pfade, Fehlermeldungen, Constraints, erwartetes Ausgabeformat."},
-                            "role": {"type": "string", "description": "Optionale Aufgaben-Rolle aus der Subagenten-Matrix (z. B. 'lesen', 'analyse', 'coding', 'review', 'web')."},
+                            "role": {"type": "string", "description": "Optionale Aufgaben-Rolle aus der Subagenten-Matrix ('lesen' = NUR Dateilesen/Suche ohne Shell; 'analyse'/'review' = Read-Only; 'coding' = inkl. Shell/Patch/Edit; 'web' = Web-Recherche)."},
                             "cwd": {"type": "string", "description": "Optionales Start-Arbeitsverzeichnis für den Subagenten (muss innerhalb der für den Subagenten erlaubten Lese-Ordner liegen, z. B. ein konfiguriertes Projekt-/Arbeitsverzeichnis)."},
                             "profile": {"type": "string", "description": "Optionales Ziel-Profil für diesen Subagenten (überschreibt Matrix-Zuordnung; z. B. 'default' oder ein angelegtes Profil)."},
                             "id": {"type": "string", "description": "Delegation-ID (für status/wait/result/stop)."},

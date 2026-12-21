@@ -182,10 +182,94 @@ pub fn is_sensitive_child_env_key(key: &str) -> bool {
     upper.ends_with("_API_KEY")
         || upper.ends_with("_BOT_TOKEN")
         || upper.ends_with("_SIGNING_SECRET")
+        || upper.ends_with("_SECRET")
+        || upper.ends_with("_TOKEN")
+        || upper.ends_with("_PASSWORD")
+        || upper.ends_with("_PASSWD")
+        || upper.ends_with("_PRIVATE_KEY")
+        || upper.ends_with("_CREDENTIAL")
+        || upper.ends_with("_CREDENTIALS")
         || (upper.starts_with("HERMES_")
             && (upper.ends_with("_TOKEN")
                 || upper.ends_with("_SECRET")
                 || upper.ends_with("_KEY")))
+}
+
+/// Returns true for dangerous code-injection environment variable names that must never
+/// be forwarded via `terminal.env_passthrough`.
+pub fn is_dangerous_injection_env_key(key: &str) -> bool {
+    let upper = key.trim().to_ascii_uppercase();
+    if upper.is_empty() {
+        return false;
+    }
+    matches!(
+        upper.as_str(),
+        "LD_PRELOAD"
+            | "LD_LIBRARY_PATH"
+            | "LD_AUDIT"
+            | "NODE_OPTIONS"
+            | "PYTHONSTARTUP"
+            | "PYTHONPATH"
+            | "RUBYOPT"
+            | "PERL5OPT"
+            | "PERL5LIB"
+            | "PERL5DB"
+            | "BASH_ENV"
+            | "ENV"
+            | "ZDOTDIR"
+            | "PROMPT_COMMAND"
+            | "SSLKEYLOGFILE"
+            | "OPENSSL_CONF"
+            | "OPENSSL_ENGINES"
+            | "PSMODULEPATH"
+            | "IFS"
+    ) || upper.starts_with("DYLD_")
+}
+
+/// Essential OS process-boot variables required for Windows/Unix child shells to start cleanly.
+fn is_essential_os_boot_env_key(key: &str) -> bool {
+    let upper = key.trim().to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "SYSTEMROOT"
+            | "WINDIR"
+            | "COMSPEC"
+            | "PATHEXT"
+            | "SYSTEMDRIVE"
+            | "NUMBER_OF_PROCESSORS"
+            | "PROCESSOR_ARCHITECTURE"
+            | "OS"
+            | "TERM"
+            | "COLORTERM"
+    )
+}
+
+/// Evaluates whether an environment variable `key` should be forwarded to a PTY/ConPTY child
+/// under `terminal.env_passthrough` (CSV list, `"none"`/`"false"` = minimal boot vars only,
+/// `"*"`/`"all"` = all non-sensitive vars). Secrets and dangerous injection keys are always blocked.
+pub fn is_env_key_allowed_by_passthrough(key: &str, passthrough_csv: &str) -> bool {
+    let clean_key = key.trim();
+    if clean_key.is_empty()
+        || is_sensitive_child_env_key(clean_key)
+        || is_dangerous_injection_env_key(clean_key)
+    {
+        return false;
+    }
+    if is_essential_os_boot_env_key(clean_key) {
+        return true;
+    }
+    let trimmed = passthrough_csv.trim();
+    if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("false") {
+        return false;
+    }
+    if trimmed.is_empty() || trimmed == "*" || trimmed.eq_ignore_ascii_case("all") {
+        return true;
+    }
+    trimmed
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .any(|entry| entry.eq_ignore_ascii_case(clean_key))
 }
 
 /// Removes sensitive credential/token env vars from a `tokio::process::Command`.
@@ -210,12 +294,52 @@ pub fn sanitize_std_child_env(cmd: &mut std::process::Command) {
     }
 }
 
+/// Filters a `std::process::Command`'s inherited environment according to `terminal.env_passthrough`
+/// while always stripping secrets and dangerous injection keys.
+pub fn sanitize_std_child_env_with_passthrough(
+    cmd: &mut std::process::Command,
+    passthrough_csv: Option<&str>,
+) {
+    match passthrough_csv.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(csv) => {
+            for (k, _) in std::env::vars_os() {
+                if let Some(ks) = k.to_str()
+                    && !is_env_key_allowed_by_passthrough(ks, csv)
+                {
+                    cmd.env_remove(k);
+                }
+            }
+        }
+        None => {
+            for (k, _) in std::env::vars_os() {
+                if let Some(ks) = k.to_str()
+                    && (is_sensitive_child_env_key(ks) || is_dangerous_injection_env_key(ks))
+                {
+                    cmd.env_remove(k);
+                }
+            }
+        }
+    }
+}
+
 /// Builds a double-null-terminated UTF-16 environment block (`CREATE_UNICODE_ENVIRONMENT`)
 /// for Win32 `CreateProcessW`, stripping all sensitive keys.
 #[cfg(windows)]
 pub fn build_sanitized_windows_env_block() -> Vec<u16> {
+    build_sanitized_windows_env_block_with_passthrough(None)
+}
+
+/// Builds a double-null-terminated UTF-16 environment block (`CREATE_UNICODE_ENVIRONMENT`)
+/// honoring an optional `terminal.env_passthrough` CSV allowlist (always stripping secrets and
+/// dangerous injection keys while preserving essential OS boot variables).
+#[cfg(windows)]
+pub fn build_sanitized_windows_env_block_with_passthrough(passthrough_csv: Option<&str>) -> Vec<u16> {
+    let csv_opt = passthrough_csv.map(str::trim).filter(|s| !s.is_empty());
     let mut pairs: Vec<(String, String)> = std::env::vars()
-        .filter(|(k, _)| !is_sensitive_child_env_key(k))
+        .filter(|(k, _)| match csv_opt {
+            Some(csv) => is_env_key_allowed_by_passthrough(k, csv),
+            None => !is_sensitive_child_env_key(k) && !is_dangerous_injection_env_key(k),
+        })
         .collect();
     pairs.sort_by_key(|a| a.0.to_ascii_uppercase());
     let mut block: Vec<u16> = Vec::with_capacity(4096);
@@ -431,12 +555,13 @@ impl ToolExecutor {
         rest.to_string()
     }
 
-    /// Baut das effektive PowerShell-Skript mit UTF-8 Ein-/Ausgabe-Encoding, Python-UTF-8-Env
-    /// und entpacktem Wrapper.
+    /// Baut das effektive PowerShell-Skript mit UTF-8 Ein-/Ausgabe-Encoding, Python-UTF-8-Env,
+    /// entpacktem Wrapper und P1-13 Exit-Code-Abgleich (kein falsches `Exit-Code: 1` bei
+    /// `$LASTEXITCODE == 0` mit `NativeCommandError*` via `2>&1` oder `-ErrorAction SilentlyContinue`).
     pub fn build_powershell_utf8_script(cmd: &str) -> String {
         let normalized = Self::normalize_windows_powershell_cmd(cmd);
         format!(
-            "$__u8 = [System.Text.UTF8Encoding]::new($false); try {{ $null = chcp.com 65001 2>$null; [Console]::InputEncoding = $__u8; [Console]::OutputEncoding = $__u8 }} catch {{}}; $OutputEncoding = $__u8; $env:PYTHONUTF8 = '1'; $env:PYTHONIOENCODING = 'utf-8'; $PSDefaultParameterValues['Get-Content:Encoding'] = 'utf8'; $PSDefaultParameterValues['Set-Content:Encoding'] = 'utf8'; $PSDefaultParameterValues['Select-String:Encoding'] = 'utf8'; $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'\n{}",
+            "$__u8 = [System.Text.UTF8Encoding]::new($false); try {{ $null = chcp.com 65001 2>$null; [Console]::InputEncoding = $__u8; [Console]::OutputEncoding = $__u8 }} catch {{}}; $OutputEncoding = $__u8; $env:PYTHONUTF8 = '1'; $env:PYTHONIOENCODING = 'utf-8'; $PSDefaultParameterValues['Get-Content:Encoding'] = 'utf8'; $PSDefaultParameterValues['Set-Content:Encoding'] = 'utf8'; $PSDefaultParameterValues['Select-String:Encoding'] = 'utf8'; $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'; $global:LASTEXITCODE = 0; $__hermesErr0 = $Error.Count\n{}\n$__hermesOk = $?; $__hermesEc = $LASTEXITCODE; if ($__hermesEc -is [int] -and $__hermesEc -ne 0) {{ exit $__hermesEc }} elseif (-not $__hermesOk) {{ $__hermesDelta = $Error.Count - $__hermesErr0; if ($__hermesDelta -gt 0) {{ $__hermesOnlyNative = $true; for ($__hi = 0; $__hi -lt $__hermesDelta; $__hi++) {{ if ($Error[$__hi].FullyQualifiedErrorId -notlike 'NativeCommandError*') {{ $__hermesOnlyNative = $false; break }} }}; if ($__hermesOnlyNative) {{ $global:LASTEXITCODE = 0; $null = 0 }} else {{ exit 1 }} }} elseif ($__hermesErr0 -ge 256 -and $Error.Count -gt 0 -and $Error[0].FullyQualifiedErrorId -notlike 'NativeCommandError*') {{ exit 1 }} else {{ $global:LASTEXITCODE = 0; $null = 0 }} }}",
             normalized
         )
     }
@@ -472,6 +597,26 @@ impl ToolExecutor {
         limits: &sandbox::SandboxLimits,
         timeout_secs: u64,
     ) -> Result<ExecOutput> {
+        Self::execute_sandboxed_command_with_max_bytes(
+            cmd,
+            working_dir,
+            backend,
+            limits,
+            timeout_secs,
+            DEFAULT_MAX_BYTES,
+        )
+        .await
+    }
+
+    /// Wie [`execute_sandboxed_command`], aber mit konfigurierbarem `max_bytes`-Ausgabelimit (`P2-18`).
+    pub async fn execute_sandboxed_command_with_max_bytes(
+        cmd: &str,
+        working_dir: Option<&str>,
+        backend: &sandbox::SandboxBackend,
+        limits: &sandbox::SandboxLimits,
+        timeout_secs: u64,
+        max_bytes: usize,
+    ) -> Result<ExecOutput> {
         // F-02 + RH-007 + RH-001 (Fail-Closed): Unbekannter `permissions.sandbox_mode` oder fehlende
         // geforderte Netzwerk-/Host-Isolation bricht die Ausführung vor dem Prozessstart ab.
         limits
@@ -481,7 +626,8 @@ impl ToolExecutor {
         effective_limits
             .validate_for_backend(backend)
             .map_err(|e| anyhow::anyhow!(e))?;
-        let read_cap = DEFAULT_MAX_BYTES.saturating_mul(4).max(2 * 1024 * 1024);
+        let eff_max_bytes = max_bytes.max(1024);
+        let read_cap = eff_max_bytes.saturating_mul(4).max(2 * 1024 * 1024);
 
         // RH-001 + RH43-03 (Windows): ALLE Windows-Shell-Ausführungen laufen strikt race-frei per
         // `CREATE_SUSPENDED` → `ChildJobGuard::try_new` → `assign_handle(pi.hProcess)` → `ResumeThread`
@@ -642,7 +788,7 @@ impl ToolExecutor {
                 combined,
             );
             Ok(ExecOutput {
-                output: Self::clip_tool_output(&combined, DEFAULT_MAX_BYTES),
+                output: Self::clip_tool_output(&combined, eff_max_bytes),
                 exit_code: run.exit_code,
             })
         }
@@ -808,7 +954,7 @@ impl ToolExecutor {
             );
 
             Ok(ExecOutput {
-                output: Self::clip_tool_output(&combined, DEFAULT_MAX_BYTES),
+                output: Self::clip_tool_output(&combined, eff_max_bytes),
                 exit_code,
             })
         }
@@ -877,14 +1023,92 @@ impl ToolExecutor {
         std::borrow::Cow::Owned(cleaned)
     }
 
+    /// P2-18: Komprimiert direkt aufeinanderfolgende identische Zeilen (>= 4x) sowie
+    /// wiederholte Mehrzeilen-Blöcke (2..=8 Zeilen, >= 3x, z. B. PowerShell-ErrorRecord-Fluten),
+    /// damit Tool-Ausgaben das Kontextbudget nicht mit Duplikaten verstopfen.
+    pub fn collapse_repetitive_output(text: &str) -> String {
+        let lines: Vec<&str> = text.split('\n').collect();
+        if lines.len() < 4 {
+            return text.to_string();
+        }
+        let mut out: Vec<String> = Vec::with_capacity(lines.len().min(512));
+        let mut i = 0usize;
+        let mut collapsed_any = false;
+        while i < lines.len() {
+            // 1) Einzeilen-Wiederholung (>= 4 identische nicht-leere Zeilen)
+            if !lines[i].trim().is_empty() {
+                let mut run = 1usize;
+                while i + run < lines.len() && lines[i + run] == lines[i] {
+                    run += 1;
+                }
+                if run >= 4 {
+                    collapsed_any = true;
+                    out.push(lines[i].to_string());
+                    let omitted = run - 1;
+                    out.push(format!(
+                        "[... repeated {omitted} more times, {omitted} lines omitted ...]"
+                    ));
+                    i += run;
+                    continue;
+                }
+            }
+            // 2) Mehrzeilen-Stanza-Wiederholung (2..=8 Zeilen, >= 3x in Folge)
+            let mut matched_stanza: Option<(usize, usize)> = None;
+            for stanza_len in 2..=8usize {
+                if i + stanza_len * 3 > lines.len() {
+                    break;
+                }
+                let block = &lines[i..i + stanza_len];
+                if !block.iter().any(|l| !l.trim().is_empty()) {
+                    continue;
+                }
+                let mut repeats = 1usize;
+                while i + (repeats + 1) * stanza_len <= lines.len()
+                    && &lines[i + repeats * stanza_len..i + (repeats + 1) * stanza_len] == block
+                {
+                    repeats += 1;
+                }
+                if repeats >= 3 {
+                    matched_stanza = Some((stanza_len, repeats));
+                    break;
+                }
+            }
+            if let Some((stanza_len, repeats)) = matched_stanza {
+                collapsed_any = true;
+                for l in &lines[i..i + stanza_len] {
+                    out.push((*l).to_string());
+                }
+                let extra_reps = repeats - 1;
+                let omitted_lines = extra_reps * stanza_len;
+                out.push(format!(
+                    "[... repeated {extra_reps} more times, {omitted_lines} lines omitted ...]"
+                ));
+                i += repeats * stanza_len;
+                continue;
+            }
+            out.push(lines[i].to_string());
+            i += 1;
+        }
+        if !collapsed_any {
+            text.to_string()
+        } else {
+            out.join("\n")
+        }
+    }
+
     /// Beschneidet Tool-Ausgaben auf `max_bytes` mit 40% Head / 60% Tail Aufteilung
     /// und rastet an Zeilenumbrüchen ein (v0.6.0), damit keine XML-/Code-Zeilen mitten im Tag
     /// zerschnitten werden.
     pub fn clip_tool_output(output: &str, max_bytes: usize) -> String {
         let sanitized = Self::sanitize_tool_text_output(output);
-        let bytes = sanitized.as_bytes();
+        let deduped: std::borrow::Cow<'_, str> = if sanitized.len() > 1024 {
+            std::borrow::Cow::Owned(Self::collapse_repetitive_output(&sanitized))
+        } else {
+            sanitized
+        };
+        let bytes = deduped.as_bytes();
         if bytes.len() <= max_bytes {
-            return sanitized.into_owned();
+            return deduped.into_owned();
         }
 
         let head_len = (max_bytes as f64 * HEAD_RATIO) as usize;
@@ -1242,5 +1466,126 @@ mod tests {
         let pure_nuls = "\0".repeat(128);
         let suppressed = ToolExecutor::clip_tool_output(&pure_nuls, 4096);
         assert!(suppressed.contains("Binärausgabe unterdrückt"), "{suppressed}");
+    }
+
+    #[test]
+    fn v063_env_passthrough_filters_safe_keys_and_blocks_secrets_and_injection() {
+        let allow = "PATH, CARGO_HOME, PYTHONPATH, LD_PRELOAD, NODE_OPTIONS, OPENAI_API_KEY, PSMODULEPATH, BASH_ENV, CUSTOM_SECRET, NPM_TOKEN, DB_PASSWORD, MY_SAFE_FLAG";
+        assert!(is_env_key_allowed_by_passthrough("PATH", allow));
+        assert!(is_env_key_allowed_by_passthrough("CARGO_HOME", allow));
+        assert!(is_env_key_allowed_by_passthrough("MY_SAFE_FLAG", allow));
+        assert!(!is_env_key_allowed_by_passthrough("UNLISTED_VAR", allow));
+
+        // Secret & code-injection keys MUST stay blocked even if explicitly listed or under `*`!
+        for dangerous in [
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "NODE_OPTIONS",
+            "PYTHONSTARTUP",
+            "PYTHONPATH",
+            "PSMODULEPATH",
+            "BASH_ENV",
+            "ENV",
+            "OPENAI_API_KEY",
+            "HERMES_GATEWAY_TOKEN",
+            "CUSTOM_SECRET",
+            "NPM_TOKEN",
+            "DB_PASSWORD",
+            "SSH_PRIVATE_KEY",
+        ] {
+            assert!(
+                !is_env_key_allowed_by_passthrough(dangerous, allow),
+                "{dangerous} must never pass through explicit env_passthrough"
+            );
+            assert!(
+                !is_env_key_allowed_by_passthrough(dangerous, "*"),
+                "{dangerous} must never pass through wildcard env_passthrough"
+            );
+        }
+    }
+
+    #[test]
+    fn v063_collapse_repetitive_output_single_lines_and_multiline_stanzas() {
+        // 1) >= 4 identical lines collapsed
+        let repeated_lines = (0..12)
+            .map(|_| "WARN: identical diagnostic line")
+            .collect::<Vec<_>>()
+            .join("\n");
+        let collapsed = ToolExecutor::collapse_repetitive_output(&repeated_lines);
+        assert!(
+            collapsed.contains("[... repeated 11 more times, 11 lines omitted ...]"),
+            "got: {collapsed}"
+        );
+        assert_eq!(collapsed.matches("WARN: identical diagnostic line").count(), 1);
+
+        // 2) >= 3 identical 3-line PowerShell ErrorRecord stanzas collapsed
+        let stanza = "Get-Item : Cannot find path\nAt line:1 char:1\n+ CategoryInfo : ObjectNotFound";
+        let flood = format!("Start\n{}\nEnd", [stanza; 8].join("\n"));
+        let collapsed_stanza = ToolExecutor::collapse_repetitive_output(&flood);
+        assert!(
+            collapsed_stanza.contains("[... repeated 7 more times, 21 lines omitted ...]"),
+            "got: {collapsed_stanza}"
+        );
+        assert!(collapsed_stanza.starts_with("Start\n") && collapsed_stanza.ends_with("\nEnd"));
+        assert_eq!(collapsed_stanza.matches("Get-Item : Cannot find path").count(), 1);
+    }
+
+    #[test]
+    fn v063_destructive_block_reason_includes_scratch_cleanup_hint() {
+        let g = GuardrailConfig::default();
+        let reason = g
+            .destructive_block_reason("Remove-Item -Recurse -Force C:\\Users\\test\\foo")
+            .expect("recursive delete outside scratch must be blocked");
+        assert!(
+            reason.contains("rusty-hermes\\scratch"),
+            "destructive block hint must explain allowed scratch cleanup: {reason}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn v063_powershell_exit_code_reconciliation_for_native_stderr_and_silently_continue() {
+        // (a) Native command writing to stderr while returning exit 0 with 2>&1 must NOT produce exit_code=1
+        let ok_stderr = ToolExecutor::execute_command(
+            r#"cmd.exe /c "echo native-warn 1>&2 & exit /b 0" 2>&1"#,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ok_stderr.exit_code, 0,
+            "native exit 0 with stderr via 2>&1 must remain exit_code 0, got output: {}",
+            ok_stderr.output
+        );
+
+        // (b) -ErrorAction Ignore suppresses $Error recording and returns exit_code 0
+        let ok_silent = ToolExecutor::execute_command(
+            r#"Get-Item 'C:\__hermes_nonexistent_p1_13_probe__' -ErrorAction Ignore"#,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ok_silent.exit_code, 0,
+            "-ErrorAction Ignore must return exit_code 0, got output: {}",
+            ok_silent.output
+        );
+
+        // (c) Real native failure & real cmdlet error must still return non-zero exit codes
+        let fail_native = ToolExecutor::execute_command(r#"cmd.exe /c "exit /b 7""#, None)
+            .await
+            .unwrap();
+        assert_eq!(fail_native.exit_code, 7, "native exit 7 must be preserved");
+
+        let fail_cmdlet = ToolExecutor::execute_command(
+            r#"Get-Item 'C:\__hermes_nonexistent_p1_13_probe__'"#,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_ne!(
+            fail_cmdlet.exit_code, 0,
+            "real PowerShell cmdlet error must stay non-zero"
+        );
     }
 }

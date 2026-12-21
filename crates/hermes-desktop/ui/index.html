@@ -323,9 +323,9 @@
                                 <span>💬</span>
                                 <span class="tab-title">+ Neue Session</span>
                             </div>
-                            <div class="chat-tab" data-on-click="switchSideToolTab('review')" title="Git Diff / Code Review">
-                                <span>🔍</span>
-                                <span class="tab-title" id="chattab-review-title">REVIEW</span>
+                            <div class="chat-tab" data-on-click="switchSideToolTab('review')" title="Git Status, Diffs &amp; Branches">
+                                <span>🌿</span>
+                                <span class="tab-title" id="chattab-review-title">Git &amp; Diff</span>
                             </div>
                             <div class="chat-tab" data-on-click="applyPreset('terminal-deck')" title="Terminal (PTY)">
                                 <span>💻</span>
@@ -579,7 +579,7 @@
                 <div class="dock-pane" id="pane-side-tools" style="display:none;">
                     <div class="dock-tabstrip">
                         <div class="dock-tab active" id="tab-files" data-on-click="switchSideToolTab('files')" data-i18n="side_tab_explorer">📁 Explorer</div>
-                        <div class="dock-tab" id="tab-review" data-on-click="switchSideToolTab('review')" data-i18n="side_tab_diff">🔍 Git Diff</div>
+                        <div class="dock-tab" id="tab-review" data-on-click="switchSideToolTab('review')" data-i18n="side_tab_diff">🌿 Git &amp; Diff</div>
                         <div class="dock-tab" id="tab-preview-app" data-on-click="switchSideToolTab('preview')" data-i18n="side_tab_preview">🌐 Live Vorschau</div>
                         <div style="margin-left:auto;">
                             <button class="btn-outline" style="padding:2px 6px; font-size:0.7rem;" data-on-click="closeSideToolsPane()">✕</button>
@@ -858,7 +858,7 @@
                     <span id="sb-cwd">—</span>
                     <span id="sb-cwd-scope" style="display:none; font-size:0.68rem; padding:1px 6px; border-radius:999px; background:rgba(56,189,248,0.16); color:#38bdf8; margin-left:4px; font-weight:600;"></span>
                 </div>
-                <div class="statusbar-item" data-on-click="handleStatusbarGitClick()" title="Git Branch & Status (Klick öffnet Git-Review oder Ordner-Auswahl)" data-i18n-title="sb_git_tip" style="cursor:pointer;">
+                <div class="statusbar-item" id="sb-git-wrap" data-on-click="handleStatusbarGitClick()" title="Git-Status &amp; Branch (Klick öffnet Git &amp; Diff oder Ordner-Auswahl)" data-i18n-title="sb_git_tip" style="cursor:pointer;">
                     <span>🌿</span>
                     <span id="sb-git">—</span>
                 </div>
@@ -1568,7 +1568,15 @@
     </div>
 
     <!-- Phase 4: Context Menu für Chat-Messages -->
-    <div id="session-context-menu" style="display:none; position:fixed; z-index:1005; background:var(--bg-card, #1e293b); border:1px solid var(--border); border-radius:8px; min-width:210px; box-shadow:0 8px 24px rgba(0,0,0,0.5); padding:0.25rem;">
+    <div id="session-context-menu" style="display:none; position:fixed; z-index:1005; background:var(--bg-card, #1e293b); border:1px solid var(--border); border-radius:8px; min-width:225px; box-shadow:0 8px 24px rgba(0,0,0,0.5); padding:0.25rem;">
+        <div id="sctx-tab-actions-group" style="display:none;">
+            <button type="button" class="session-ctx-item" id="sctx-tab-close" data-on-click="ctxCloseTab()">✕ Tab schließen</button>
+            <button type="button" class="session-ctx-item" id="sctx-tab-close-others" data-on-click="ctxCloseOtherTabs()">⇄ Andere Tabs schließen</button>
+            <button type="button" class="session-ctx-item" id="sctx-tab-close-left" data-on-click="ctxCloseTabsLeft()">⇤ Tabs links schließen</button>
+            <button type="button" class="session-ctx-item" id="sctx-tab-close-right" data-on-click="ctxCloseTabsRight()">⇥ Tabs rechts schließen</button>
+            <button type="button" class="session-ctx-item" id="sctx-tab-close-all" data-on-click="ctxCloseAllTabs()">✖ Alle Tabs schließen</button>
+            <div class="session-ctx-sep"></div>
+        </div>
         <button type="button" class="session-ctx-item" id="sctx-rename" data-on-click="ctxRenameSession()">✎ Umbenennen <span style="margin-left:auto; font-size:0.68rem; color:var(--text-secondary);">F2</span></button>
         <button type="button" class="session-ctx-item" id="sctx-pin" data-on-click="ctxTogglePinSession()">📌 Anpinnen</button>
         <button type="button" class="session-ctx-item" id="sctx-new-tab" data-on-click="ctxOpenSessionInNewTab()">📑 In neuem Tab öffnen</button>
@@ -1581,7 +1589,7 @@
         <button type="button" class="session-ctx-item" id="sctx-export-rtf" data-on-click="ctxExportSession('rtf')">📘 Exportieren (Word / RTF)</button>
         <button type="button" class="session-ctx-item" id="sctx-export-json" data-on-click="ctxExportSession('json')">🧾 Exportieren (JSON)</button>
         <div class="session-ctx-sep"></div>
-        <button type="button" class="session-ctx-item danger" id="sctx-delete" data-on-click="ctxDeleteSession()">🗑 Löschen</button>
+        <button type="button" class="session-ctx-item danger" id="sctx-delete" data-on-click="ctxDeleteSession()">🗑 Session dauerhaft löschen</button>
     </div>
     <div id="msg-context-menu" style="display:none; position:fixed; z-index:1000; background:var(--bg-card, #1e293b); border:1px solid var(--border); border-radius:8px; min-width:225px; box-shadow:0 8px 24px rgba(0,0,0,0.5); padding:0.25rem;">
         <div class="dropdown-item" id="mctx-copy-sel" data-ctx-action="copy-selection" style="display:none;" data-on-click="ctxMenuAction('copy-selection')">✂️ Auswahl kopieren</div>

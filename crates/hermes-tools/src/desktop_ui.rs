@@ -482,7 +482,11 @@ pub fn run_desktop_preview_for_session(session_id: Option<&str>, args: &Value) -
                 Err(e) => tool_error(&format!("{}{e}", ERRS.2), None),
             }
         }
-        _ => tool_error("action must be one of: open, close, read.", None),
+        "screenshot" => tool_error(
+            "desktop_preview(action='screenshot') must be invoked through the agent tool dispatcher.",
+            None,
+        ),
+        _ => tool_error("action must be one of: open, close, read, screenshot.", None),
     }
 }
 
@@ -1084,22 +1088,607 @@ pub fn run_close_terminal(args: &Value) -> String {
         .to_string()
 }
 
+/// v0.6.3 (P0-7): Inlines strictly same-directory/subdirectory relative `<script src="...">`
+/// and `<link rel="stylesheet" href="...">` assets into a local HTML document so multi-file
+/// projects (e.g. `<script src="vendor/three.min.js"></script>`) render cleanly inside
+/// sandboxed token previews (`connect-src 'none'`) and headless WebGL screenshots.
+///
+/// Security invariants:
+/// - Rejects absolute paths, schemes (`http:`, `file:`, `data:`, etc.), `//`, `..` escape,
+///   UNC/device paths, and any symlink/reparse component under `html_file.parent()`.
+/// - Enforces `guardrails.read_allowed_host` and `open_file_read_no_symlink` on every asset.
+/// - Escapes case-insensitive `</script` -> `<\/script` and `</style` -> `<\/style`.
+/// - Caps total output at 3.5 MiB (fits safely inside the 4 MiB preview staging limit).
+pub fn bundle_local_html_for_preview(
+    html: &str,
+    html_file: &std::path::Path,
+    guardrails: &crate::guardrails::GuardrailConfig,
+) -> String {
+    const MAX_TOTAL_BYTES: usize = 3_670_016;
+    const MAX_SINGLE_ASSET_BYTES: usize = 2_097_152;
+    let Some(base_dir) = html_file.parent() else {
+        return html.to_string();
+    };
+    let Ok(canon_base_dir) = std::fs::canonicalize(base_dir) else {
+        return html.to_string();
+    };
+    let canon_base_str = canon_base_dir.to_string_lossy().into_owned();
+    let canon_base_norm = crate::guardrails::GuardrailConfig::normalize_path(&canon_base_str);
+
+    fn extract_attr_value(tag_body: &str, attr_name: &str) -> Option<(String, usize, usize)> {
+        let bytes = tag_body.as_bytes();
+        let mut i = 0usize;
+        // Skip opening `<tagname`
+        if bytes.first() == Some(&b'<') {
+            i = 1;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'/' {
+                i += 1;
+            }
+        }
+        while i < bytes.len() {
+            while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] == b'>' {
+                break;
+            }
+            let name_start = i;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && bytes[i] != b'='
+                && bytes[i] != b'>'
+                && bytes[i] != b'/'
+            {
+                i += 1;
+            }
+            let name_end = i;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] != b'=' {
+                continue;
+            }
+            i += 1; // skip '='
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let (val, attr_end) = if bytes[i] == b'"' || bytes[i] == b'\'' {
+                let quote = bytes[i];
+                let inner_start = i + 1;
+                let Some(close_rel) = tag_body[inner_start..].find(quote as char) else {
+                    break;
+                };
+                let inner_end = inner_start + close_rel;
+                i = inner_end + 1;
+                (tag_body[inner_start..inner_end].trim().to_string(), i)
+            } else {
+                let val_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'/' {
+                    i += 1;
+                }
+                (tag_body[val_start..i].trim().to_string(), i)
+            };
+            if tag_body[name_start..name_end].eq_ignore_ascii_case(attr_name) {
+                return Some((val, name_start, attr_end));
+            }
+        }
+        None
+    }
+
+    fn read_safe_relative_asset(
+        rel_ref: &str,
+        base_dir: &std::path::Path,
+        canon_base_norm: &str,
+        guardrails: &crate::guardrails::GuardrailConfig,
+        remaining_budget: usize,
+    ) -> Option<String> {
+        let stripped = rel_ref.split(['?', '#']).next().unwrap_or("").trim();
+        if stripped.is_empty()
+            || stripped.starts_with('/')
+            || stripped.starts_with('\\')
+            || stripped.contains(':')
+            || stripped.contains('\\')
+            || stripped.contains('\0')
+        {
+            return None;
+        }
+        let lower = stripped.to_ascii_lowercase();
+        if lower.starts_with("http:")
+            || lower.starts_with("https:")
+            || lower.starts_with("data:")
+            || lower.starts_with("blob:")
+            || lower.starts_with("javascript:")
+            || lower.starts_with("file:")
+        {
+            return None;
+        }
+        let rel_path = std::path::Path::new(stripped);
+        if rel_path.is_absolute()
+            || rel_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)))
+        {
+            return None;
+        }
+        let joined = base_dir.join(rel_path);
+        let joined_str = joined.to_string_lossy().into_owned();
+        if crate::guardrails::GuardrailConfig::has_symlink_component_at_or_below(
+            &joined_str,
+            &base_dir.to_string_lossy(),
+        ) {
+            return None;
+        }
+        let canon_asset = std::fs::canonicalize(&joined).ok()?;
+        let canon_asset_str = canon_asset.to_string_lossy().into_owned();
+        let canon_asset_norm = crate::guardrails::GuardrailConfig::normalize_path(&canon_asset_str);
+        if !crate::guardrails::GuardrailConfig::path_within_root(&canon_asset_norm, canon_base_norm)
+        {
+            return None;
+        }
+        if guardrails.path_blocked(&canon_asset_str)
+            || guardrails.read_allowed_host(&canon_asset_str).is_err()
+        {
+            return None;
+        }
+        let mut f = crate::file_ops::open_file_read_no_symlink(&canon_asset).ok()?;
+        let cap = remaining_budget.min(MAX_SINGLE_ASSET_BYTES);
+        if cap == 0 {
+            return None;
+        }
+        let mut buf = Vec::new();
+        use std::io::Read;
+        f.by_ref().take((cap + 1) as u64).read_to_end(&mut buf).ok()?;
+        if buf.len() > cap {
+            return None;
+        }
+        String::from_utf8(buf).ok()
+    }
+
+    fn escape_closing_tag_ci(body: &str, close_tag: &str) -> String {
+        let lower = body.to_ascii_lowercase();
+        let needle = close_tag.to_ascii_lowercase();
+        if !lower.contains(&needle) {
+            return body.to_string();
+        }
+        let mut out = String::with_capacity(body.len() + 16);
+        let mut pos = 0usize;
+        while let Some(rel) = lower[pos..].find(&needle) {
+            let hit = pos + rel;
+            out.push_str(&body[pos..hit]);
+            out.push_str("<\\/");
+            out.push_str(&body[hit + 2..hit + needle.len()]);
+            pos = hit + needle.len();
+        }
+        out.push_str(&body[pos..]);
+        out
+    }
+
+    let lower_html = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len() + 1024);
+    let mut pos = 0usize;
+    let mut added_bytes = 0usize;
+
+    while pos < html.len() {
+        let next_script = lower_html[pos..].find("<script").map(|r| pos + r);
+        let next_link = lower_html[pos..].find("<link").map(|r| pos + r);
+        let next_tag = match (next_script, next_link) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some(tag_start) = next_tag else {
+            out.push_str(&html[pos..]);
+            break;
+        };
+        out.push_str(&html[pos..tag_start]);
+        let Some(gt_rel) = html[tag_start..].find('>') else {
+            out.push_str(&html[tag_start..]);
+            break;
+        };
+        let tag_end = tag_start + gt_rel + 1;
+        let open_tag = &html[tag_start..tag_end];
+        let has_tag_delim = |prefix_len: usize| -> bool {
+            open_tag
+                .as_bytes()
+                .get(prefix_len)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+        };
+        let is_script = lower_html[tag_start..].starts_with("<script") && has_tag_delim(7);
+        let is_link = lower_html[tag_start..].starts_with("<link") && has_tag_delim(5);
+        let budget_left = MAX_TOTAL_BYTES.saturating_sub(html.len().saturating_add(added_bytes));
+
+        if is_script {
+            if let Some((src_val, src_start, src_end)) = extract_attr_value(open_tag, "src")
+                && let Some(close_rel) = lower_html[tag_end..].find("</script>")
+                && html[tag_end..tag_end + close_rel].trim().is_empty()
+                && let Some(js_body) = read_safe_relative_asset(
+                    &src_val,
+                    base_dir,
+                    &canon_base_norm,
+                    guardrails,
+                    budget_left,
+                )
+            {
+                let safe_js = escape_closing_tag_ci(&js_body, "</script");
+                if safe_js.len() <= budget_left {
+                    let rebuilt_open = format!("{}{}", &open_tag[..src_start], &open_tag[src_end..]);
+                    added_bytes = added_bytes.saturating_add(safe_js.len());
+                    out.push_str(&rebuilt_open);
+                    out.push('\n');
+                    out.push_str(&safe_js);
+                    out.push_str("\n</script>");
+                    pos = tag_end + close_rel + "</script>".len();
+                    continue;
+                }
+            }
+            out.push_str(open_tag);
+            pos = tag_end;
+        } else if is_link {
+            let is_stylesheet = extract_attr_value(open_tag, "rel")
+                .is_some_and(|(v, _, _)| v.eq_ignore_ascii_case("stylesheet"));
+            if is_stylesheet
+                && let Some((href_val, _, _)) = extract_attr_value(open_tag, "href")
+                && let Some(css_body) = read_safe_relative_asset(
+                    &href_val,
+                    base_dir,
+                    &canon_base_norm,
+                    guardrails,
+                    budget_left,
+                )
+            {
+                let safe_css = escape_closing_tag_ci(&css_body, "</style");
+                if safe_css.len() <= budget_left {
+                    added_bytes = added_bytes.saturating_add(safe_css.len());
+                    out.push_str("<style>\n");
+                    out.push_str(&safe_css);
+                    out.push_str("\n</style>");
+                    pos = tag_end;
+                    continue;
+                }
+            }
+            out.push_str(open_tag);
+            pos = tag_end;
+        } else {
+            out.push_str(open_tag);
+            pos = tag_end;
+        }
+    }
+    out
+}
+
+/// Sanitize an optional query string for `desktop_preview(action="screenshot")` (strips leading `?`,
+/// forbids CR/LF/control chars/whitespace, caps at 512 chars).
+pub fn sanitize_screenshot_query(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_start_matches('?');
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() > 512 {
+        return Err("query exceeds maximum length of 512 bytes".to_string());
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7f || b == b'#' || b == b'"' || b == b'\'' || b == b'<' || b == b'>')
+    {
+        return Err("query contains disallowed whitespace or control characters".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Resolve a headless Chromium/Edge binary for local HTML/WebGL screenshots.
+pub fn resolve_headless_screenshot_browser() -> Option<std::path::PathBuf> {
+    let primary = crate::browser_session::resolve_chrome_path();
+    if primary != std::path::Path::new("chrome") && primary.is_file() {
+        return Some(primary);
+    }
+    #[cfg(windows)]
+    let candidates: &[&str] = &[
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    ];
+    #[cfg(not(windows))]
+    let candidates: &[&str] = &[
+        "/usr/bin/google-chrome",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    ];
+    for c in candidates {
+        let p = std::path::PathBuf::from(c);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if crate::browser_session::chrome_available() {
+        return Some(primary);
+    }
+    None
+}
+
+/// P1-15: Captures a headless WebGL/HTML screenshot of a validated local HTML file over an
+/// ephemeral `127.0.0.1:0` single-route loopback server with `connect-src 'none'` CSP and
+/// automatic RAII cleanup of the browser process tree and temporary `--user-data-dir`.
+pub async fn capture_local_html_screenshot(
+    html_file: &std::path::Path,
+    output_png: &std::path::Path,
+    query: Option<&str>,
+    width: u32,
+    height: u32,
+    virtual_time_budget_ms: u32,
+    guardrails: &crate::guardrails::GuardrailConfig,
+) -> Result<Value, String> {
+    use std::io::Read;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const MAX_SOURCE_HTML_BYTES: usize = 4 * 1024 * 1024;
+    let width = width.clamp(320, 3840);
+    let height = height.clamp(240, 2160);
+    let vtb = virtual_time_budget_ms.clamp(100, 20_000);
+    let clean_query = match query {
+        Some(q) => sanitize_screenshot_query(q)?,
+        None => String::new(),
+    };
+
+    let browser = resolve_headless_screenshot_browser().ok_or_else(|| {
+        "Kein lokaler Chromium-/Chrome-/Edge-Browser für Headless-Screenshots gefunden (RUSTY_HERMES_CHROME_PATH oder Standard-Installationspfad prüfen).".to_string()
+    })?;
+
+    let mut file = crate::file_ops::open_file_read_no_symlink(html_file)
+        .map_err(|e| format!("HTML-Datei konnte nicht gelesen werden: {e}"))?;
+    let mut raw_buf = Vec::new();
+    file.by_ref()
+        .take((MAX_SOURCE_HTML_BYTES + 1) as u64)
+        .read_to_end(&mut raw_buf)
+        .map_err(|e| format!("HTML-Datei konnte nicht gelesen werden: {e}"))?;
+    if raw_buf.len() > MAX_SOURCE_HTML_BYTES {
+        return Err(format!(
+            "HTML-Datei überschreitet das Screenshot-Limit von {} Bytes.",
+            MAX_SOURCE_HTML_BYTES
+        ));
+    }
+    let raw_html = String::from_utf8_lossy(&raw_buf).into_owned();
+    let bundled_html = bundle_local_html_for_preview(&raw_html, html_file, guardrails);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("Ephemerer Loopback-Server konnte nicht gebunden werden: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("Loopback-Port konnte nicht ermittelt werden: {e}"))?
+        .port();
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let expected_path = format!("/{nonce}/index.html");
+    let body_bytes = Arc::new(bundled_html.into_bytes());
+    let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop_flag);
+    let expected_srv = expected_path.clone();
+    let server_handle = tokio::spawn(async move {
+        let mut served = 0usize;
+        while !stop_srv.load(std::sync::atomic::Ordering::Relaxed) && served < 8 {
+            let accept_res = tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                listener.accept(),
+            )
+            .await;
+            let Ok(Ok((mut sock, _))) = accept_res else {
+                continue;
+            };
+            served += 1;
+            let body = Arc::clone(&body_bytes);
+            let exp = expected_srv.clone();
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 4096];
+                let n = match tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    sock.read(&mut req_buf),
+                )
+                .await
+                {
+                    Ok(Ok(n)) if n > 0 => n,
+                    _ => return,
+                };
+                let req_line = String::from_utf8_lossy(&req_buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let target = parts.next().unwrap_or("");
+                let path_only = target.split('?').next().unwrap_or("");
+                if (method == "GET" || method == "HEAD") && path_only == exp {
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\n\
+                         Content-Type: text/html; charset=utf-8\r\n\
+                         Content-Length: {}\r\n\
+                         Content-Security-Policy: default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; connect-src 'none'; img-src 'self' data: blob:; font-src 'self' data:; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'\r\n\
+                         Cache-Control: no-store\r\n\
+                         X-Content-Type-Options: nosniff\r\n\
+                         Connection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(headers.as_bytes()).await;
+                    if method == "GET" {
+                        let _ = sock.write_all(&body).await;
+                    }
+                } else {
+                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    struct ShotCleanupGuard {
+        pid: Option<u32>,
+        dir: Option<std::path::PathBuf>,
+        stop_flag: Arc<std::sync::atomic::AtomicBool>,
+        server_abort: tokio::task::AbortHandle,
+    }
+    impl Drop for ShotCleanupGuard {
+        fn drop(&mut self) {
+            self.stop_flag
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.server_abort.abort();
+            if let Some(pid) = self.pid {
+                #[cfg(windows)]
+                {
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/F", "/T", "/PID", &pid.to_string()])
+                        .output();
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-9", &pid.to_string()])
+                        .output();
+                }
+            }
+            if let Some(ref dir) = self.dir {
+                for _ in 0..8 {
+                    if !dir.exists() || std::fs::remove_dir_all(dir).is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                }
+            }
+        }
+    }
+
+    let mut cleanup_guard = ShotCleanupGuard {
+        pid: None,
+        dir: None,
+        stop_flag: Arc::clone(&stop_flag),
+        server_abort: server_handle.abort_handle(),
+    };
+
+    let scratch_root = std::env::var("LOCALAPPDATA")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|base| std::path::PathBuf::from(base).join("rusty-hermes").join("scratch"))
+        .unwrap_or_else(std::env::temp_dir);
+    let user_data_dir = scratch_root.join(format!("headless-shot-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&user_data_dir)
+        .map_err(|e| format!("Temporäres Browser-Profil konnte nicht erstellt werden: {e}"))?;
+    cleanup_guard.dir = Some(user_data_dir.clone());
+
+    let url = if clean_query.is_empty() {
+        format!("http://127.0.0.1:{port}{expected_path}")
+    } else {
+        format!("http://127.0.0.1:{port}{expected_path}?{clean_query}")
+    };
+
+    let mut cmd = tokio::process::Command::new(&browser);
+    crate::sanitize_child_env(&mut cmd);
+    cmd.arg("--headless=new")
+        .arg("--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1")
+        .arg("--use-gl=angle")
+        .arg("--use-angle=swiftshader")
+        .arg("--enable-unsafe-swiftshader")
+        .arg("--ignore-gpu-blocklist")
+        .arg("--hide-scrollbars")
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg("--disable-background-networking")
+        .arg("--disable-extensions")
+        .arg(format!("--window-size={width},{height}"))
+        .arg(format!("--virtual-time-budget={vtb}"))
+        .arg(format!("--user-data-dir={}", user_data_dir.display()))
+        .arg(format!("--screenshot={}", output_png.display()))
+        .arg(&url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Headless-Browser ({}) konnte nicht gestartet werden: {e}", browser.display()))?;
+    cleanup_guard.pid = child.id();
+
+    let wait_res = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        child.wait_with_output(),
+    )
+    .await;
+
+    let output = match wait_res {
+        Ok(Ok(out)) => {
+            cleanup_guard.pid = None;
+            out
+        }
+        Ok(Err(e)) => return Err(format!("Headless-Browser-Fehler: {e}")),
+        Err(_) => return Err("Headless-Screenshot-Timeout nach 30 Sekunden.".to_string()),
+    };
+
+    drop(cleanup_guard);
+
+    if !output_png.is_file() {
+        let stderr_snip: String = String::from_utf8_lossy(&output.stderr)
+            .chars()
+            .take(400)
+            .collect();
+        return Err(format!(
+            "Screenshot wurde nicht erzeugt (Exit: {:?}): {}",
+            output.status.code(),
+            stderr_snip.trim()
+        ));
+    }
+
+    let png_meta = std::fs::metadata(output_png)
+        .map_err(|e| format!("Screenshot-Metadaten konnten nicht gelesen werden: {e}"))?;
+    let mut header = [0u8; 8];
+    let mut out_f = crate::file_ops::open_file_read_no_symlink(output_png)
+        .map_err(|e| format!("Screenshot konnte nicht verifiziert werden: {e}"))?;
+    out_f
+        .read_exact(&mut header)
+        .map_err(|e| format!("Erzeugter Screenshot ist unvollständig: {e}"))?;
+    if header != *b"\x89PNG\r\n\x1a\n" {
+        return Err("Erzeugte Ausgabedatei ist kein gültiges PNG.".to_string());
+    }
+
+    Ok(json!({
+        "success": true,
+        "output_path": output_png.to_string_lossy(),
+        "bytes": png_meta.len(),
+        "width": width,
+        "height": height,
+        "virtual_time_budget_ms": vtb,
+        "source_path": html_file.to_string_lossy()
+    }))
+}
+
 // ── Schemas (upstream-verbatim) ───────────────────────────────────────────────────────────
 
-/// Upstream `preview_tool.PREVIEW_SCHEMA`.
+/// Upstream `preview_tool.PREVIEW_SCHEMA` (extended with `screenshot` for local WebGL/HTML verification).
 pub fn desktop_preview_schema() -> Value {
     json!({
         "name": "desktop_preview",
-        "description": "Open, close, or read the preview pane beside the chat. open: show a web URL (bare domains fine), a localhost dev server, or a file path (HTML renders live) — opens for the current window only. close: dismiss the whole pane, or one tab via url. read: what the pane currently shows — returns {kind, url, title, text, start, end, total_chars}; a Browser tab's text is the rendered page's visible text, paged with start/count (char offsets); a file tab answers identity only (read the file with read_file).",
+        "description": "Open, close, read, or capture a headless WebGL screenshot of the preview pane / local HTML file. open: show a web URL (bare domains fine), a localhost dev server, or a local/sandbox HTML file path (relative scripts/CSS in the same folder are bundled automatically). screenshot: render a local/sandbox HTML file in an isolated headless Chromium/Edge WebGL session with SwiftShader (offline loopback CSP, no external network) and save a PNG screenshot (default /sandbox/preview-shot.png) — ideal for verifying Three.js / Canvas / HTML visual output without building custom PowerShell scripts. close: dismiss the whole pane, or one tab via url. read: read visible text from the preview pane.",
         "parameters": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["open", "close", "read"]},
+                "action": {"type": "string", "enum": ["open", "close", "read", "screenshot"]},
                 "url": {
                     "type": "string",
-                    "description": "open: the target. close: one tab (omit for the whole pane)."
+                    "description": "open/screenshot: target URL, /sandbox/... path, local file path, or file:///... path (optional ?query supported). close: one tab (omit for the whole pane)."
                 },
                 "label": {"type": "string", "description": "open: optional tab label."},
+                "query": {"type": "string", "description": "screenshot: optional query string without leading '?' (e.g. 't=7.0')."},
+                "output_path": {"type": "string", "description": "screenshot: optional target PNG path (default '/sandbox/preview-shot.png')."},
+                "width": {"type": "integer", "description": "screenshot: viewport width in px (320-3840, default 1280)."},
+                "height": {"type": "integer", "description": "screenshot: viewport height in px (240-2160, default 720)."},
+                "virtual_time_budget_ms": {"type": "integer", "description": "screenshot: JS/WebGL render settle budget in ms (100-20000, default 5000)."},
                 "start": {"type": "integer", "description": "read: 0-indexed char offset."},
                 "count": {"type": "integer", "description": "read: chars to return (capped per read)."}
             },
@@ -1409,7 +1998,7 @@ mod tests {
         let dp = desktop_preview_schema();
         assert_eq!(
             dp["parameters"]["properties"]["action"]["enum"],
-            json!(["open", "close", "read"])
+            json!(["open", "close", "read", "screenshot"])
         );
         let fp = focus_pane_schema();
         assert_eq!(
@@ -1478,7 +2067,7 @@ mod tests {
         let out = run_desktop_preview(&json!({"action": "bogus"}));
         assert_eq!(
             out,
-            r#"{"error":"action must be one of: open, close, read."}"#
+            r#"{"error":"action must be one of: open, close, read, screenshot."}"#
         );
         let out = run_focus_pane(&json!({}));
         assert!(out.contains("pane must be one of:"), "got: {out}");
@@ -1738,5 +2327,56 @@ mod tests {
         assert_eq!(local_fs_path("http://127.0.0.1:8080"), None);
         let decoded = local_fs_path("file:///tmp/my%20dash.html").unwrap();
         assert!(decoded.to_string_lossy().contains("my dash.html"));
+    }
+
+    #[test]
+    fn v063_bundle_local_html_inlines_same_dir_assets_and_blocks_escapes() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "hermes_bundle_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let proj = tmp_root.join("scene");
+        let vendor = proj.join("vendor");
+        std::fs::create_dir_all(&vendor).unwrap();
+        std::fs::write(tmp_root.join("secret.js"), "const SECRET = 1;").unwrap();
+        std::fs::write(vendor.join("three.min.js"), "window.THREE = { tag: '</script><img src=x>' };").unwrap();
+        std::fs::write(proj.join("app.css"), "body { color: #fff; /* </style> */ }").unwrap();
+        let html_file = proj.join("index.html");
+        let raw_html = r#"<!doctype html><html><head>
+<link rel="stylesheet" href="app.css">
+<linkify rel="stylesheet" href="app.css">
+<script data-note="ignore src=evil.js" src="vendor/three.min.js"></script>
+<script src="vendor/three.min.js:Zone.Identifier"></script>
+<script src="../secret.js"></script>
+<script src="https://cdn.example.com/ext.js"></script>
+</head><body></body></html>"#;
+        std::fs::write(&html_file, raw_html).unwrap();
+
+        let g = crate::guardrails::GuardrailConfig {
+            sandbox_mode: "project".to_string(),
+            project_dir: Some(proj.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+
+        let bundled = bundle_local_html_for_preview(raw_html, &html_file, &g);
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        assert!(bundled.contains("window.THREE"), "relative vendor script must be inlined: {bundled}");
+        assert!(bundled.contains("data-note=\"ignore src=evil.js\""), "quoted data-note attr must survive intact: {bundled}");
+        assert!(bundled.contains("<linkify rel=\"stylesheet\" href=\"app.css\">"), "non-link tag <linkify> must stay untouched: {bundled}");
+        assert!(bundled.contains("three.min.js:Zone.Identifier"), "Windows ADS src must not be inlined: {bundled}");
+        assert!(bundled.contains("<\\/script>"), "closing </script> inside JS must be escaped: {bundled}");
+        assert!(bundled.contains("<style>\nbody { color: #fff;"), "relative CSS must be inlined: {bundled}");
+        assert!(bundled.contains("<\\/style>"), "closing </style> inside CSS must be escaped: {bundled}");
+        assert!(!bundled.contains("const SECRET = 1"), "parent-dir traversal ../secret.js must NEVER be inlined");
+        assert!(bundled.contains("https://cdn.example.com/ext.js"), "external URLs must be left untouched");
+    }
+
+    #[test]
+    fn v063_sanitize_screenshot_query_enforces_safe_chars() {
+        assert_eq!(sanitize_screenshot_query("?t=1.2&cam=front").unwrap(), "t=1.2&cam=front");
+        assert_eq!(sanitize_screenshot_query("  ").unwrap(), "");
+        assert!(sanitize_screenshot_query("t=1\r\nX-Inject: 1").is_err());
+        assert!(sanitize_screenshot_query("t=1 2").is_err());
+        assert!(sanitize_screenshot_query("a=<script>").is_err());
     }
 }

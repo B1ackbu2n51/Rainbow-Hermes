@@ -148,6 +148,9 @@ pub struct TurnOutput {
     pub tps: Option<f64>,
     #[serde(default)]
     pub duration_secs: Option<f64>,
+    /// v0.6.3 (UI-1): SQLite row ID der finalen Assistant-Nachricht für sofortiges Nachrichten-Forking ohne Reload.
+    #[serde(default)]
+    pub assistant_message_id: Option<i64>,
 }
 
 impl std::ops::Deref for TurnOutput {

@@ -11,7 +11,7 @@ impl StateDb {
     pub fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
-            r#"SELECT id, source, model, COALESCE(last_activity_at, started_at, 0), message_count, title, COALESCE(pinned, 0), parent_session_id
+            r#"SELECT id, source, model, COALESCE(last_activity_at, started_at, 0), message_count, title, COALESCE(pinned, 0), parent_session_id, fork_point_msg_id, parent_fork_msg_id
                FROM sessions 
                WHERE archived = 0 
                ORDER BY pinned DESC, COALESCE(last_activity_at, started_at, 0) DESC"#,
@@ -26,6 +26,8 @@ impl StateDb {
             let title: Option<String> = row.get(5)?;
             let pinned_int: i64 = row.get(6).unwrap_or(0);
             let parent_session_id: Option<String> = row.get(7).ok();
+            let fork_point_msg_id: Option<i64> = row.get(8).ok().flatten();
+            let parent_fork_msg_id: Option<i64> = row.get(9).ok().flatten();
             Ok(SessionSummary {
                 id,
                 source,
@@ -35,6 +37,8 @@ impl StateDb {
                 title,
                 pinned: pinned_int != 0,
                 parent_session_id,
+                fork_point_msg_id,
+                parent_fork_msg_id,
             })
         })?;
 
@@ -49,7 +53,7 @@ impl StateDb {
     pub fn get_session_summary(&self, session_id: &str) -> Result<Option<SessionSummary>> {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
-            r#"SELECT id, source, model, COALESCE(last_activity_at, started_at, 0), message_count, title, COALESCE(pinned, 0), parent_session_id
+            r#"SELECT id, source, model, COALESCE(last_activity_at, started_at, 0), message_count, title, COALESCE(pinned, 0), parent_session_id, fork_point_msg_id, parent_fork_msg_id
                FROM sessions 
                WHERE archived = 0 AND id = ?1"#,
         )?;
@@ -64,6 +68,8 @@ impl StateDb {
             let title: Option<String> = row.get(5)?;
             let pinned_int: i64 = row.get(6).unwrap_or(0);
             let parent_session_id: Option<String> = row.get(7).ok();
+            let fork_point_msg_id: Option<i64> = row.get(8).ok().flatten();
+            let parent_fork_msg_id: Option<i64> = row.get(9).ok().flatten();
             Ok(Some(SessionSummary {
                 id,
                 source,
@@ -73,6 +79,8 @@ impl StateDb {
                 title,
                 pinned: pinned_int != 0,
                 parent_session_id,
+                fork_point_msg_id,
+                parent_fork_msg_id,
             }))
         } else {
             Ok(None)
@@ -706,6 +714,21 @@ impl StateDb {
             )
             .unwrap_or(0);
         Ok((inp, outp, last_pt, api_calls))
+    }
+
+    /// Aktualisiert `sessions.last_prompt_tokens` gezielt (z. B. nach manueller `/compact`-Komprimierung),
+    /// damit das Kontext-Meter sofort die reale reduzierte Kontextbelegung anzeigt.
+    pub fn set_session_last_prompt_tokens(
+        &self,
+        session_id: &str,
+        last_prompt_tokens: i64,
+    ) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE sessions SET last_prompt_tokens = ?2 WHERE id = ?1",
+            params![session_id, last_prompt_tokens.max(0)],
+        )?;
+        Ok(())
     }
 
     /// Löscht den gesamten Chatverlauf (Sessions, Nachrichten, Checkpoints, Todos, Delegations, Usage) —

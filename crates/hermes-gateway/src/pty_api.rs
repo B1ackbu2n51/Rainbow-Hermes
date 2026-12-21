@@ -954,10 +954,28 @@ impl PtySession {
         cwd: Option<&std::path::Path>,
         chat_session_id: Option<String>,
     ) -> Result<Arc<Self>, String> {
+        Self::spawn_in_dir_with_env(profile, cwd, chat_session_id, None)
+    }
+
+    /// Session erzeugen mit optionalem Start-Arbeitsverzeichnis, Chat-Session-ID und `terminal.env_passthrough`.
+    pub fn spawn_in_dir_with_env(
+        profile: &str,
+        cwd: Option<&std::path::Path>,
+        chat_session_id: Option<String>,
+        env_passthrough: Option<&str>,
+    ) -> Result<Arc<Self>, String> {
         let command = profile_command(profile).ok_or_else(|| format!("Unbekanntes PTY-Profil '{profile}'"))?;
         #[cfg(windows)]
         {
-            Self::spawn_windows_cmdline(profile, None, command, cwd, chat_session_id, None)
+            Self::spawn_windows_cmdline(
+                profile,
+                None,
+                command,
+                cwd,
+                chat_session_id,
+                None,
+                env_passthrough,
+            )
         }
         #[cfg(all(unix, not(windows)))]
         {
@@ -975,11 +993,19 @@ impl PtySession {
                     }
                 }
             };
-            Self::spawn_unix_command_ext(profile, bin, &[arg], cwd, chat_session_id, None)
+            Self::spawn_unix_command_ext(
+                profile,
+                bin,
+                &[arg],
+                cwd,
+                chat_session_id,
+                None,
+                env_passthrough,
+            )
         }
         #[cfg(not(any(windows, unix)))]
         {
-            let _ = (command, cwd, chat_session_id);
+            let _ = (command, cwd, chat_session_id, env_passthrough);
             Err("PTY wird auf dieser Plattform nicht unterstützt".into())
         }
     }
@@ -1010,12 +1036,21 @@ impl PtySession {
                 cwd,
                 chat_session_id,
                 container_cleanup,
+                None,
             )
         }
         #[cfg(all(unix, not(windows)))]
         {
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            Self::spawn_unix_command_ext(profile, program, &arg_refs, cwd, chat_session_id, container_cleanup)
+            Self::spawn_unix_command_ext(
+                profile,
+                program,
+                &arg_refs,
+                cwd,
+                chat_session_id,
+                container_cleanup,
+                None,
+            )
         }
         #[cfg(not(any(windows, unix)))]
         {
@@ -1032,6 +1067,7 @@ impl PtySession {
         cwd: Option<&std::path::Path>,
         chat_session_id: Option<String>,
         container_cleanup: Option<(String, String)>,
+        env_passthrough: Option<&str>,
     ) -> Result<Arc<Self>, String> {
         {
             use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation};
@@ -1171,7 +1207,8 @@ impl PtySession {
                 .as_ref()
                 .map(|w| w.as_ptr())
                 .unwrap_or(std::ptr::null());
-            let mut env_block = hermes_tools::build_sanitized_windows_env_block();
+            let mut env_block =
+                hermes_tools::build_sanitized_windows_env_block_with_passthrough(env_passthrough);
             const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
             // SAFETY: Alle Pointer valid; CommandLine ist mutierbar (CreateProcessW darf in-place
             // schreiben) und UTF-16-Env-Block wird von CreateProcess kopiert.
@@ -1324,7 +1361,7 @@ impl PtySession {
     #[cfg(all(unix, not(windows)))]
     #[allow(dead_code)]
     fn spawn_unix_command(profile: &str, bin: &str, args: &[&str]) -> Result<Arc<Self>, String> {
-        Self::spawn_unix_command_ext(profile, bin, args, None, None, None)
+        Self::spawn_unix_command_ext(profile, bin, args, None, None, None, None)
     }
 
     #[cfg(all(unix, not(windows)))]
@@ -1335,6 +1372,7 @@ impl PtySession {
         cwd: Option<&std::path::Path>,
         chat_session_id: Option<String>,
         container_cleanup: Option<(String, String)>,
+        env_passthrough: Option<&str>,
     ) -> Result<Arc<Self>, String> {
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -1431,7 +1469,7 @@ impl PtySession {
         if let Some(p) = enriched_console_path() {
             cmd.env("PATH", p);
         }
-        hermes_tools::sanitize_std_child_env(&mut cmd);
+        hermes_tools::sanitize_std_child_env_with_passthrough(&mut cmd, env_passthrough);
         // SAFETY: `fd_in`, `fd_out` und `fd_err` sind frisch per `libc::dup` erzeugte exklusive FDs;
         // `Stdio::from_raw_fd` übernimmt jeweils das Eigentum.
         let (stdin_stdio, stdout_stdio, stderr_stdio) = unsafe {
@@ -2000,10 +2038,16 @@ async fn handle_pty_socket(
                         clean_chat_sid.as_deref(),
                         requested_cwd.as_deref(),
                     );
-                    PtySession::spawn_in_dir(
+                    let env_passthrough = configs
+                        .get("terminal.env_passthrough")
+                        .map(String::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    PtySession::spawn_in_dir_with_env(
                         &requested_profile,
                         start_cwd.as_deref(),
                         clean_chat_sid,
+                        env_passthrough,
                     )
                 }
             })

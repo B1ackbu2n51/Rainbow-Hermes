@@ -5976,6 +5976,110 @@ await (async () => {
         { q0: { selected: ['Option A (Recommended)'], customText: 'FeldNeu' } }
     );
     assert.equal(recPayload.answers.q0, 'Option A — FeldNeu', 'buildClarifyAnswersPayload must strip (Recommended) before — note');
+
+    // 8. v0.6.3: UI 1–4 + P0 7/9 regression assertions
+    {
+        const subagentSrc = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'subagent-panel.js'), 'utf8');
+        const previewSrc = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'artifacts-preview.js'), 'utf8');
+        const backendHubSrc = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'backend-hub.js'), 'utf8');
+        const eventsSrcAll = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'app-events.js'), 'utf8');
+
+        // UI 1: Inline fork button in msg footer, fork divider, child fork badges, turn_complete rowId capture
+        assert.ok(coreSrc.includes('msg-fork-btn'), 'message meta footer must include clickable fork chip');
+        assert.ok(coreSrc.includes('chat-fork-divider'), 'forked chat must render inline fork-point divider');
+        assert.ok(coreSrc.includes('data-fork-sid') && coreSrc.includes('openForkSessionFromBadge'), 'parent chat must render clickable child-fork chips');
+        assert.ok(extrasSrc.includes('function forkFromMessageBtn'), 'app-extras must define forkFromMessageBtn');
+        const forkCtx = createSandbox();
+        loadController(forkCtx, 'chat-stream.js');
+        const phFork = { role: 'assistant', text: '', streaming: true, toolCalls: [], reasoning: null };
+        forkCtx.sandbox.HermesChatStream.applyStreamFrame(
+            'event: turn_complete\ndata: {"session_id":"s_fork_1","response":"Done","assistant_message_id":4242}',
+            phFork,
+            's_fork_1',
+            {}
+        );
+        assert.equal(phFork.rowId, 4242, 'turn_complete must attach assistant_message_id to placeholderMsg.rowId');
+
+        // UI 2: Tab-only close actions in context menu (never deleting DB sessions)
+        for (const id of ['sctx-tab-close', 'sctx-tab-close-others', 'sctx-tab-close-left', 'sctx-tab-close-right', 'sctx-tab-close-all']) {
+            assert.ok(html.includes(`id="${id}"`), `session-context-menu must contain ${id}`);
+        }
+        assert.ok(eventsSrcAll.includes('ctxCloseOtherTabs') && eventsSrcAll.includes('ctxCloseTabsLeft') && eventsSrcAll.includes('ctxCloseTabsRight') && eventsSrcAll.includes('ctxCloseAllTabs'), 'app-events must implement all tab-only close handlers');
+
+        // UI 3: Harmonized Git button naming & non-disruptive side panel toggle
+        assert.ok(html.includes('id="tab-review"') && html.includes('data-i18n="side_tab_diff"'), 'review tab must use harmonized Git & Diff i18n key');
+        assert.ok(html.includes('id="sb-git-wrap"') && html.includes('handleStatusbarGitClick()'), 'status bar Git button must call handleStatusbarGitClick');
+        assert.ok(i18nSrc.includes('side_tab_diff') && i18nSrc.includes('sb_git_no_repo'), 'i18n.js must define Git labels');
+        assert.ok(eventsSrcAll.includes('function handleStatusbarGitClick'), 'app-events must implement non-disruptive handleStatusbarGitClick');
+        assert.ok(!/function handleStatusbarGitClick[\s\S]{0,400}applyPreset\(['"]quad['"]\)/.test(eventsSrcAll), 'clicking #sb-git must not hijack layout with applyPreset(quad)');
+        assert.ok(eventsSrcAll.includes('sb_git_no_repo'), 'app-events must format localized Git: Kein Repo label');
+
+        // UI 4: Interactive env_passthrough chip/checkbox picker with secret/injection blocklist
+        assert.ok(composerSrc.includes('ENV_PASSTHROUGH_GROUPS') && composerSrc.includes('terminal.env_passthrough'), 'settings UI must render interactive env_passthrough picker');
+        assert.ok(composerSrc.includes('LD_PRELOAD') && composerSrc.includes('OPENAI_API_KEY'), 'env_passthrough custom validator must block injection/secret keys');
+
+        // P0 7: HTML preview requests bundle_preview=1
+        assert.ok(previewSrc.includes('bundle_preview=1'), 'artifacts-preview.js must pass bundle_preview=1 for local HTML');
+
+        // P0 9: Rejected delegate_task card must show failure + error message, never Gestartet (Asynchron)
+        const subCtx = createSandbox();
+        subCtx.sandbox.escapeHtml = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        subCtx.sandbox.t = (k) => k;
+        loadController(subCtx, 'subagent-panel.js');
+        assert.ok(subagentSrc.includes('buildDelegateToolCard'), 'subagent-panel.js must define buildDelegateToolCard');
+        const jsonRejHtml = subCtx.sandbox.HermesSubagents.buildDelegateToolCard({
+            name: 'delegate_task',
+            args_summary: JSON.stringify({ action: 'spawn', role: 'lesen', goal: 'Analysiere Modul' }),
+            output: JSON.stringify({ ok: false, status: 'failed', error: 'Delegations-Limit erreicht (max. 1 aktiv)' }),
+        });
+        assert.match(jsonRejHtml, /Abgelehnt|Fehlgeschlagen/i, 'JSON rejection must render rejected/failed badge');
+        assert.match(jsonRejHtml, /Delegations-Limit erreicht/, 'JSON rejection must render actual error message');
+        assert.doesNotMatch(jsonRejHtml, /Gestartet \(Asynchron\)/, 'JSON rejection must never show Gestartet (Asynchron)');
+
+        const plainRejHtml = subCtx.sandbox.HermesSubagents.buildDelegateToolCard({
+            name: 'delegate_task',
+            args_summary: JSON.stringify({ action: 'spawn', role: 'lesen', goal: 'Analysiere Modul' }),
+            output: 'Delegation abgelehnt (Rekursions-/Deadlock-Schutz)',
+        });
+        assert.match(plainRejHtml, /Abgelehnt|Fehlgeschlagen/i, 'plain-text rejection must render rejected/failed badge');
+        assert.doesNotMatch(plainRejHtml, /Gestartet \(Asynchron\)/, 'plain-text rejection must never show Gestartet (Asynchron)');
+
+        const queuedHtml = subCtx.sandbox.HermesSubagents.buildDelegateToolCard({
+            name: 'delegate_task',
+            args_summary: JSON.stringify({ action: 'spawn', role: 'lesen', goal: 'Wartender Job' }),
+            output: JSON.stringify({ ok: true, status: 'queued', delegation_id: 'del-99', child_session_id: 'subagent_99' }),
+        });
+        assert.match(queuedHtml, /Warteschlange|Eingereiht|Queued/i, 'queued spawn must show queued badge');
+
+        // Compact button & collapsible compaction checkpoint normalization + Manual 1-Shot Override UI cards
+        const compCtx = createSandbox();
+        loadController(compCtx, 'chat-stream.js');
+        const normalizedComp = compCtx.sandbox.HermesChatStream.normalizeSessionMessages([
+            { role: 'user', row_id: 1, content: 'Startfrage', timestamp: '2026-12-21T20:00:00Z' },
+            { role: 'system', row_id: 2, content: '[CONTEXT-COMPACTION]## Ziel\nKomprimierter Stand.', timestamp: '2026-12-21T20:05:00Z' },
+            { role: 'user', row_id: 9, content: 'Folgefrage', timestamp: '2026-12-21T20:06:00Z' },
+            { role: 'assistant', row_id: 10, content: 'Antwort', timestamp: '2026-12-21T20:06:05Z' },
+        ]);
+        assert.equal(normalizedComp.length, 4, 'compaction system checkpoint must be preserved in normalized messages');
+        assert.equal(normalizedComp[1].role, 'compaction', 'system [CONTEXT-COMPACTION] must map to role=compaction');
+        assert.equal(normalizedComp[1].text, '## Ziel\nKomprimierter Stand.');
+
+        const normalizedFazit = compCtx.sandbox.HermesChatStream.normalizeSessionMessages([
+            { role: 'system', row_id: 5, content: '[CONTEXT-CHECKPOINT / FAZIT]\nKurzfazit' },
+        ]);
+        assert.equal(normalizedFazit.length, 1);
+        assert.equal(normalizedFazit[0].role, 'compaction');
+        assert.equal(normalizedFazit[0].text, 'Kurzfazit');
+
+        const settingsPanelSrc = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'settings-panel.js'), 'utf8');
+        const i18nSettingsSrc = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'i18n-settings.js'), 'utf8');
+        assert.ok(composerSrc.includes('__compactInFlight') && composerSrc.includes('new_active_tokens') && composerSrc.includes('force: true'), 'triggerQuickCompact must guard concurrency, reset last_prompt_tokens, and force-reload');
+        assert.ok(coreSrc.includes("m.role === 'compaction'") && coreSrc.includes('compaction-checkpoint-card'), 'app-core must render collapsible compaction checkpoint card');
+        assert.ok(eventsSrcAll.includes('isGuardrailOverride') && eventsSrcAll.includes('MANUELLE AUSNAHMEFREIGABE'), 'app-events must render red manual 1-shot guardrail override cards');
+        assert.ok(eventsSrcAll.includes('const oneShotOnly = isLiveHost || isGuardrailOverride'), 'guardrail override cards must enforce oneShotOnly (hiding Pattern & Whitelist buttons)');
+        assert.ok(settingsPanelSrc.includes("'permissions.allow_manual_override'"), 'settings-panel must expose permissions.allow_manual_override toggle');
+        assert.ok(i18nSettingsSrc.includes("'permissions.allow_manual_override'"), 'i18n-settings must translate permissions.allow_manual_override');
+    }
 })();
 
 console.log('ui_controllers_test.mjs: all assertions passed');

@@ -281,7 +281,23 @@ impl GatewayServer {
             }
             buf.truncate(end);
         }
-        let clipped = String::from_utf8_lossy(&buf).into_owned();
+        let mut clipped = String::from_utf8_lossy(&buf).into_owned();
+        let wants_bundle = query
+            .bundle_preview
+            .as_deref()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+        if wants_bundle
+            && resolved_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "html" | "htm"))
+        {
+            clipped = hermes_tools::desktop_ui::bundle_local_html_for_preview(
+                &clipped,
+                &resolved_path,
+                &guardrails,
+            );
+        }
         let mtime_ms = std::fs::metadata(&resolved_path)
             .ok()
             .and_then(|m| m.modified().ok())

@@ -226,6 +226,17 @@
                     window.HermesStatusMetrics.setSessionUsage(data.session_id, data);
                     window.HermesStatusMetrics.refreshContextMeter(null, null, data.session_id, document);
                 }
+            } else if (data.type === 'context_compressed') {
+                if (window.HermesStatusMetrics && data.session_id && Number(data.new_active_tokens || 0) > 0) {
+                    const prevUsage = (typeof window.HermesStatusMetrics.getSessionUsage === 'function'
+                        ? window.HermesStatusMetrics.getSessionUsage(data.session_id)
+                        : null) || {};
+                    window.HermesStatusMetrics.setSessionUsage(data.session_id, {
+                        ...prevUsage,
+                        last_prompt_tokens: Number(data.new_active_tokens)
+                    });
+                    window.HermesStatusMetrics.refreshContextMeter(null, null, data.session_id, document);
+                }
             } else if (data.type === 'turn_complete' || data.type === 'message.complete') {
                 const sid = data.session_id;
                 const bgPh = sid ? wsBackgroundPlaceholders.get(sid) : null;
@@ -1010,18 +1021,24 @@
                     const inlineHtml = activeSessionApprovals.map(a => {
                         const riskBadge = formatApprovalRiskBadge(a.risk_level);
                         const isLiveHost = Boolean(a.details && a.details.live_host === true);
-                        const isLiveLease = !isLiveHost && Boolean(a.details && a.details.live_lease_active === true);
-                        const oneShotOnly = isLiveHost || Boolean(a.details && a.details.one_shot_only === true);
-                        const dangerCls = (a.risk_level === "dangerous" || isLiveHost) ? " risk-dangerous" : "";
-                        const liveStyle = isLiveHost ? ' style="border:2px solid #ef4444; background:rgba(239,68,68,0.12);"' : '';
+                        const isGuardrailOverride = Boolean(a.details && a.details.guardrail_override === true);
+                        const overrideLabel = (a.details && typeof a.details.override_label === "string" && a.details.override_label.trim())
+                            ? a.details.override_label.trim()
+                            : "Gesperrte Aktion";
+                        const isLiveLease = !isLiveHost && !isGuardrailOverride && Boolean(a.details && a.details.live_lease_active === true);
+                        const oneShotOnly = isLiveHost || isGuardrailOverride || Boolean(a.details && a.details.one_shot_only === true);
+                        const dangerCls = (a.risk_level === "dangerous" || isLiveHost || isGuardrailOverride) ? " risk-dangerous" : "";
+                        const liveStyle = (isLiveHost || isGuardrailOverride) ? ' style="border:2px solid #ef4444; background:rgba(239,68,68,0.12);"' : '';
                         const leaseBannerText = (typeof t === "function")
                             ? t("approval_live_lease_banner", "⚡ LIVE-PC-LEASE AKTIV (echter PC) — Direkter Host-Zugriff nach Freigabemodus (blocked_paths & Audit-Log aktiv)")
                             : "⚡ LIVE-PC-LEASE AKTIV (echter PC) — Direkter Host-Zugriff nach Freigabemodus (blocked_paths & Audit-Log aktiv)";
-                        const liveBanner = isLiveHost
-                            ? `<div class="approval-live-banner is-oneshot">⚠️ LIVESYSTEM-AUSFÜHRUNG (echter PC, außerhalb Sandbox — einmalige 1-Shot-Freigabe)</div>`
-                            : (isLiveLease
-                                ? `<div class="approval-live-banner is-lease">${escapeHtml(leaseBannerText)}</div>`
-                                : "");
+                        const liveBanner = isGuardrailOverride
+                            ? `<div class="approval-live-banner is-oneshot">🚨 MANUELLE AUSNAHMEFREIGABE (nicht standardmäßig erlaubt · nur 1×): ${escapeHtml(overrideLabel)}${isLiveHost ? ' · Live-PC' : ''}</div>`
+                            : (isLiveHost
+                                ? `<div class="approval-live-banner is-oneshot">⚠️ LIVESYSTEM-AUSFÜHRUNG (echter PC, außerhalb Sandbox — einmalige 1-Shot-Freigabe)</div>`
+                                : (isLiveLease
+                                    ? `<div class="approval-live-banner is-lease">${escapeHtml(leaseBannerText)}</div>`
+                                    : ""));
                         const aid = escapeHtml(String(a.id || ""));
                         const rawApprovalSid = a && a.session_id ? String(a.session_id) : "";
                         const isFromSubagent = Boolean(rawApprovalSid && curSid && rawApprovalSid !== curSid);
@@ -1039,17 +1056,24 @@
                         const allowlistBtn = allowlistCand
                             ? `<button class="btn-secondary" style="border-color:rgba(56,189,248,0.45); color:#7dd3fc;" title="Genehmigt diesen Befehl und ergänzt „${escapeHtml(allowlistCand)}“ dauerhaft in der Befehls-Whitelist (Einstellungen → Berechtigungen)" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve_allowlist', this.dataset.approvalSession)">📌 + „${escapeHtml(allowlistCand)}“ in Whitelist</button>`
                             : "";
+                        const headerIcon = isGuardrailOverride ? '🚨' : (isLiveHost ? '⚡' : '🔐');
+                        const headerTitle = isGuardrailOverride
+                            ? 'Manuelle Ausnahmefreigabe erforderlich'
+                            : (isLiveHost ? 'Live-PC-Freigabe erforderlich' : 'Freigabe erforderlich');
+                        const approveLabel = isGuardrailOverride
+                            ? (isLiveHost ? '🔓 Trotzdem 1× auf Live-PC ausführen' : '🔓 Trotzdem 1× manuell freigeben')
+                            : (isLiveHost ? '⚡ Einmalig auf Live-PC ausführen' : '✔ Freigeben');
                         return `<div class="inline-approval-card${dangerCls}"${liveStyle} data-approval-id="${aid}" data-approval-session="${asid}">
                             ${liveBanner}
                             <div class="inline-approval-header">
-                                <span>${isLiveHost ? '⚡' : '🔐'} <strong>${isLiveHost ? 'Live-PC-Freigabe erforderlich' : 'Freigabe erforderlich'}</strong> · Tool: <code>${escapeHtml(String(a.tool_name || ""))}</code>${subagentOriginBadge}</span>
+                                <span>${headerIcon} <strong>${headerTitle}</strong> · Tool: <code>${escapeHtml(String(a.tool_name || ""))}</code>${subagentOriginBadge}</span>
                                 ${riskBadge}
                             </div>
                             ${renderApprovalExplanationHtml(a)}
                             ${summaryHtml}
                             ${renderApprovalDiffHtml(a.details)}
                             <div class="pending-actions">
-                                <button class="btn-approve" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve', this.dataset.approvalSession)">${isLiveHost ? '⚡ Einmalig auf Live-PC ausführen' : '✔ Freigeben'}</button>
+                                <button class="btn-approve" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve', this.dataset.approvalSession)">${approveLabel}</button>
                                 ${patternBtn}
                                 ${allowlistBtn}
                                 <button class="btn-danger" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'deny', this.dataset.approvalSession)">✖ Ablehnen</button>
@@ -1081,13 +1105,19 @@
                 for (const a of otherApprovals) {
                     const risk = formatApprovalRiskBadge(a.risk_level);
                     const isLiveHost = Boolean(a.details && a.details.live_host === true);
-                    const isLiveLease = !isLiveHost && Boolean(a.details && a.details.live_lease_active === true);
-                    const oneShotOnly = isLiveHost || Boolean(a.details && a.details.one_shot_only === true);
-                    const liveStyle = isLiveHost ? ' style="border:2px solid #ef4444; background:rgba(239,68,68,0.12);"' : '';
+                    const isGuardrailOverride = Boolean(a.details && a.details.guardrail_override === true);
+                    const overrideLabel = (a.details && typeof a.details.override_label === "string" && a.details.override_label.trim())
+                        ? a.details.override_label.trim()
+                        : "Gesperrte Aktion";
+                    const isLiveLease = !isLiveHost && !isGuardrailOverride && Boolean(a.details && a.details.live_lease_active === true);
+                    const oneShotOnly = isLiveHost || isGuardrailOverride || Boolean(a.details && a.details.one_shot_only === true);
+                    const liveStyle = (isLiveHost || isGuardrailOverride) ? ' style="border:2px solid #ef4444; background:rgba(239,68,68,0.12);"' : '';
                     const leaseBannerText = (typeof t === "function")
                         ? t("approval_live_lease_banner", "⚡ LIVE-PC-LEASE AKTIV (echter PC) — Direkter Host-Zugriff nach Freigabemodus (blocked_paths & Audit-Log aktiv)")
                         : "⚡ LIVE-PC-LEASE AKTIV (echter PC) — Direkter Host-Zugriff nach Freigabemodus (blocked_paths & Audit-Log aktiv)";
-                    const leaseBanner = isLiveLease ? `<div class="approval-live-banner is-lease">${escapeHtml(leaseBannerText)}</div>` : "";
+                    const topBanner = isGuardrailOverride
+                        ? `<div class="approval-live-banner is-oneshot">🚨 MANUELLE AUSNAHMEFREIGABE (nicht standardmäßig erlaubt · nur 1×): ${escapeHtml(overrideLabel)}${isLiveHost ? ' · Live-PC' : ''}</div>`
+                        : (isLiveLease ? `<div class="approval-live-banner is-lease">${escapeHtml(leaseBannerText)}</div>` : "");
                     const aid = escapeHtml(String(a.id || ""));
                     const asid = escapeHtml(String(a.session_id || ""));
                     const sessHint = a.session_id ? ` <span style="font-size:0.74rem;color:var(--text-secondary);">(Session: ${asid})</span>` : "";
@@ -1103,15 +1133,21 @@
                     const allowlistBtn = allowlistCand
                         ? `<button class="btn-secondary" style="border-color:rgba(56,189,248,0.45); color:#7dd3fc;" title="Genehmigt diesen Befehl und ergänzt „${escapeHtml(allowlistCand)}“ dauerhaft in der Befehls-Whitelist" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve_allowlist', this.dataset.approvalSession)">📌 + „${escapeHtml(allowlistCand)}“ in Whitelist</button>`
                         : "";
+                    const cardTitle = isGuardrailOverride
+                        ? '🚨 MANUELLE AUSNAHMEFREIGABE (1-Shot)'
+                        : (isLiveHost ? '⚠️ LIVESYSTEM-FREIGABE (1-Shot)' : '🔐 Freigabe erforderlich');
+                    const approveLabel = isGuardrailOverride
+                        ? (isLiveHost ? '🔓 Trotzdem 1× auf Live-PC' : '🔓 Trotzdem 1× manuell freigeben')
+                        : (isLiveHost ? '⚡ Einmalig auf Live-PC' : '✔ Freigeben');
                     html += `<div class="pending-card"${liveStyle} data-approval-id="${aid}" data-approval-session="${asid}">
-                        ${leaseBanner}
-                        <div class="pending-card-title">${isLiveHost ? '⚠️ LIVESYSTEM-FREIGABE (1-Shot)' : '🔐 Freigabe erforderlich'} ${risk}${sessHint}</div>
+                        ${topBanner}
+                        <div class="pending-card-title">${cardTitle} ${risk}${sessHint}</div>
                         <div style="font-size:0.8rem;color:var(--text-secondary);">Tool: <strong>${escapeHtml(String(a.tool_name || ""))}</strong></div>
                         ${renderApprovalExplanationHtml(a)}
                         ${summaryHtml}
                         ${renderApprovalDiffHtml(a.details)}
                         <div class="pending-actions">
-                            <button class="btn-approve" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve', this.dataset.approvalSession)">${isLiveHost ? '⚡ Einmalig auf Live-PC' : '✔ Freigeben'}</button>
+                            <button class="btn-approve" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'approve', this.dataset.approvalSession)">${approveLabel}</button>
                             ${patternBtn}
                             ${allowlistBtn}
                             <button class="btn-danger" data-approval-id="${aid}" data-approval-session="${asid}" data-on-click="answerApproval(this.dataset.approvalId, 'deny', this.dataset.approvalSession)">✖ Ablehnen</button>
@@ -1196,29 +1232,56 @@
         setInterval(() => { if (!document.hidden) refreshLoadedModels(); }, 10000);
         refreshPendingRequests();
 
-        // Realer Statusbar Git-Ticker (nutzt aktuelles CWD via ?path=...)
+        // Realer Statusbar Git-Ticker (nutzt kanonisches CWD via ?path=...)
+        function resolveActiveWorkspacePathForGit() {
+            const s = window.__activeSessionCwdState || null;
+            const g = window.__globalCwdState || null;
+            if (s && s.session_cwd && !s.inherited && String(s.session_cwd).trim()) {
+                return String(s.session_cwd).trim();
+            }
+            if (s && s.effective_cwd && String(s.effective_cwd).trim()) {
+                return String(s.effective_cwd).trim();
+            }
+            if (g && g.cwd && String(g.cwd).trim()) {
+                return String(g.cwd).trim();
+            }
+            const cwdText = (document.getElementById("sb-cwd")?.innerText || "").trim();
+            return (cwdText && cwdText !== "—") ? cwdText : ".";
+        }
+        window.resolveActiveWorkspacePathForGit = resolveActiveWorkspacePathForGit;
+
         async function refreshGitStatusBar() {
             const el = document.getElementById("sb-git");
             if (!el) return;
-            const cwdText = (document.getElementById("sb-cwd")?.innerText || "").trim();
-            const pathParam = (cwdText && cwdText !== "—") ? cwdText : ".";
+            const wrapEl = document.getElementById("sb-git-wrap") || el.parentElement;
+            const trGit = (k, fb) => (typeof t === 'function' ? t(k, fb) : fb);
+            const pathParam = resolveActiveWorkspacePathForGit();
+            const setNoRepo = () => {
+                el.innerText = trGit('sb_git_no_repo', 'Git: Kein Repo');
+                el.dataset.hasRepo = "0";
+                if (wrapEl) wrapEl.title = trGit('sb_git_no_repo_tip', 'Kein Git-Repository im aktiven Ordner — Klick öffnet Ordner-Auswahl');
+            };
             try {
                 const res = await fetch(`${API_BASE}/api/git/status?path=${encodeURIComponent(pathParam)}`);
                 if (!res.ok) {
-                    el.innerText = "kein Git-Repo";
-                    el.dataset.hasRepo = "0";
+                    setNoRepo();
                     return;
                 }
                 const data = await res.json();
-                if (!data) {
-                    el.innerText = "kein Git-Repo";
-                    el.dataset.hasRepo = "0";
+                if (!data || (!data.branch && !data.detached)) {
+                    setNoRepo();
                     return;
                 }
                 const branch = data.detached ? "detached" : (data.branch || "HEAD");
                 const changed = Number(data.changed || 0);
-                el.innerText = changed === 0 ? `${branch} [clean]` : `${branch} [${changed} modified]`;
+                const changedLbl = trGit('sb_git_changed', 'geändert');
+                el.innerText = changed === 0 ? `Git: ${branch} ✓` : `Git: ${branch} (${changed} ${changedLbl})`;
                 el.dataset.hasRepo = "1";
+                if (wrapEl) {
+                    wrapEl.title = changed === 0
+                        ? `Git: ${branch} (${trGit('sb_git_clean_tip', 'sauber — Klick öffnet Git & Diff')})`
+                        : `Git: ${branch} (${changed} ${trGit('sb_git_dirty_tip', 'Änderungen — Klick öffnet Git & Diff')})`;
+                }
             } catch {}
         }
         function handleStatusbarGitClick() {
@@ -1229,7 +1292,20 @@
                     return;
                 }
             }
-            if (typeof applyPreset === "function") applyPreset('quad');
+            const sidePane = document.getElementById("pane-side-tools");
+            const sideResizer = document.getElementById("resizer-side-tools");
+            const reviewTab = document.getElementById("tab-review");
+            if (sidePane) {
+                const isReviewOpen = sidePane.style.display !== "none" && reviewTab && reviewTab.classList.contains("active");
+                if (isReviewOpen && typeof closeSideToolsPane === "function") {
+                    closeSideToolsPane();
+                    return;
+                }
+                sidePane.style.display = "flex";
+                if (sideResizer) sideResizer.style.display = "block";
+                if (typeof switchSideToolTab === "function") switchSideToolTab('review');
+                return;
+            }
             if (typeof switchSideToolTab === "function") switchSideToolTab('review');
         }
         setTimeout(refreshGitStatusBar, 350);
@@ -3036,21 +3112,112 @@
         function openSessionContextMenu(clientX, clientY, sid, tabIdx) {
             if (!sid) return;
             const dbEntry = allDbSessions.find(s => s && s.id === sid);
-            sessionCtxTarget = { sid, tabIdx: Number.isInteger(tabIdx) ? tabIdx : null, pinned: !!(dbEntry && dbEntry.pinned) };
+            const validTabIdx = (Number.isInteger(tabIdx) && tabIdx >= 0 && tabIdx < chatTabs.length) ? tabIdx : null;
+            sessionCtxTarget = { sid, tabIdx: validTabIdx, pinned: !!(dbEntry && dbEntry.pinned) };
+            const tr = (k, fb) => (typeof t === 'function' ? t(k, fb) : fb);
             const pinBtn = document.getElementById('sctx-pin');
             if (pinBtn) {
-                const tr = (k, fb) => (typeof t === 'function' ? t(k) : fb);
                 pinBtn.textContent = sessionCtxTarget.pinned
                     ? '📍 ' + tr('sctx_unpin', 'Aus angepinnt lösen')
                     : '📌 ' + tr('sctx_pin', 'Anpinnen');
+            }
+            const tabGroup = document.getElementById('sctx-tab-actions-group');
+            const newTabBtn = document.getElementById('sctx-new-tab');
+            if (validTabIdx !== null) {
+                if (tabGroup) tabGroup.style.display = 'block';
+                if (newTabBtn) newTabBtn.style.display = 'none';
+                const btnOthers = document.getElementById('sctx-tab-close-others');
+                const btnLeft = document.getElementById('sctx-tab-close-left');
+                const btnRight = document.getElementById('sctx-tab-close-right');
+                if (btnOthers) btnOthers.disabled = chatTabs.length <= 1;
+                if (btnLeft) btnLeft.disabled = validTabIdx <= 0;
+                if (btnRight) btnRight.disabled = validTabIdx >= chatTabs.length - 1;
+            } else {
+                if (tabGroup) tabGroup.style.display = 'none';
+                if (newTabBtn) newTabBtn.style.display = '';
             }
             const msgMenu = document.getElementById('msg-context-menu');
             if (msgMenu) msgMenu.style.display = 'none';
             const menu = document.getElementById('session-context-menu');
             if (!menu) return;
             menu.style.display = 'block';
-            menu.style.left = Math.max(8, Math.min(clientX, window.innerWidth - 220)) + 'px';
-            menu.style.top = Math.max(8, Math.min(clientY, window.innerHeight - 310)) + 'px';
+            const maxH = validTabIdx !== null ? 450 : 320;
+            menu.style.left = Math.max(8, Math.min(clientX, window.innerWidth - 235)) + 'px';
+            menu.style.top = Math.max(8, Math.min(clientY, window.innerHeight - maxH)) + 'px';
+        }
+
+        function syncTabsAfterBulkClose(nextActiveIndex) {
+            if (!Array.isArray(chatTabs) || chatTabs.length === 0) {
+                chatTabs = [makeFreshEphemeralTab('Chat 1')];
+                activeChatTabIndex = 0;
+            } else {
+                activeChatTabIndex = Math.max(0, Math.min(nextActiveIndex, chatTabs.length - 1));
+            }
+            syncActiveSessionHighlight();
+            renderChatTabs();
+            renderActiveTabMessages({ forceBottom: true });
+            renderSplitView();
+            persistOpenTabs();
+            const curTab = chatTabs[activeChatTabIndex];
+            if (curTab && !curTab.loadedFromDb && curTab.messages.length === 0) {
+                hydrateTabMessages(curTab);
+            } else if (curTab && !curTab.ephemeral && curTab.sessionId && typeof reloadActiveTabMessages === 'function') {
+                reloadActiveTabMessages(curTab.sessionId);
+            }
+            if (window.HermesSubagents) {
+                window.HermesSubagents.setActiveSession(curTab ? curTab.sessionId : null);
+            }
+        }
+
+        function ctxCloseTab() {
+            const target = sessionCtxTarget;
+            closeSessionContextMenu();
+            if (!target || !Number.isInteger(target.tabIdx)) return;
+            const idx = target.tabIdx;
+            if (idx < 0 || idx >= chatTabs.length) return;
+            if (chatTabs.length <= 1) {
+                chatTabs = [makeFreshEphemeralTab('Chat 1')];
+                syncTabsAfterBulkClose(0);
+                return;
+            }
+            chatTabs.splice(idx, 1);
+            const nextIdx = activeChatTabIndex > idx ? (activeChatTabIndex - 1) : Math.min(activeChatTabIndex, chatTabs.length - 1);
+            syncTabsAfterBulkClose(nextIdx);
+        }
+
+        function ctxCloseOtherTabs() {
+            const target = sessionCtxTarget;
+            closeSessionContextMenu();
+            if (!target || !Number.isInteger(target.tabIdx)) return;
+            const keep = chatTabs[target.tabIdx];
+            if (!keep) return;
+            chatTabs = [keep];
+            syncTabsAfterBulkClose(0);
+        }
+
+        function ctxCloseTabsLeft() {
+            const target = sessionCtxTarget;
+            closeSessionContextMenu();
+            if (!target || !Number.isInteger(target.tabIdx) || target.tabIdx <= 0) return;
+            const cut = target.tabIdx;
+            chatTabs = chatTabs.slice(cut);
+            const nextIdx = activeChatTabIndex < cut ? 0 : (activeChatTabIndex - cut);
+            syncTabsAfterBulkClose(nextIdx);
+        }
+
+        function ctxCloseTabsRight() {
+            const target = sessionCtxTarget;
+            closeSessionContextMenu();
+            if (!target || !Number.isInteger(target.tabIdx) || target.tabIdx >= chatTabs.length - 1) return;
+            chatTabs = chatTabs.slice(0, target.tabIdx + 1);
+            const nextIdx = Math.min(activeChatTabIndex, chatTabs.length - 1);
+            syncTabsAfterBulkClose(nextIdx);
+        }
+
+        function ctxCloseAllTabs() {
+            closeSessionContextMenu();
+            chatTabs = [makeFreshEphemeralTab('Chat 1')];
+            syncTabsAfterBulkClose(0);
         }
 
         function openSessionContextMenuFromBtn(e, sid) {

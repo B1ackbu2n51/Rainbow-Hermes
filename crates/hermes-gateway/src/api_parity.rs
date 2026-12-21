@@ -1037,6 +1037,7 @@ async fn sse_pump(
                             "model": active_model.clone(),
                             "tps": turn.tps,
                             "duration_secs": turn.duration_secs,
+                            "assistant_message_id": turn.assistant_message_id,
                             "usage": usage,
                             "timestamp": now_iso.clone()
                         })
@@ -1059,6 +1060,7 @@ async fn sse_pump(
                             "model": active_model,
                             "tps": turn.tps,
                             "duration_secs": turn.duration_secs,
+                            "assistant_message_id": turn.assistant_message_id,
                             "timestamp": now_iso,
                             "usage": usage,
                         }),

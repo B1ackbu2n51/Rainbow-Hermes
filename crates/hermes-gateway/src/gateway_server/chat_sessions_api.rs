@@ -72,7 +72,10 @@ impl GatewayServer {
                         "title": s.title,
                         "pinned": s.pinned,
                         // Phase 4 + v0.5.9: Parent-Link für Starmap & Subagent-Sidebar (Delegation/Branch)
-                        "parent_session_id": parent_session_id
+                        "parent_session_id": parent_session_id,
+                        // v0.6.3 (UI-1): Fork-Punkt-Metadaten für Inline-Fork-Trenner & Verzweigungs-Chips im Chat
+                        "fork_point_msg_id": s.fork_point_msg_id,
+                        "parent_fork_msg_id": s.parent_fork_msg_id
                     });
                     if let Some((_, status, goal)) = del_info
                         && let Some(obj) = item.as_object_mut()
@@ -472,6 +475,7 @@ impl GatewayServer {
                         "model": active_model.clone(),
                         "tps": turn.tps,
                         "duration_secs": turn.duration_secs,
+                        "assistant_message_id": turn.assistant_message_id,
                         "usage": usage,
                         "timestamp": now_iso.clone()
                     })
@@ -483,6 +487,7 @@ impl GatewayServer {
                     "response": turn.response,
                     "reasoning": turn.reasoning,
                     "tool_calls": turn.tool_calls,
+                    "assistant_message_id": turn.assistant_message_id,
                     "aborted": turn.aborted,
                     "prompt_tokens": turn.prompt_tokens,
                     "completion_tokens": turn.completion_tokens,
