@@ -6080,6 +6080,242 @@ await (async () => {
         assert.ok(settingsPanelSrc.includes("'permissions.allow_manual_override'"), 'settings-panel must expose permissions.allow_manual_override toggle');
         assert.ok(i18nSettingsSrc.includes("'permissions.allow_manual_override'"), 'i18n-settings must translate permissions.allow_manual_override');
     }
+
+    // 9. LM Monitor v2.1.0 Parity, Strict CSP & XSS Regression
+    {
+        const lmmSrc = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'lm-monitor-panel.js'), 'utf8');
+        const cssSrc = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
+
+        // Strict CSP & Hygiene checks
+        assert.doesNotMatch(lmmSrc, /\son(?:click|dblclick|change|input|submit|keydown|keyup|keypress|focus|blur|load|error|mouseover|mouseout|mousedown|mouseup|contextmenu|dragstart|dragover|dragleave|drop)\s*=/i, 'lm-monitor-panel.js must have zero inline on*= attributes');
+        assert.doesNotMatch(lmmSrc, /location\.reload\s*\(/, 'lm-monitor-panel.js must never call location.reload()');
+        assert.doesNotMatch(lmmSrc, /\beval\s*\(|new\s+Function\s*\(/, 'lm-monitor-panel.js must not use eval/new Function');
+        assert.ok(cssSrc.includes('@keyframes lmm-pulse') && cssSrc.includes('.lmm-prefill-bar') && cssSrc.includes('.lmm-kv-badge'), 'app.css must define v2.1.0 LM Monitor styles');
+        assert.ok(cssSrc.includes('html[data-theme-mode="light"]') && cssSrc.includes('--lmm-green: #15803d'), 'app.css must define Light theme --lmm-* variables');
+
+        // Load csp-events.js + lm-monitor-panel.js in isolated VM sandbox
+        const lmmCtx = createSandbox();
+        const pane = createFakeElement('cc-content-pane');
+        const outEl = createFakeElement('lmm-ausgabe');
+        outEl.children = [];
+        outEl.appendChild = (ch) => { outEl.children.push(ch); return ch; };
+        lmmCtx.elements.set('cc-content-pane', pane);
+        lmmCtx.elements.set('lmm-ausgabe', outEl);
+        lmmCtx.sandbox.document.createElement = (tag) => {
+            const el = createFakeElement(`${tag}-${Math.random().toString(36).slice(2, 6)}`);
+            el.tagName = String(tag).toUpperCase();
+            el.children = [];
+            el.appendChild = (ch) => { el.children.push(ch); return ch; };
+            return el;
+        };
+        loadController(lmmCtx, 'csp-events.js');
+        loadController(lmmCtx, 'lm-monitor-panel.js');
+        const panel = lmmCtx.sandbox.LmMonitorPanel;
+        assert.ok(panel, 'LmMonitorPanel must export on global');
+        assert.equal(panel._fmtCtxTok(1048576), '1M');
+        assert.equal(panel._fmtCtxTok(262144), '256k');
+
+        // Render full v2.1.0 payload including hostile XSS payloads, Live-Prefill, KV-Speedup, Thinking & /api/v1/models features
+        panel._state.monitor = {
+            base_url: 'http://127.0.0.1:1234',
+            server_online: true,
+            lms_status: 'laeuft',
+            current_tps: 108.4,
+            gpu: {
+                verfuegbar: true,
+                geraet: 'RTX 5090',
+                gpu_prozent: 74.2,
+                engines: { Compute: 72.5, '3D': 4.1 },
+                vram_bytes: 25 * 1073741824,
+                vram_gesamt: 32 * 1073741824,
+                top_prozess: 'llama-server<img src=x onerror=alert(1)>',
+                top_prozent: 71.0,
+            },
+            prefills: [{ modell: 'qwen4-35b', prozent: 64.5, alter_s: 2.4 }],
+            active_requests: [{ nr: 99, t: Date.now(), modell: 'qwen4-35b', prompt: '<b>Live</b>', quelle: 'lms-log', prefill_prozent: 64.5, zustand: 'laeuft' }],
+            models_detail: [{
+                id: 'org/qwen4-35b<script>evil()</script>',
+                arch: 'qwen3moe',
+                params: '35B',
+                quant: 'Q4_K_M',
+                state: 'loaded',
+                loaded_context_length: 262144,
+                max_context_length: 1048576,
+                size_bytes: 20 * 1073741824,
+                features: ['parallel 2', 'MTP×4', 'MoE 8 Exp', 'Thinking', 'TTL 60 min'],
+            }],
+            sys_history: [],
+        };
+        panel._state.history = {
+            stats: {
+                requests: 12,
+                total_all: 42,
+                total_prompt_tokens: 48000,
+                total_gen_tokens: 4000,
+                max_context_tokens: 131072,
+                avg_tps: 98.2,
+                avg_tps_weighted: 104.5,
+                tpot_ms: 9.6,
+                p50_tps: 102.0,
+                p95_tps: 120.0,
+                min_tps: 80.0,
+                max_tps: 125.0,
+                avg_ttft: 0.45,
+                p50_ttft: 0.35,
+                p95_ttft: 1.2,
+                avg_dauer: 3.8,
+                total_compute_secs: 45.6,
+                avg_prefill_tps: 4200.0,
+                avg_prefill_weighted: 4800.0,
+                reasoning_tokens_sum: 1200,
+                reasoning_count: 6,
+                reasoning_rate_pct: 30.0,
+                answer_tokens_sum: 2800,
+                cached_tokens_sum: 32000,
+                cached_count: 10,
+                cache_eff_sum: 36000,
+                cache_eff_count: 12,
+                cache_estimated_count: 2,
+                prompt_new_eff: 12000,
+                cache_eff_rate_pct: 75.0,
+                input_new_eff_rate_pct: 25.0,
+                active_tokens_sum: 16000,
+                kv_hit_count: 9,
+                kv_speedup: 6.4,
+                kv_speedup_max: 11.2,
+                kv_hit_rate_pct: 78.0,
+                kv_cold_avg_ms: 2400,
+                kv_warm_avg_ms: 375,
+                kv_time_saved_s: 18.2,
+                cold_prefill_base_tps: 2100.0,
+                stop_counts: { eos: 10, tools: 1, limit: 1, other: 0 },
+                saved_eur: 0.15,
+            },
+            per_model: [],
+            buckets: [],
+            chart_points: [],
+            entries: [{
+                t: Date.now(),
+                modell: 'qwen4-35b',
+                source: 'lms-log',
+                prompt: 4000,
+                cached_tokens: 3000,
+                cached_estimated: null,
+                kv_speedup: 5.5,
+                gen: 200,
+                reasoning_tokens: 60,
+                reasoning_effort: 'high',
+                tps: 105.0,
+                prefill_tps: 8000.0,
+                ttft: 0.5,
+                dauer: 2.4,
+                draft: 75.0,
+                ende: 'stopString',
+                prompt_preview: '<svg onload=alert(1)>Hallo',
+            }],
+        };
+        panel.render(true);
+
+        // Verify XSS payloads are strictly escaped in rendered HTML
+        assert.doesNotMatch(pane.innerHTML, /<script>evil\(\)<\/script>/, 'model script tag must be escaped');
+        assert.doesNotMatch(pane.innerHTML, /<img src=x onerror=/, 'GPU process XSS must be escaped');
+        assert.doesNotMatch(pane.innerHTML, /<svg onload=alert/, 'prompt XSS must be escaped');
+
+        // Verify all rendered data-on-* attributes pass csp-events.js AST parser
+        const csp = lmmCtx.sandbox.HermesCspEvents;
+        const handlerMatches = [...pane.innerHTML.matchAll(/data-on-(?:click|change)="([^"]+)"/g)];
+        assert.ok(handlerMatches.length >= 12, 'expected CSP-safe data-on-* handlers in LM Monitor HTML');
+        for (const hm of handlerMatches) {
+            const decoded = hm[1].replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+            assert.doesNotThrow(() => csp.parseHandler(decoded), `invalid CSP handler expression: ${decoded}`);
+        }
+
+        // Verify v2.1.0 UI features present
+        assert.match(pane.innerHTML, /id="lmm-reasoning"/, 'Reasoning effort selector must render');
+        assert.match(pane.innerHTML, /id="lmm-prefill-bar"/, 'Live-Prefill progress banner must render');
+        assert.match(pane.innerHTML, /Prefill 64\.5%/, 'Live-Prefill percentage must render');
+        assert.match(pane.innerHTML, /id="lmm-k-input-neu"/, 'Reine Input-Tokens live tile must render');
+        assert.match(pane.innerHTML, /6\.4×/, 'KV-Cache Speedup value must render');
+        assert.match(pane.innerHTML, /Hit ~78%/, 'KV-Cache Speedup hit badge must render');
+        assert.match(pane.innerHTML, /256k \/ 1M/, '1M context formatting must render');
+        assert.match(pane.innerHTML, /MTP×4/, 'v1 MTP badge must render');
+        assert.match(pane.innerHTML, /MoE 8 Exp/, 'v1 MoE badge must render');
+        assert.match(pane.innerHTML, /TTL 60 min/, 'v1 TTL badge must render');
+        assert.match(pane.innerHTML, /\(60T\)/, 'Thinking token tag must render in Verkehrsbuch');
+
+        // Verify chunk-split <think>...</think> + textContent XSS safety in #lmm-ausgabe
+        panel._state.liveReasoning = '';
+        panel._state.liveOutput = '';
+        panel._state.liveInRawThink = false;
+        panel._state.liveThinkCarry = '';
+        panel._appendLiveStreamChunk('', '<thi');
+        panel._appendLiveStreamChunk('', 'nk>Gedanke <img src=x>');
+        panel._appendLiveStreamChunk('', '</thi');
+        panel._appendLiveStreamChunk('', 'nk>Antwort <script>x</script>');
+        panel._flushLiveThinkCarry();
+        assert.equal(panel._state.liveReasoning, 'Gedanke <img src=x>');
+        assert.equal(panel._state.liveOutput, 'Antwort <script>x</script>');
+        outEl.children = [];
+        outEl.appendChild = (ch) => { outEl.children.push(ch); return ch; };
+        panel._renderLiveOutputBox(outEl);
+        assert.equal(outEl.children.length, 3, 'must create think span + separator + answer span');
+        assert.equal(outEl.children[0].className, 'lmm-think');
+        assert.equal(outEl.children[0].textContent, 'Gedanke <img src=x>');
+        assert.equal(outEl.children[1].className, 'lmm-think-sep');
+        assert.equal(outEl.children[2].className, 'lmm-answer');
+        assert.equal(outEl.children[2].textContent, 'Antwort <script>x</script>');
+
+        // Verify cold-only KV-Speedup state (1.0×)
+        panel._state.history.stats.kv_hit_count = 0;
+        panel._state.history.stats.kv_speedup = null;
+        panel.render(true);
+        assert.match(pane.innerHTML, /1\.0×/, 'cold-only state must render 1.0×');
+        assert.match(pane.innerHTML, /0 Cache-Treffer/, 'cold-only state must explain 0 hits');
+
+        // Verify CSV export includes v2.1.0 columns
+        const csv = panel._buildCsvContent(panel._state.history.entries);
+        assert.match(csv, /cached_tokens,cached_estimated,input_neu_tokens,gen_tokens,reasoning_tokens,reasoning_effort/);
+        assert.match(csv, /,4000,3000,,1000,200,60,"high",/);
+
+        // Audit Finding #2 & #5 regression: realistic monitor.last_run (legacy request JSON with string prompt + numeric prompt_tokens + prefill_tps)
+        panel._state.monitor.last_run = {
+            model: 'qwen4-35b',
+            prompt: 'Erste Frage als Text-Vorschau',
+            prompt_tokens: 4000,
+            cached_tokens: 3000,
+            gen_tokens: 200,
+            reasoning_tokens: null,
+            prefill_tps: 8000.0,
+            tps: 105.0,
+            ttft: 0.5,
+            dauer: 2.4,
+            ende: 'eosFound',
+        };
+        panel.render(true);
+        assert.doesNotMatch(pane.innerHTML, /\bNaN\b/, 'live KPI tiles must never render NaN when last_run.prompt is a preview string');
+        assert.match(pane.innerHTML, /id="lmm-k-input-neu">1\.000</, 'Reine Input-Tokens must compute 4000 - 3000 = 1.000');
+        assert.match(pane.innerHTML, /Prefill: 8000\.0 tok\/s/, 'TTFT tile must render prefill_tps from last_run');
+        assert.match(pane.innerHTML, /id="lmm-k-tok-sub"[^>]*>reiner Output</, 'last_run with reasoning_tokens=null must show reiner Output and not inherit stale lastEntry.reasoning_tokens');
+
+        // Audit Finding #4 regression: syncInputs preserves edited toolbar values after blur
+        const maxTokInput = createFakeElement('lmm-maxtok');
+        maxTokInput.value = '2048';
+        const tempInput = createFakeElement('lmm-temp');
+        tempInput.value = '0.3';
+        const customInput = createFakeElement('lmm-custom-prompt');
+        customInput.value = 'Eigener Testprompt';
+        lmmCtx.elements.set('lmm-maxtok', maxTokInput);
+        lmmCtx.elements.set('lmm-temp', tempInput);
+        lmmCtx.elements.set('lmm-custom-prompt', customInput);
+        panel._state.preset = 'eigen';
+        panel.syncInputs();
+        assert.equal(panel._state.maxTokens, 2048);
+        assert.equal(panel._state.temperature, 0.3);
+        assert.equal(panel._state.customPrompt, 'Eigener Testprompt');
+        panel.render(false);
+        assert.match(pane.innerHTML, /value="2048"/, 're-render after blur must keep synced max_tokens');
+        assert.match(pane.innerHTML, /value="Eigener Testprompt"/, 're-render after blur must keep synced customPrompt');
+    }
 })();
 
 console.log('ui_controllers_test.mjs: all assertions passed');

@@ -412,7 +412,7 @@ impl GatewayServer {
         Json(json!({ "ok": true, "monitor": snap, "system": sys }))
     }
 
-    /// GET /api/lm-monitor/history?window=1h — Langzeit-Trafficbuch + Perzentile (Port C:\AI\lm_monitor).
+    /// GET /api/lm-monitor/history?window=1h — Langzeit-Trafficbuch + Perzentile (LM Monitor v2.1.0).
     pub(super) async fn lm_monitor_history_handler(
         State(state): State<AppState>,
         axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
@@ -460,23 +460,26 @@ impl GatewayServer {
         let max_tokens = body.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(128) as u32;
         let prompt = body.get("prompt").and_then(|v| v.as_str());
         let temperature = body.get("temperature").and_then(|v| v.as_f64());
-        match lm_monitor_book::run_benchmark_with_opts(
+        let reasoning_effort = body.get("reasoning_effort").and_then(|v| v.as_str());
+        match lm_monitor_book::run_benchmark_with_reasoning(
             url,
             model,
             max_tokens,
             prompt,
             temperature,
+            reasoning_effort,
             &state.lm_monitor.book,
         )
         .await
         {
             Ok(res) => {
+                let recent = state.lm_monitor.book.recent(50);
                 if let Ok(mut snap) = state.lm_monitor.snapshot.lock() {
                     if let Some(t) = res.get("tps").and_then(|v| v.as_f64()) {
                         snap["current_tps"] = json!(t);
                     }
                     snap["last_run"] = res.clone();
-                    snap["requests"] = json!(state.lm_monitor.book.recent(50));
+                    snap["requests"] = json!(recent);
                 }
                 (axum::http::StatusCode::OK, Json(res))
             }
@@ -492,6 +495,8 @@ impl GatewayServer {
         state.lm_monitor.book.clear();
         if let Ok(mut snap) = state.lm_monitor.snapshot.lock() {
             snap["requests"] = json!([]);
+            snap["prefills"] = json!([]);
+            snap["active_requests"] = json!([]);
             snap["current_tps"] = serde_json::Value::Null;
             snap["last_run"] = serde_json::Value::Null;
         }
@@ -518,9 +523,13 @@ impl GatewayServer {
             .unwrap_or(&default_base)
             .to_string();
         let model = body.get("model").and_then(|v| v.as_str()).map(str::to_string);
-        let max_tokens = body.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(256) as u32;
+        let max_tokens = body.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(512) as u32;
         let prompt = body.get("prompt").and_then(|v| v.as_str()).map(str::to_string);
         let temperature = body.get("temperature").and_then(|v| v.as_f64());
+        let reasoning_effort = body
+            .get("reasoning_effort")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
 
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let mon = std::sync::Arc::clone(&state.lm_monitor);
@@ -532,6 +541,7 @@ impl GatewayServer {
                     max_tokens,
                     prompt,
                     temperature,
+                    reasoning_effort,
                 },
                 tx,
                 mon,

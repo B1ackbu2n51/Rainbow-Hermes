@@ -57,7 +57,34 @@ async fn lm_monitor_route_default_snapshot() -> Result<()> {
         assert!(!m["lms_status"].as_str().unwrap_or("").is_empty(), "{m}");
         assert!(m["current_tps"].is_null() || m["current_tps"].is_number(), "{m}");
         assert!(m["requests"].is_array(), "requests muss Array sein: {m}");
+        assert!(m["prefills"].is_array(), "prefills muss Array sein: {m}");
+        assert!(m["active_requests"].is_array(), "active_requests muss Array sein: {m}");
         assert!(m["models"].is_array(), "models muss Array sein: {m}");
+
+        // GET /api/lm-monitor/history — v2.1.0 Stats-Contract prüfen.
+        let h: Value = client
+            .get(format!("{base}/api/lm-monitor/history?window=24h"))
+            .send()
+            .await?
+            .json()
+            .await?;
+        let st = &h["stats"];
+        for key in [
+            "tpot_ms",
+            "p50_ttft",
+            "max_context_tokens",
+            "reasoning_tokens_sum",
+            "reasoning_count",
+            "answer_tokens_sum",
+            "cached_tokens_sum",
+            "cache_eff_sum",
+            "prompt_new_eff",
+            "kv_hit_count",
+            "kv_speedup",
+            "cold_prefill_base_tps",
+        ] {
+            assert!(st.get(key).is_some(), "history.stats missing v2.1.0 key '{key}': {st}");
+        }
 
         handle.shutdown().await?;
         Ok(())

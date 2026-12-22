@@ -1,13 +1,17 @@
-//! LM Studio Monitor ("Nutzungs-Center") — nativer Rust-Port von C:\AI\lm_monitor.
+//! LM Studio Monitor ("Nutzungs-Center") — nativer Rust-Port (v2.1.0-Parität).
 //!
 //! Drei Quellen (ohne PowerShell-Prozess):
-//!  1. GPU-Sampler: Nativ via Windows PDH & Registry (Engine-Utilization, Dedicated VRAM).
-//!  2. `lms log stream --json --stats`: jede Anfrage an LM Studio mit tokensPerSecond/TTFT/Tokenzahlen.
-//!  3. Modell-Poller: GET {base}/v1/models (geladene Modelle + Server-Status).
+//!  1. GPU-Sampler: Nativ via Windows PDH & Registry (Engine-Utilization, Top-Prozess, Dedicated VRAM).
+//!  2. Drei parallele `lms log stream`-Streams (`--stats`, `--source server`, `--source runtime`):
+//!     Live-Prefill-%, KV-Cache-Telemetrie, Thinking-/Reasoning-Tokens & tok/s/TTFT.
+//!  3. Modell-Poller: GET {base}/api/v0/models, /api/v1/models & /v1/models (geladene Modelle,
+//!     Kontextfenster, MTP/MoE/Parallel/TTL-Metadaten & Server-Status).
 //!
-//! Der Snapshot wird von drei Threads aktualisiert und über GET /api/lm-monitor ausgeliefert.
+//! Der Snapshot wird von Hintergrund-Threads aktualisiert und über GET /api/lm-monitor ausgeliefert.
 
 use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub struct LmMonitorState {
@@ -29,6 +33,8 @@ impl LmMonitorState {
             "last_run": null,
             "sys_history": [],
             "requests": initial_requests,
+            "prefills": [],
+            "active_requests": [],
             "models": [],
             "models_detail": [],
             "running_models": [],
@@ -89,6 +95,7 @@ impl LmMonitorState {
             draft: None,
             ende: Some("stop".to_string()),
             prompt: None,
+            ..Default::default()
         });
         self.update(|s| {
             if let Some(t) = tps {
@@ -143,6 +150,7 @@ mod win_native {
     const PDH_FMT_DOUBLE: DWORD = 0x00000200;
     const PDH_FMT_LARGE: DWORD = 0x00000400;
     const PDH_MORE_DATA: PdhStatus = 0x800007D2;
+    const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
 
     #[repr(C)]
     #[derive(Copy, Clone)]
@@ -222,6 +230,17 @@ mod win_native {
         fn SetInformationJobObject(job: HANDLE, class: i32, info: *const c_void, len: DWORD)
         -> i32;
         fn AssignProcessToJobObject(job: HANDLE, proc: HANDLE) -> i32;
+        fn OpenProcess(
+            dw_desired_access: DWORD,
+            b_inherit_handle: i32,
+            dw_process_id: DWORD,
+        ) -> HANDLE;
+        fn QueryFullProcessImageNameW(
+            h_process: HANDLE,
+            dw_flags: DWORD,
+            lp_exe_name: *mut u16,
+            lpdw_size: *mut DWORD,
+        ) -> i32;
         fn CloseHandle(h_object: HANDLE) -> i32;
         fn GetSystemTimes(
             lp_idle_time: *mut FileTime,
@@ -229,6 +248,36 @@ mod win_native {
             lp_user_time: *mut FileTime,
         ) -> i32;
         fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+
+    fn process_name_for_pid(pid: u32) -> String {
+        if pid == 0 {
+            return String::new();
+        }
+        // SAFETY: `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION` returns NULL or a valid
+        // handle that we always close via `CloseHandle`. `buf` is stack-allocated for 512 UTF-16
+        // units and `len` is initialized to `buf.len()` and bounded before slicing.
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return format!("PID {pid}");
+            }
+            let mut buf = [0u16; 512];
+            let mut len: DWORD = buf.len() as DWORD;
+            let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+            let _ = CloseHandle(h);
+            let n = (len as usize).min(buf.len());
+            if ok != 0 && n > 0 {
+                let full = String::from_utf16_lossy(&buf[..n]);
+                let file = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+                file.strip_suffix(".exe")
+                    .or_else(|| file.strip_suffix(".EXE"))
+                    .unwrap_or(file)
+                    .to_string()
+            } else {
+                format!("PID {pid}")
+            }
+        }
     }
 
     fn ft_to_u64(ft: FileTime) -> u64 {
@@ -549,6 +598,9 @@ mod win_native {
 
         let mut mem_buf: Vec<u64> = Vec::with_capacity(4096);
         let mut eng_buf: Vec<u64> = Vec::with_capacity(16384);
+        let mut pid_cache: std::collections::HashMap<u32, String> =
+            std::collections::HashMap::new();
+        let mut pid_cache_ticks: u32 = 0;
 
         loop {
             if unsafe { PdhCollectQueryData(query) } != 0 {
@@ -601,7 +653,11 @@ mod win_native {
                 }
             }
             let luid = extrahiere_luid(&haupt_inst).unwrap_or_default();
-            let mut best = 0.0f64;
+            let mut raw_best = 0.0f64;
+            let mut by_engine: std::collections::HashMap<String, f64> =
+                std::collections::HashMap::new();
+            let mut by_pid: std::collections::HashMap<u32, f64> =
+                std::collections::HashMap::new();
             buf_size = 0;
             item_count = 0;
             unsafe {
@@ -642,8 +698,19 @@ mod win_native {
                                     if !luid.is_empty() && !inst.contains(&luid) {
                                         continue;
                                     }
-                                    if v > best {
-                                        best = v;
+                                    if v > raw_best {
+                                        raw_best = v;
+                                    }
+                                    if let Some(eng) =
+                                        super::extract_pdh_after_prefix(&inst, "engtype_")
+                                    {
+                                        *by_engine.entry(eng.to_string()).or_insert(0.0) += v;
+                                    }
+                                    if let Some(pid_str) =
+                                        super::extract_pdh_after_prefix(&inst, "pid_")
+                                        && let Ok(pid) = pid_str.parse::<u32>()
+                                    {
+                                        *by_pid.entry(pid).or_insert(0.0) += v;
                                     }
                                 }
                             }
@@ -651,8 +718,37 @@ mod win_native {
                     }
                 }
             }
+            let mut best = by_engine
+                .values()
+                .copied()
+                .fold(0.0f64, f64::max)
+                .max(raw_best);
             if best > 100.0 {
                 best = 100.0;
+            }
+            let mut top_pid: u32 = 0;
+            let mut top_pct_raw = 0.0f64;
+            for (&pid, &w) in &by_pid {
+                if w > top_pct_raw {
+                    top_pct_raw = w;
+                    top_pid = pid;
+                }
+            }
+            let mut top_proc = String::new();
+            if top_pid != 0 {
+                pid_cache_ticks += 1;
+                if pid_cache_ticks >= 60 {
+                    pid_cache.clear();
+                    pid_cache_ticks = 0;
+                }
+                top_proc = pid_cache
+                    .entry(top_pid)
+                    .or_insert_with(|| process_name_for_pid(top_pid))
+                    .clone();
+            }
+            let mut engines_map = serde_json::Map::new();
+            for (k, v) in by_engine {
+                engines_map.insert(k, json!((v.min(100.0) * 10.0).round() / 10.0));
             }
             let gpu_pct = (best * 10.0).round() / 10.0;
             let vram_pct = if kap > 0 {
@@ -665,8 +761,11 @@ mod win_native {
                 "verfuegbar": true,
                 "geraet": geraet,
                 "gpu_prozent": gpu_pct,
+                "engines": Value::Object(engines_map),
                 "vram_bytes": vram,
                 "vram_gesamt": kap,
+                "top_prozess": top_proc,
+                "top_prozent": (top_pct_raw.min(100.0) * 10.0).round() / 10.0,
             });
             let hist_pt = json!({
                 "t": crate::lm_monitor_book::now_ms(),
@@ -724,8 +823,28 @@ fn gpu_loop(state: Arc<LmMonitorState>) {
     }
 }
 
-/// Findet lms / lms.exe — im PATH oder in ~/.lmstudio/bin.
+#[cfg(any(windows, test))]
+pub(crate) fn extract_pdh_after_prefix<'a>(inst: &'a str, prefix: &str) -> Option<&'a str> {
+    let start = inst.find(prefix)? + prefix.len();
+    let rest = &inst[start..];
+    let end = rest
+        .find(|c: char| !c.is_alphanumeric() && c != '_')
+        .unwrap_or(rest.len());
+    let part = &rest[..end];
+    let first = part.split('_').next().unwrap_or(part);
+    if first.is_empty() { None } else { Some(first) }
+}
+
+/// Findet die aktuellste `lms` / `lms.exe` — im PATH, in `~/.lmstudio/bin` oder im LM-Studio-Programmordner.
 pub(crate) fn find_lms() -> Option<std::path::PathBuf> {
+    let mut candidates: Vec<(usize, std::path::PathBuf)> = Vec::new();
+    let mut push_cand = |p: std::path::PathBuf| {
+        if p.is_file() && !candidates.iter().any(|(_, existing)| existing == &p) {
+            let idx = candidates.len();
+            candidates.push((idx, p));
+        }
+    };
+
     if let Ok(path_var) = std::env::var("PATH") {
         let exts: &[&str] = if cfg!(windows) {
             &["lms.exe", "lms.cmd", "lms.bat"]
@@ -737,26 +856,61 @@ pub(crate) fn find_lms() -> Option<std::path::PathBuf> {
                 continue;
             }
             for bin_name in exts {
-                let cand = dir.join(bin_name);
-                if cand.is_file() {
-                    return Some(cand);
-                }
+                push_cand(dir.join(bin_name));
             }
         }
     }
     if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
         let home_path = std::path::PathBuf::from(home);
         let bin_name = if cfg!(windows) { "lms.exe" } else { "lms" };
-        for sub in [
-            home_path.join(".lmstudio").join("bin").join(bin_name),
-            home_path.join(".cache").join("lm-studio").join("bin").join(bin_name),
-        ] {
-            if sub.is_file() {
-                return Some(sub);
-            }
+        push_cand(home_path.join(".lmstudio").join("bin").join(bin_name));
+        push_cand(
+            home_path
+                .join(".cache")
+                .join("lm-studio")
+                .join("bin")
+                .join(bin_name),
+        );
+    }
+    #[cfg(windows)]
+    {
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            push_cand(
+                std::path::PathBuf::from(pf)
+                    .join("LM Studio")
+                    .join("resources")
+                    .join("app")
+                    .join(".webpack")
+                    .join("lms.exe"),
+            );
+        } else if !cfg!(test) {
+            push_cand(std::path::PathBuf::from(
+                r"C:\Program Files\LM Studio\resources\app\.webpack\lms.exe",
+            ));
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            push_cand(
+                std::path::PathBuf::from(local)
+                    .join("Programs")
+                    .join("LM Studio")
+                    .join("resources")
+                    .join("app")
+                    .join(".webpack")
+                    .join("lms.exe"),
+            );
         }
     }
-    None
+
+    // Bevorzuge die aktuellste vorhandene lms-Datei; bei gleichem Zeitstempel gewinnt die frühere Suchposition (PATH zuerst).
+    candidates
+        .into_iter()
+        .max_by_key(|(idx, p)| {
+            let mtime = std::fs::metadata(p)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            (mtime, std::cmp::Reverse(*idx))
+        })
+        .map(|(_, p)| p)
 }
 
 #[cfg(not(windows))]
@@ -949,7 +1103,1108 @@ mod linux_native {
     }
 }
 
+const CACHE_PROBE_TTL_MS: i64 = 600_000;
+const USAGE_PROBE_TTL_MS: i64 = 60_000;
+const OPEN_REQUEST_TTL_MS: i64 = 7_200_000;
+
+#[derive(Debug, Clone)]
+pub(crate) struct CacheProbe {
+    pub(crate) ts_ms: i64,
+    pub(crate) model: Option<String>,
+    pub(crate) eval_tokens: Option<i64>,
+    pub(crate) cached_direct: Option<i64>,
+    pub(crate) progress_ticks: Option<Vec<f64>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct UsageProbe {
+    pub(crate) ts_ms: i64,
+    pub(crate) model: Option<String>,
+    pub(crate) prompt_tokens: Option<i64>,
+    pub(crate) gen_tokens: Option<i64>,
+    pub(crate) reasoning_tokens: Option<i64>,
+    pub(crate) cached_tokens: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ProgressTrack {
+    pub(crate) model: String,
+    pub(crate) last_pct: f64,
+    pub(crate) last_step: Option<f64>,
+    pub(crate) ticks: Vec<f64>,
+    pub(crate) start_ms: i64,
+    pub(crate) last_update_ms: i64,
+    pub(crate) nr: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct OpenRequestMeta {
+    pub(crate) nr: u64,
+    pub(crate) started_ms: i64,
+    pub(crate) model: String,
+    pub(crate) prompt: String,
+    pub(crate) messages: u16,
+    pub(crate) think_start: bool,
+    pub(crate) reasoning_effort: Option<String>,
+    pub(crate) prefill_pct: Option<f64>,
+}
+
+pub(crate) struct LmsWatcherShared {
+    pub(crate) open: Mutex<Vec<OpenRequestMeta>>,
+    pub(crate) cache_probes: Mutex<VecDeque<CacheProbe>>,
+    pub(crate) usage_probes: Mutex<VecDeque<UsageProbe>>,
+    pub(crate) active_tracks: Mutex<Vec<ProgressTrack>>,
+    pub(crate) next_id: AtomicU64,
+}
+
+impl LmsWatcherShared {
+    pub(crate) fn new() -> Self {
+        Self {
+            open: Mutex::new(Vec::new()),
+            cache_probes: Mutex::new(VecDeque::with_capacity(64)),
+            usage_probes: Mutex::new(VecDeque::with_capacity(32)),
+            active_tracks: Mutex::new(Vec::new()),
+            next_id: AtomicU64::new(1),
+        }
+    }
+}
+
+fn round1_f64(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn round2_f64(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn round3_f64(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+fn truncate_chars(text: &str, limit: usize) -> String {
+    let mut chars = text.chars();
+    let taken: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        let short: String = taken.chars().take(limit.saturating_sub(3)).collect();
+        format!("{short}...")
+    } else {
+        taken
+    }
+}
+
+fn first_integer(s: &str) -> Option<(i64, &str)> {
+    let s = s.trim_start();
+    let len = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if len == 0 {
+        return None;
+    }
+    let val = s[..len].parse::<i64>().ok()?;
+    Some((val, &s[len..]))
+}
+
+pub(crate) fn parse_runtime_cache_message(msg: &str) -> Option<(Option<i64>, Option<i64>)> {
+    let mut eval_tokens: Option<i64> = None;
+    let mut cached_direct: Option<i64> = None;
+
+    if let Some(pos) = msg.find("prompt eval time")
+        && let Some((_, after_slash)) = msg[pos..].split_once('/')
+        && let Some((n, rest)) = first_integer(after_slash)
+        && rest.trim_start().to_ascii_lowercase().starts_with("token")
+    {
+        eval_tokens = Some(n);
+    }
+
+    let lower = msg.to_ascii_lowercase();
+    if let Some(pos) = lower.find("cache reuse summary:") {
+        let after = &msg[pos + "cache reuse summary:".len()..];
+        if let Some((n, rest)) = first_integer(after)
+            && rest.trim_start().starts_with('/')
+        {
+            cached_direct = Some(n);
+        }
+    }
+
+    if eval_tokens.is_some() || cached_direct.is_some() {
+        Some((eval_tokens, cached_direct))
+    } else {
+        None
+    }
+}
+
+/// Extrahiert `[modell]` und Nachrichtentext aus einer LM-Studio `server.log`-Zeile:
+/// `[2026-12-21 17:26:36][INFO][qwen4-35b-a3b] Prompt processing progress: 98.5%`
+pub(crate) fn parse_server_log_content(content: &str) -> (Option<String>, &str) {
+    let mut rest = content.trim_start();
+    let mut brackets: Vec<&str> = Vec::with_capacity(3);
+    for _ in 0..3 {
+        if let Some(r) = rest.strip_prefix('[')
+            && let Some(end) = r.find(']')
+        {
+            brackets.push(&r[..end]);
+            rest = &r[end + 1..];
+            continue;
+        }
+        break;
+    }
+    let model = if brackets.len() >= 3 {
+        let m = brackets[2].trim();
+        if !m.is_empty() && !m.eq_ignore_ascii_case("LM STUDIO SERVER") {
+            Some(m.to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    (model, rest.trim_start())
+}
+
+pub(crate) fn parse_progress_pct(body: &str) -> Option<f64> {
+    let idx = body.find("Prompt processing progress:")?;
+    let after = body[idx + "Prompt processing progress:".len()..].trim_start();
+    let pct_str = after.split('%').next()?.trim();
+    let val = pct_str.parse::<f64>().ok()?;
+    if val.is_finite() && (0.0..=100.5).contains(&val) {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn parse_usage_from_server_body(
+    body: &str,
+    fallback_model: Option<String>,
+    now: i64,
+) -> Option<UsageProbe> {
+    if !body.contains("Generated prediction:") && !body.contains("Generated packet:") {
+        return None;
+    }
+    let start = body.find('{')?;
+    let j: Value = serde_json::from_str(&body[start..]).ok()?;
+    let usage = j.get("usage")?;
+    let prompt_tokens = usage.get("prompt_tokens").and_then(|v| v.as_i64());
+    let gen_tokens = usage.get("completion_tokens").and_then(|v| v.as_i64());
+    let reasoning_tokens = usage
+        .get("completion_tokens_details")
+        .and_then(|d| d.get("reasoning_tokens"))
+        .and_then(|v| v.as_i64())
+        .filter(|&v| v >= 0);
+    let cached_tokens = usage
+        .get("prompt_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(|v| v.as_i64())
+        .or_else(|| usage.get("cache_read_input_tokens").and_then(|v| v.as_i64()))
+        .or_else(|| usage.get("cached_tokens").and_then(|v| v.as_i64()))
+        .or_else(|| {
+            j.get("timings")
+                .and_then(|t| t.get("cache_n"))
+                .and_then(|v| v.as_i64())
+        })
+        .or_else(|| {
+            j.get("stats").and_then(|s| {
+                s.get("cached_tokens")
+                    .or_else(|| s.get("cachedTokensCount"))
+                    .or_else(|| s.get("cachedTokenCount"))
+                    .and_then(|v| v.as_i64())
+            })
+        })
+        .filter(|&v| v >= 0);
+    if reasoning_tokens.is_none() && cached_tokens.is_none() {
+        return None;
+    }
+    let model = j
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .or(fallback_model);
+    Some(UsageProbe {
+        ts_ms: now,
+        model,
+        prompt_tokens,
+        gen_tokens,
+        reasoning_tokens,
+        cached_tokens,
+    })
+}
+
+pub(crate) fn extract_reasoning_effort(text: &str) -> Option<String> {
+    let prefix = "Reasoning effort is set to ";
+    let pos = text.find(prefix)?;
+    let rest = &text[pos + prefix.len()..];
+    let word = rest
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .next()?
+        .to_ascii_lowercase();
+    crate::lm_monitor_book::sanitize_reasoning_effort(&word)
+}
+
+pub(crate) fn extract_user_prompt(text: &str, limit: usize) -> String {
+    let marker = "<|im_start|>user";
+    let raw = if let Some((_, right)) = text.rsplit_once(marker) {
+        right.split("<|im_end|>").next().unwrap_or(right)
+    } else {
+        text
+    };
+    let cleaned = raw
+        .replace("<|vision_start|><|image_pad|><|vision_end|>", " [Bild] ")
+        .replace("<|vision_start|><|video_pad|><|vision_end|>", " [Video] ")
+        .replace("<|audio_start|><|audio_pad|><|audio_end|>", " [Audio] ")
+        .replace("<|image_pad|>", "")
+        .replace("<|video_pad|>", "")
+        .replace("<|audio_pad|>", "");
+    let joined = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_chars(&joined, limit)
+}
+
+pub(crate) fn cached_from_progress_ticks(
+    ticks: &[f64],
+    pt: i64,
+    ttft: Option<f64>,
+) -> Option<i64> {
+    if pt <= 0 {
+        return None;
+    }
+    if ticks.len() >= 2 {
+        let p1_tok = (ticks[0] / 100.0 * pt as f64).round() as i64;
+        let step_raw =
+            (((ticks[1] - ticks[0]).max(0.0) / 100.0 * pt as f64).round() as i64).max(256);
+        let batch_ref = step_raw.max(512);
+        if p1_tok > ((batch_ref as f64) * 1.25).round() as i64 {
+            return Some(p1_tok.clamp(0, pt));
+        }
+        return Some((p1_tok - batch_ref).clamp(0, pt));
+    }
+    if ticks.len() == 1 {
+        let p1_tok = (ticks[0] / 100.0 * pt as f64).round() as i64;
+        if pt - p1_tok >= 6 && (pt > 512 || ticks[0] >= 15.0) {
+            return Some(p1_tok.clamp(0, pt));
+        }
+        if pt > 512 && ttft.map(|t| t < 0.35).unwrap_or(false) {
+            return Some(p1_tok.clamp(0, pt));
+        }
+        if pt <= 512 {
+            return Some(0);
+        }
+        return None;
+    }
+    None
+}
+
+fn consume_usage_probe(
+    usage_probes: &Mutex<VecDeque<UsageProbe>>,
+    target_model: Option<&str>,
+    prompt_tokens: Option<i64>,
+    gen_tokens: Option<i64>,
+    now: i64,
+) -> Option<UsageProbe> {
+    let mut guard = usage_probes.lock().unwrap_or_else(|e| e.into_inner());
+    while let Some(front) = guard.front() {
+        if now - front.ts_ms > USAGE_PROBE_TTL_MS {
+            guard.pop_front();
+        } else {
+            break;
+        }
+    }
+    let matches_exact = |u: &UsageProbe| -> bool {
+        if now - u.ts_ms > 20_000 {
+            return false;
+        }
+        if let (Some(tm), Some(um)) = (target_model, u.model.as_deref())
+            && um != tm
+        {
+            return false;
+        }
+        if let (Some(p1), Some(p2)) = (prompt_tokens, u.prompt_tokens)
+            && p1 != p2
+        {
+            return false;
+        }
+        if let (Some(g1), Some(g2)) = (gen_tokens, u.gen_tokens)
+            && (g1 - g2).abs() > 2
+        {
+            return false;
+        }
+        true
+    };
+    for i in (0..guard.len()).rev() {
+        if matches_exact(&guard[i]) {
+            return guard.remove(i);
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_cached_tokens(
+    st: Option<&Value>,
+    usage_probe: Option<&UsageProbe>,
+    prompt_tokens: Option<i64>,
+    ttft: Option<f64>,
+    target_model: Option<&str>,
+    cache_probes: &Mutex<VecDeque<CacheProbe>>,
+    now: i64,
+) -> Option<u64> {
+    if let Some(s) = st {
+        for key in ["cachedTokensCount", "cachedTokenCount", "cached_tokens"] {
+            if let Some(c) = s.get(key).and_then(|v| v.as_i64())
+                && c >= 0
+            {
+                let clamped = match prompt_tokens {
+                    Some(pt) if pt >= 0 => c.min(pt),
+                    _ => c,
+                };
+                return Some(clamped as u64);
+            }
+        }
+    }
+    if let Some(u) = usage_probe
+        && let Some(c) = u.cached_tokens
+        && c >= 0
+    {
+        let clamped = match prompt_tokens {
+            Some(pt) if pt >= 0 => c.clamp(0, pt),
+            _ => c,
+        };
+        return Some(clamped as u64);
+    }
+
+    let pt = prompt_tokens?;
+    if pt <= 0 {
+        return None;
+    }
+
+    let mut guard = cache_probes.lock().unwrap_or_else(|e| e.into_inner());
+    while let Some(front) = guard.front() {
+        if now - front.ts_ms > CACHE_PROBE_TTL_MS {
+            guard.pop_front();
+        } else {
+            break;
+        }
+    }
+
+    let runtime_match = |p: &CacheProbe| -> Option<i64> {
+        if let Some(c) = p.cached_direct
+            && c >= 0
+        {
+            return Some(c.clamp(0, pt));
+        }
+        if let Some(ev) = p.eval_tokens
+            && ev >= 0
+            && ev <= pt
+        {
+            return Some((pt - ev).clamp(0, pt));
+        }
+        None
+    };
+
+    // 1. Exakte runtime.log-Messungen bevorzugen
+    if let Some(tm) = target_model {
+        for i in (0..guard.len()).rev() {
+            if guard[i].model.as_deref() == Some(tm)
+                && let Some(cached) = runtime_match(&guard[i])
+            {
+                guard.remove(i);
+                return Some(cached.max(0) as u64);
+            }
+        }
+    }
+    for i in (0..guard.len()).rev() {
+        if let Some(cached) = runtime_match(&guard[i]) {
+            guard.remove(i);
+            return Some(cached.max(0) as u64);
+        }
+    }
+
+    // 2. Fallback: server.log Prompt-Processing-Progress-Ticks (LM Studio 0.4.30+)
+    if let Some(tm) = target_model {
+        for i in (0..guard.len()).rev() {
+            if guard[i].model.as_deref() == Some(tm)
+                && let Some(ref ticks) = guard[i].progress_ticks
+            {
+                let cached = cached_from_progress_ticks(ticks, pt, ttft);
+                guard.remove(i);
+                return cached.map(|v| v.max(0) as u64);
+            }
+        }
+    }
+    for i in (0..guard.len()).rev() {
+        if let Some(ref ticks) = guard[i].progress_ticks {
+            let cached = cached_from_progress_ticks(ticks, pt, ttft);
+            guard.remove(i);
+            return cached.map(|v| v.max(0) as u64);
+        }
+    }
+
+    None
+}
+
+pub(crate) fn resolve_reasoning_and_answer(
+    st: Option<&Value>,
+    usage_probe: Option<&UsageProbe>,
+    out_raw: &str,
+    gen_tokens: Option<i64>,
+    think_start: bool,
+) -> (Option<u64>, Option<String>) {
+    let mut reasoning_tok: Option<i64> = st.and_then(|s| {
+        s.get("reasoningTokensCount")
+            .or_else(|| s.get("reasoning_tokens"))
+            .and_then(|v| v.as_i64())
+            .filter(|&v| v >= 0)
+    });
+
+    if reasoning_tok.is_none()
+        && let Some(u) = usage_probe
+        && let Some(rt) = u.reasoning_tokens
+        && rt >= 0
+    {
+        reasoning_tok = Some(match gen_tokens {
+            Some(g) if g >= 0 => rt.clamp(0, g),
+            _ => rt,
+        });
+    }
+
+    let trimmed = out_raw.trim_start();
+    let (has_think_tag, after_start_tag) = if let Some(rest) = trimmed.strip_prefix("<think>") {
+        (true, rest)
+    } else {
+        (false, out_raw)
+    };
+    let think_active = has_think_tag || think_start;
+
+    let mut clean_answer: Option<&str> = None;
+    if let Some((think_part, ans_part)) = after_start_tag.split_once("</think>") {
+        let ans_trim = ans_part.trim();
+        if !ans_trim.is_empty() {
+            clean_answer = Some(ans_trim);
+        }
+        if reasoning_tok.is_none() && think_active {
+            if think_part.trim().is_empty() {
+                reasoning_tok = Some(0);
+            } else if let Some(g) = gen_tokens.filter(|&g| g >= 0) {
+                let dc = think_part.chars().count();
+                let ac = ans_part.chars().count();
+                let tot = dc + ac;
+                if tot > 0 {
+                    reasoning_tok = Some(((g as f64) * (dc as f64 / tot as f64)).round() as i64);
+                } else {
+                    reasoning_tok = Some(0);
+                }
+            }
+        }
+    } else if think_active && reasoning_tok.is_none()
+        && let Some(g) = gen_tokens.filter(|&g| g >= 0)
+    {
+        reasoning_tok = Some(g);
+    }
+
+    let answer_str = if let Some(clean) = clean_answer {
+        clean.chars().take(400).collect::<String>()
+    } else if think_active && !out_raw.trim().is_empty() {
+        format!(
+            "[Denken] {}",
+            after_start_tag.trim().chars().take(390).collect::<String>()
+        )
+    } else {
+        out_raw.trim().chars().take(400).collect::<String>()
+    };
+    let answer_opt = if answer_str.is_empty() {
+        None
+    } else {
+        Some(answer_str)
+    };
+
+    (reasoning_tok.map(|v| v.max(0) as u64), answer_opt)
+}
+
+pub(crate) fn sync_live_snapshot(shared: &LmsWatcherShared, state: &LmMonitorState, now: i64) {
+    let prefills: Vec<Value> = {
+        let mut tracks = shared.active_tracks.lock().unwrap_or_else(|e| e.into_inner());
+        tracks.retain(|t| now - t.last_update_ms <= 60_000);
+        tracks
+            .iter()
+            .map(|t| {
+                json!({
+                    "modell": t.model,
+                    "prozent": round1_f64(t.last_pct),
+                    "alter_s": round1_f64((now - t.start_ms).max(0) as f64 / 1000.0),
+                })
+            })
+            .collect()
+    };
+    let active_requests: Vec<Value> = {
+        let mut open = shared.open.lock().unwrap_or_else(|e| e.into_inner());
+        open.retain(|m| now - m.started_ms <= OPEN_REQUEST_TTL_MS);
+        open.iter()
+            .map(|m| {
+                json!({
+                    "nr": m.nr,
+                    "t": m.started_ms,
+                    "modell": m.model,
+                    "prompt": m.prompt,
+                    "quelle": "lms-log",
+                    "prefill_prozent": m.prefill_pct,
+                    "zustand": "laeuft",
+                })
+            })
+            .collect()
+    };
+    state.update(|s| {
+        s["prefills"] = json!(prefills);
+        s["active_requests"] = json!(active_requests);
+    });
+}
+
+pub(crate) fn process_progress(
+    shared: &LmsWatcherShared,
+    state: &LmMonitorState,
+    model: &str,
+    pct: f64,
+    now: i64,
+) {
+    {
+        let mut tracks = shared.active_tracks.lock().unwrap_or_else(|e| e.into_inner());
+        tracks.retain(|t| now - t.last_update_ms <= CACHE_PROBE_TTL_MS);
+
+        let find_free_nr = |tracks_ref: &[ProgressTrack]| -> Option<u64> {
+            let open = shared.open.lock().unwrap_or_else(|e| e.into_inner());
+            for m in open.iter() {
+                if m.model == model && !tracks_ref.iter().any(|t| t.nr == Some(m.nr)) {
+                    return Some(m.nr);
+                }
+            }
+            None
+        };
+        let set_open_pct = |nr_val: u64, pct_val: f64| {
+            let mut open = shared.open.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(m) = open.iter_mut().find(|m| m.nr == nr_val) {
+                m.prefill_pct = Some(round1_f64(pct_val));
+            }
+        };
+
+        if pct <= 0.01 {
+            let nr = find_free_nr(&tracks);
+            if tracks.len() >= 16 {
+                tracks.remove(0);
+            }
+            tracks.push(ProgressTrack {
+                model: model.to_string(),
+                last_pct: 0.0,
+                last_step: None,
+                ticks: Vec::with_capacity(4),
+                start_ms: now,
+                last_update_ms: now,
+                nr,
+            });
+            if let Some(nr_val) = nr {
+                set_open_pct(nr_val, 0.0);
+            }
+        } else if pct >= 99.95 {
+            let can_finish = |t: &ProgressTrack| -> bool {
+                if let Some(s) = t.last_step {
+                    (100.0 - t.last_pct) <= (s * 2.2).max(0.6)
+                } else {
+                    true
+                }
+            };
+            let best_idx = tracks
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.model == model && can_finish(t) && t.last_pct > 0.0)
+                .max_by(|(_, a), (_, b)| {
+                    a.last_pct
+                        .partial_cmp(&b.last_pct)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(i, _)| i)
+                .or_else(|| {
+                    tracks
+                        .iter()
+                        .enumerate()
+                        .find(|(_, t)| t.model == model && can_finish(t))
+                        .map(|(i, _)| i)
+                })
+                .or_else(|| {
+                    tracks
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| t.model == model)
+                        .max_by(|(_, a), (_, b)| {
+                            a.last_pct
+                                .partial_cmp(&b.last_pct)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                        .map(|(i, _)| i)
+                });
+
+            if let Some(idx) = best_idx {
+                let track = tracks.remove(idx);
+                if let Some(nr_val) = track.nr {
+                    set_open_pct(nr_val, 100.0);
+                }
+                let mut probes = shared
+                    .cache_probes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                while let Some(front) = probes.front() {
+                    if now - front.ts_ms > CACHE_PROBE_TTL_MS {
+                        probes.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                if probes.len() >= 64 {
+                    probes.pop_front();
+                }
+                probes.push_back(CacheProbe {
+                    ts_ms: now,
+                    model: Some(track.model),
+                    eval_tokens: None,
+                    cached_direct: None,
+                    progress_ticks: Some(track.ticks),
+                });
+            }
+        } else {
+            // 0.01 < pct < 99.95: passenden aktiven Track finden (unterstützt --parallel 2+)
+            let mut target_idx: Option<usize> = None;
+
+            // 1. Stetige Fortsetzung mit bekannter Schrittweite (verhindert Cross-Talk)
+            let mut best_diff = f64::INFINITY;
+            for (i, t) in tracks.iter().enumerate() {
+                if t.model == model
+                    && t.last_pct > 0.0
+                    && pct >= t.last_pct
+                    && let Some(s) = t.last_step
+                {
+                    let delta = pct - t.last_pct;
+                    if delta <= (s * 2.5).max(0.6) {
+                        let diff = (delta - s).abs();
+                        if diff < best_diff {
+                            best_diff = diff;
+                            target_idx = Some(i);
+                        }
+                    }
+                }
+            }
+
+            // 2. Ältester frisch gestarteter Track bei 0.0%
+            if target_idx.is_none() {
+                target_idx = tracks
+                    .iter()
+                    .enumerate()
+                    .find(|(_, t)| t.model == model && t.ticks.is_empty() && t.last_pct <= 0.01)
+                    .map(|(i, _)| i);
+            }
+
+            // 3. 1-Tick-Track ohne bisherige Schrittweite
+            if target_idx.is_none() {
+                let mut min_delta = f64::INFINITY;
+                for (i, t) in tracks.iter().enumerate() {
+                    if t.model == model
+                        && t.last_step.is_none()
+                        && t.last_pct > 0.0
+                        && pct >= t.last_pct
+                    {
+                        let delta = pct - t.last_pct;
+                        if delta < min_delta {
+                            min_delta = delta;
+                            target_idx = Some(i);
+                        }
+                    }
+                }
+            }
+
+            // 4. Rückfall: nächstgelegener monoton steigender Track für dieses Modell
+            if target_idx.is_none() {
+                target_idx = tracks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| t.model == model && t.last_pct <= pct)
+                    .max_by(|(_, a), (_, b)| {
+                        a.last_pct
+                            .partial_cmp(&b.last_pct)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .map(|(i, _)| i);
+            }
+
+            if let Some(idx) = target_idx {
+                let found_nr = if tracks[idx].nr.is_none() {
+                    find_free_nr(&tracks)
+                } else {
+                    tracks[idx].nr
+                };
+                let t = &mut tracks[idx];
+                if t.nr.is_none() {
+                    t.nr = found_nr;
+                }
+                if t.ticks.len() < 4 {
+                    t.ticks.push(pct);
+                }
+                if t.last_pct > 0.01 {
+                    t.last_step = Some(pct - t.last_pct);
+                }
+                t.last_pct = pct;
+                t.last_update_ms = now;
+                if let Some(nr_val) = t.nr {
+                    set_open_pct(nr_val, pct);
+                }
+            }
+        }
+    }
+    sync_live_snapshot(shared, state, now);
+}
+
+pub(crate) fn handle_prediction_input(
+    d: &Value,
+    shared: &LmsWatcherShared,
+    state: &LmMonitorState,
+) {
+    let now = crate::lm_monitor_book::now_ms();
+    let text = d.get("input").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let model = d
+        .get("modelIdentifier")
+        .or_else(|| d.get("model"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("?");
+    let prompt = extract_user_prompt(text, 400);
+    let im_end = text.matches("<|im_end|>").count();
+    let im_start = text.matches("<|im_start|>").count();
+    let messages = (if im_end > 0 { im_end } else { im_start }).min(u16::MAX as usize) as u16;
+    let think_start = text.ends_with("<think>");
+    let reasoning_effort = extract_reasoning_effort(text);
+    let nr = shared.next_id.fetch_add(1, Ordering::Relaxed);
+
+    {
+        let mut open = shared.open.lock().unwrap_or_else(|e| e.into_inner());
+        open.retain(|m| now - m.started_ms <= OPEN_REQUEST_TTL_MS);
+        open.push(OpenRequestMeta {
+            nr,
+            started_ms: now,
+            model: model.to_string(),
+            prompt,
+            messages,
+            think_start,
+            reasoning_effort,
+            prefill_pct: None,
+        });
+    }
+    sync_live_snapshot(shared, state, now);
+}
+
+pub(crate) fn handle_prediction_output(
+    d: &Value,
+    shared: &LmsWatcherShared,
+    state: &LmMonitorState,
+) {
+    let now = crate::lm_monitor_book::now_ms();
+    let target_model = d
+        .get("modelIdentifier")
+        .or_else(|| d.get("model"))
+        .and_then(|v| v.as_str());
+
+    let meta_opt = {
+        let mut open = shared.open.lock().unwrap_or_else(|e| e.into_inner());
+        if open.is_empty() {
+            None
+        } else {
+            let mut found_idx = None;
+            if let Some(tm) = target_model
+                && open.len() > 1
+            {
+                for (i, cand) in open.iter().enumerate() {
+                    if cand.model == tm {
+                        found_idx = Some(i);
+                        break;
+                    }
+                }
+            }
+            Some(open.remove(found_idx.unwrap_or(0)))
+        }
+    };
+
+    let st = d.get("stats");
+    let total_draft = st
+        .and_then(|s| {
+            s.get("totalDraftTokensCount")
+                .or_else(|| s.get("total_draft_tokens_count"))
+        })
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let accepted_draft = st
+        .and_then(|s| {
+            s.get("acceptedDraftTokensCount")
+                .or_else(|| s.get("accepted_draft_tokens_count"))
+        })
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let draft_val = if total_draft > 0.0 {
+        Some(round1_f64((accepted_draft / total_draft) * 100.0))
+    } else {
+        st.and_then(|s| {
+            s.get("draftAcceptanceRate")
+                .or_else(|| s.get("draft_acceptance_rate"))
+        })
+        .and_then(|v| v.as_f64())
+        .map(|r| round1_f64(if r <= 1.0 { r * 100.0 } else { r }))
+    };
+
+    let ttft = st
+        .and_then(|s| s.get("timeToFirstTokenSec"))
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .map(round3_f64);
+    let tps = st
+        .and_then(|s| s.get("tokensPerSecond"))
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .map(round2_f64);
+    let dauer = st
+        .and_then(|s| s.get("totalTimeSec"))
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .map(round3_f64);
+    let ende_val = st
+        .and_then(|s| s.get("stopReason"))
+        .or_else(|| d.get("stopReason"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+
+    let prompt_i64 = st
+        .and_then(|s| s.get("promptTokensCount"))
+        .and_then(|v| v.as_i64());
+    let gen_i64 = st
+        .and_then(|s| s.get("predictedTokensCount"))
+        .and_then(|v| v.as_i64());
+    let total_tokens = st
+        .and_then(|s| s.get("totalTokensCount"))
+        .and_then(|v| v.as_u64())
+        .or_else(|| match (prompt_i64, gen_i64) {
+            (Some(p), Some(g)) if p >= 0 && g >= 0 => Some((p as u64).saturating_add(g as u64)),
+            _ => None,
+        });
+
+    let model_name = target_model
+        .map(str::to_string)
+        .or_else(|| meta_opt.as_ref().map(|m| m.model.clone()))
+        .unwrap_or_else(|| "?".to_string());
+
+    let usage_probe = consume_usage_probe(
+        &shared.usage_probes,
+        Some(model_name.as_str()),
+        prompt_i64,
+        gen_i64,
+        now,
+    );
+    let cached_tokens = resolve_cached_tokens(
+        st,
+        usage_probe.as_ref(),
+        prompt_i64,
+        ttft,
+        Some(model_name.as_str()),
+        &shared.cache_probes,
+        now,
+    );
+
+    let think_start = meta_opt.as_ref().map(|m| m.think_start).unwrap_or(false);
+    let out_raw = d.get("output").and_then(|v| v.as_str()).unwrap_or("");
+    let (reasoning_tokens, answer_preview) =
+        resolve_reasoning_and_answer(st, usage_probe.as_ref(), out_raw, gen_i64, think_start);
+
+    let prompt_preview = meta_opt
+        .as_ref()
+        .map(|m| m.prompt.clone())
+        .filter(|s| !s.is_empty());
+    let messages = meta_opt
+        .as_ref()
+        .map(|m| m.messages)
+        .filter(|&n| n > 0);
+    let reasoning_effort = meta_opt.as_ref().and_then(|m| m.reasoning_effort.clone());
+
+    state.book.record(crate::lm_monitor_book::TrafficPoint {
+        ts_ms: now,
+        model: model_name,
+        tps,
+        ttft,
+        prompt_tokens: prompt_i64.filter(|&v| v >= 0).map(|v| v as u64),
+        gen_tokens: gen_i64.filter(|&v| v >= 0).map(|v| v as u64),
+        dauer,
+        source: "lms-log".to_string(),
+        draft: draft_val,
+        ende: ende_val,
+        prompt: prompt_preview,
+        cached_tokens,
+        reasoning_tokens,
+        reasoning_effort,
+        total_tokens,
+        messages,
+        answer_preview,
+        cached_estimated: None,
+        cold_prefill_tps: None,
+        kv_speedup: None,
+    });
+
+    let recent = state.book.recent(50);
+    let calibrated_last = recent.last().cloned();
+    state.update(|s| {
+        if let Some(t) = tps {
+            s["current_tps"] = json!(t);
+        }
+        if let Some(rec) = calibrated_last {
+            s["last_run"] = rec;
+        }
+        s["requests"] = json!(recent);
+    });
+    sync_live_snapshot(shared, state, now);
+}
+
+fn spawn_lms_child(lms: &std::path::Path, args: &[&str]) -> std::io::Result<std::process::Child> {
+    let child = no_window_command(
+        std::process::Command::new(lms)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null()),
+    )
+    .spawn()?;
+    #[cfg(windows)]
+    win_native::bind_to_job(&child);
+    Ok(child)
+}
+
+fn lms_server_stream_loop(
+    lms: std::path::PathBuf,
+    shared: Arc<LmsWatcherShared>,
+    state: Arc<LmMonitorState>,
+) {
+    use std::io::BufRead;
+    loop {
+        let mut child = match spawn_lms_child(&lms, &["log", "stream", "--json", "--source", "server"]) {
+            Ok(c) => c,
+            Err(_) => {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                continue;
+            }
+        };
+        if let Some(out) = child.stdout.take() {
+            for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                let raw_line = line.trim();
+                // Schneller Rohzeilen-Vorfilter: überspringt >99% ohne JSON-Parsing
+                if !raw_line.starts_with('{')
+                    || (!raw_line.contains("Prompt processing progress:")
+                        && !raw_line.contains("reasoning_tokens")
+                        && !raw_line.contains("cached_tokens")
+                        && !raw_line.contains("cache_n"))
+                {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(raw_line) else {
+                    continue;
+                };
+                let Some(d) = val.get("data").filter(|v| v.is_object()) else {
+                    continue;
+                };
+                if d.get("type").and_then(|t| t.as_str()) != Some("server.log") {
+                    continue;
+                }
+                let Some(content) = d.get("content").and_then(|c| c.as_str()) else {
+                    continue;
+                };
+                let (model_opt, body) = parse_server_log_content(content);
+                let now = crate::lm_monitor_book::now_ms();
+                if let Some(pct) = parse_progress_pct(body) {
+                    let model = model_opt.unwrap_or_else(|| "?".to_string());
+                    process_progress(&shared, &state, &model, pct, now);
+                } else if let Some(u_probe) = parse_usage_from_server_body(body, model_opt, now) {
+                    let mut probes = shared
+                        .usage_probes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    while let Some(front) = probes.front() {
+                        if now - front.ts_ms > USAGE_PROBE_TTL_MS {
+                            probes.pop_front();
+                        } else {
+                            break;
+                        }
+                    }
+                    if probes.len() >= 32 {
+                        probes.pop_front();
+                    }
+                    probes.push_back(u_probe);
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
+}
+
+fn lms_runtime_stream_loop(lms: std::path::PathBuf, shared: Arc<LmsWatcherShared>) {
+    use std::io::BufRead;
+    loop {
+        let mut child =
+            match spawn_lms_child(&lms, &["log", "stream", "--json", "--source", "runtime"]) {
+                Ok(c) => c,
+                Err(_) => {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    continue;
+                }
+            };
+        if let Some(out) = child.stdout.take() {
+            for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                let raw_line = line.trim();
+                if !raw_line.starts_with('{') {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(raw_line) else {
+                    continue;
+                };
+                let Some(d) = val.get("data").filter(|v| v.is_object()) else {
+                    continue;
+                };
+                if d.get("type").and_then(|t| t.as_str()) != Some("runtime.log") {
+                    continue;
+                }
+                let Some(msg) = d.get("message").and_then(|m| m.as_str()) else {
+                    continue;
+                };
+                if let Some((eval_tokens, cached_direct)) = parse_runtime_cache_message(msg) {
+                    let model = d
+                        .get("modelIdentifier")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    let now = crate::lm_monitor_book::now_ms();
+                    let mut probes = shared
+                        .cache_probes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    while let Some(front) = probes.front() {
+                        if now - front.ts_ms > CACHE_PROBE_TTL_MS {
+                            probes.pop_front();
+                        } else {
+                            break;
+                        }
+                    }
+                    if probes.len() >= 64 {
+                        probes.pop_front();
+                    }
+                    probes.push_back(CacheProbe {
+                        ts_ms: now,
+                        model,
+                        eval_tokens,
+                        cached_direct,
+                        progress_ticks: None,
+                    });
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
+}
+
 fn lms_log_loop(state: Arc<LmMonitorState>) {
+    use std::io::BufRead;
     let lms = match find_lms() {
         Some(p) => p,
         None => {
@@ -957,98 +2212,66 @@ fn lms_log_loop(state: Arc<LmMonitorState>) {
             return;
         }
     };
-    let mut child = match no_window_command(
-        std::process::Command::new(&lms)
-            .args(["log", "stream", "--json", "--stats"])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null()),
-    )
-    .spawn()
-    {
-        Ok(c) => c,
-        Err(_) => {
-            state.update(|s| s["lms_status"] = json!("start-failed"));
-            return;
-        }
-    };
-    #[cfg(windows)]
-    win_native::bind_to_job(&child);
-    state.update(|s| s["lms_status"] = json!("laeuft"));
 
-    let stdout = child.stdout.take();
-    if let Some(out) = stdout {
-        use std::io::BufRead;
-        for line in std::io::BufReader::new(out).lines() {
-            let line = match line {
-                Ok(l) => l,
-                Err(_) => break,
-            };
-            let line = line.trim().to_string();
-            if line.is_empty() || !line.starts_with('{') {
+    let shared = Arc::new(LmsWatcherShared::new());
+    {
+        let lms_sv = lms.clone();
+        let sh_sv = Arc::clone(&shared);
+        let st_sv = Arc::clone(&state);
+        std::thread::spawn(move || lms_server_stream_loop(lms_sv, sh_sv, st_sv));
+    }
+    {
+        let lms_rt = lms.clone();
+        let sh_rt = Arc::clone(&shared);
+        std::thread::spawn(move || lms_runtime_stream_loop(lms_rt, sh_rt));
+    }
+
+    loop {
+        let mut child = match spawn_lms_child(&lms, &["log", "stream", "--json", "--stats"]) {
+            Ok(c) => c,
+            Err(_) => {
+                state.update(|s| s["lms_status"] = json!("start-failed"));
+                std::thread::sleep(std::time::Duration::from_secs(5));
                 continue;
             }
-            let d: Value = match serde_json::from_str(&line) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            // Stats kommen am Ende einer Anfrage (wie server.py).
-            if let Some(st) = d.get("stats").and_then(|v| v.as_object()) {
-                let draft_val = st
-                    .get("draftAcceptanceRate")
-                    .or_else(|| st.get("draft_acceptance_rate"))
-                    .and_then(|v| v.as_f64())
-                    .map(|r| if r <= 1.0 { (r * 1000.0).round() / 10.0 } else { (r * 10.0).round() / 10.0 });
-                let ende_val = st
-                    .get("stopReason")
-                    .or_else(|| d.get("stopReason"))
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                let rec = json!({
-                    "ts": std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d2| d2.as_secs())
-                        .unwrap_or(0),
-                    "model": d.get("model").and_then(|m| m.as_str()).unwrap_or("?"),
-                    "tps": st.get("tokensPerSecond").and_then(|v| v.as_f64()),
-                    "ttft": st.get("timeToFirstTokenSec").and_then(|v| v.as_f64()),
-                    "prompt_tokens": st.get("promptTokensCount").and_then(|v| v.as_u64()),
-                    "gen_tokens": st.get("predictedTokensCount").and_then(|v| v.as_u64()),
-                    "dauer": st.get("totalTimeSec").and_then(|v| v.as_f64()),
-                    "draft": draft_val,
-                    "ende": ende_val,
-                    "source": "lms"
-                });
-                state.book.record(crate::lm_monitor_book::TrafficPoint {
-                    ts_ms: crate::lm_monitor_book::now_ms(),
-                    model: rec["model"].as_str().unwrap_or("?").to_string(),
-                    tps: rec["tps"].as_f64(),
-                    ttft: rec["ttft"].as_f64(),
-                    prompt_tokens: rec["prompt_tokens"].as_u64(),
-                    gen_tokens: rec["gen_tokens"].as_u64(),
-                    dauer: rec["dauer"].as_f64(),
-                    source: "lms".to_string(),
-                    draft: draft_val,
-                    ende: ende_val,
-                    prompt: None,
-                });
-                state.update(|s| {
-                    if let Some(tps) = rec["tps"].as_f64() {
-                        s["current_tps"] = json!(tps);
+        };
+        state.update(|s| s["lms_status"] = json!("laeuft"));
+
+        if let Some(out) = child.stdout.take() {
+            for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                let raw_line = line.trim();
+                if raw_line.is_empty() || !raw_line.starts_with('{') {
+                    continue;
+                }
+                let Ok(raw) = serde_json::from_str::<Value>(raw_line) else {
+                    continue;
+                };
+                // LM Studio `lms log stream --json --stats` kapselt Nutzdaten in `{"data": {...}}`.
+                let d = raw.get("data").filter(|v| v.is_object()).unwrap_or(&raw);
+                match d.get("type").and_then(|t| t.as_str()) {
+                    Some("llm.prediction.input") => {
+                        handle_prediction_input(d, &shared, &state);
                     }
-                    s["last_run"] = rec.clone();
-                    if let Some(arr) = s["requests"].as_array_mut() {
-                        arr.push(rec.clone());
-                        while arr.len() > 50 {
-                            arr.remove(0);
-                        }
+                    Some("llm.prediction.output") => {
+                        handle_prediction_output(d, &shared, &state);
                     }
-                });
+                    _ if d.get("stats").is_some_and(|v| v.is_object()) => {
+                        handle_prediction_output(d, &shared, &state);
+                    }
+                    _ => {}
+                }
             }
         }
+        let _ = child.kill();
+        let _ = child.wait();
+        {
+            let mut open = shared.open.lock().unwrap_or_else(|e| e.into_inner());
+            open.clear();
+        }
+        sync_live_snapshot(&shared, &state, crate::lm_monitor_book::now_ms());
+        state.update(|s| s["lms_status"] = json!("verbinde neu..."));
+        std::thread::sleep(std::time::Duration::from_secs(3));
     }
-    let _ = child.kill();
-    let _ = child.wait();
-    state.update(|s| s["lms_status"] = json!("stopped"));
 }
 
 const MAX_HTTP_PROBE_BYTES: usize = 4 * 1024 * 1024;
@@ -1391,34 +2614,187 @@ pub(crate) fn parse_lm_models_snapshot_with_props(
                 continue;
             };
             let kind = m.get("type").and_then(|t| t.as_str());
-            let loaded_ctx = m
-                .get("loaded_instances")
-                .and_then(|x| x.as_array())
-                .and_then(|instances| {
-                    instances.iter().find_map(|inst| {
-                        inst.get("config")
-                            .and_then(|cfg| cfg.get("context_length"))
-                            .and_then(|v| v.as_u64())
+            let instances = m.get("loaded_instances").and_then(|x| x.as_array());
+            let first_inst = instances.and_then(|a| a.first());
+            let inst_id = first_inst
+                .and_then(|i| i.get("id"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let loaded_ctx = instances.and_then(|insts| {
+                insts.iter().find_map(|inst| {
+                    inst.get("config")
+                        .and_then(|cfg| cfg.get("context_length"))
+                        .and_then(|v| v.as_u64())
+                })
+            });
+            let max_ctx_v1 = m.get("max_context_length").and_then(|v| v.as_u64());
+            upsert_model_context(&mut context_lengths, id, max_ctx_v1, loaded_ctx);
+            if let Some(iid) = inst_id
+                && iid != id
+            {
+                upsert_model_context(&mut context_lengths, iid, max_ctx_v1, loaded_ctx);
+            }
+
+            let loaded_count = instances.map(|a| a.len()).unwrap_or(0);
+            let cfg = first_inst.and_then(|i| i.get("config"));
+            let caps = m.get("capabilities");
+            let ttl_secs = first_inst
+                .and_then(|i| i.get("remaining_ttl_seconds"))
+                .and_then(|v| {
+                    v.as_u64().or_else(|| {
+                        v.as_f64()
+                            .filter(|f| f.is_finite() && *f > 0.0)
+                            .map(|f| f.round() as u64)
                     })
                 });
-            upsert_model_context(
-                &mut context_lengths,
-                id,
-                m.get("max_context_length").and_then(|v| v.as_u64()),
-                loaded_ctx,
-            );
-            let loaded_count = m
-                .get("loaded_instances")
-                .and_then(|x| x.as_array())
-                .map(|a| a.len())
-                .unwrap_or(0);
-            if loaded_count > 0 {
-                push_unique(&mut running, id);
+            let size_v1 = m.get("size_bytes").and_then(|v| v.as_u64());
+            let params_v1 = m
+                .get("params_string")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let arch_v1 = m
+                .get("architecture")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let quant_v1 = m
+                .get("quantization")
+                .and_then(|q| {
+                    q.as_object()
+                        .and_then(|o| o.get("name").and_then(|v| v.as_str()))
+                        .or_else(|| q.as_str())
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let mut features: Vec<String> = Vec::new();
+            if let Some(c) = cfg {
+                if let Some(p) = c.get("parallel").and_then(|v| v.as_u64()).filter(|&n| n > 0) {
+                    features.push(format!("parallel {p}"));
+                }
+                if c.get("speculative_draft_mtp").and_then(|v| v.as_bool()) == Some(true) {
+                    if let Some(mt) = c
+                        .get("speculative_draft_max_tokens")
+                        .and_then(|v| v.as_u64())
+                        .filter(|&n| n > 0)
+                    {
+                        features.push(format!("MTP×{mt}"));
+                    } else {
+                        features.push("MTP".to_string());
+                    }
+                } else if c
+                    .get("speculative_draft_model")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    features.push("Draft".to_string());
+                }
+                if let Some(ex) = c.get("num_experts").and_then(|v| v.as_u64()).filter(|&n| n > 0) {
+                    features.push(format!("MoE {ex} Exp"));
+                }
+                if let Some(ck) = c
+                    .get("context_checkpoints")
+                    .and_then(|v| v.as_u64())
+                    .filter(|&n| n > 0)
+                {
+                    features.push(format!("Ckpt {ck}"));
+                }
+                if c.get("flash_attention").and_then(|v| v.as_bool()) == Some(true) {
+                    features.push("FlashAttn".to_string());
+                }
+                if c.get("offload_kv_cache_to_gpu").and_then(|v| v.as_bool()) == Some(true) {
+                    features.push("KV auf GPU".to_string());
+                }
             }
-            if is_embedding_model_entry(id, kind) {
-                push_unique(&mut embed_available, id);
+            if let Some(cp) = caps {
+                if cp.get("reasoning").and_then(|v| v.as_bool()) == Some(true) {
+                    features.push("Thinking".to_string());
+                }
+                if cp.get("vision").and_then(|v| v.as_bool()) == Some(true) {
+                    features.push("Vision".to_string());
+                }
+            }
+            if let Some(ttl) = ttl_secs.filter(|&t| t > 0) {
+                features.push(format!("TTL {} min", (ttl as f64 / 60.0).round() as u64));
+            }
+
+            let target_key = if details.contains_key(id) {
+                id.to_string()
+            } else if let Some(iid) = inst_id
+                && details.contains_key(iid)
+            {
+                iid.to_string()
+            } else if let Some(short) = id.rsplit('/').next()
+                && details.contains_key(short)
+            {
+                short.to_string()
             } else {
-                push_unique(&mut llm_available, id);
+                id.to_string()
+            };
+
+            let entry = details.entry(target_key.clone()).or_insert_with(|| {
+                json!({
+                    "id": target_key,
+                    "arch": Value::Null,
+                    "quant": Value::Null,
+                    "type": kind,
+                    "state": if loaded_count > 0 { "loaded" } else { "not-loaded" },
+                    "max_context_length": max_ctx_v1,
+                    "loaded_context_length": loaded_ctx,
+                    "size_bytes": size_v1,
+                })
+            });
+            if let Some(obj) = entry.as_object_mut() {
+                if loaded_count > 0 {
+                    obj.insert("state".to_string(), json!("loaded"));
+                }
+                if let Some(sz) = size_v1 {
+                    obj.insert("size_bytes".to_string(), json!(sz));
+                }
+                if let Some(ps) = params_v1 {
+                    obj.insert("params".to_string(), json!(ps));
+                }
+                if let Some(ar) = arch_v1
+                    && obj.get("arch").is_none_or(|v| v.is_null())
+                {
+                    obj.insert("arch".to_string(), json!(ar));
+                }
+                if let Some(qt) = quant_v1
+                    && obj.get("quant").is_none_or(|v| v.is_null())
+                {
+                    obj.insert("quant".to_string(), json!(qt));
+                }
+                if let Some(l) = loaded_ctx {
+                    obj.insert("loaded_context_length".to_string(), json!(l));
+                }
+                if let Some(mx) = max_ctx_v1
+                    && obj.get("max_context_length").is_none_or(|v| v.is_null())
+                {
+                    obj.insert("max_context_length".to_string(), json!(mx));
+                }
+                if let Some(ttl) = ttl_secs {
+                    obj.insert("ttl_seconds".to_string(), json!(ttl));
+                }
+                if let Some(cp) = caps {
+                    obj.insert("capabilities".to_string(), cp.clone());
+                }
+                if let Some(c) = cfg {
+                    obj.insert("config".to_string(), c.clone());
+                }
+                if !features.is_empty() {
+                    obj.insert("features".to_string(), json!(features));
+                }
+            }
+
+            if loaded_count > 0 {
+                push_unique(&mut running, &target_key);
+            }
+            if is_embedding_model_entry(&target_key, kind) {
+                push_unique(&mut embed_available, &target_key);
+            } else {
+                push_unique(&mut llm_available, &target_key);
             }
         }
     }
@@ -1782,6 +3158,8 @@ mod tests {
         assert_eq!(s["lms_status"], "starting");
         assert!(s["current_tps"].is_null());
         assert_eq!(s["requests"], json!([]));
+        assert_eq!(s["prefills"], json!([]));
+        assert_eq!(s["active_requests"], json!([]));
         assert_eq!(s["models"], json!([]));
         assert_eq!(s["running_models"], json!([]));
         assert_eq!(s["available_models"], json!([]));
@@ -1922,7 +3300,11 @@ mod tests {
 
         let found = crate::test_env::with_var("PATH", tmp.path(), || {
             crate::test_env::with_var("USERPROFILE", empty_home.path(), || {
-                crate::test_env::with_var("HOME", empty_home.path(), find_lms)
+                crate::test_env::with_var("HOME", empty_home.path(), || {
+                    crate::test_env::with_var("ProgramFiles", empty_home.path(), || {
+                        crate::test_env::with_var("LOCALAPPDATA", empty_home.path(), find_lms)
+                    })
+                })
             })
         });
         assert_eq!(found, Some(lms), "lms.exe aus PATH muss gefunden werden");
@@ -1943,7 +3325,11 @@ mod tests {
         std::fs::write(&lms_home, "@echo off").unwrap();
         let found = crate::test_env::with_var("PATH", empty_path_dir.path(), || {
             crate::test_env::with_var("USERPROFILE", home.path(), || {
-                crate::test_env::with_var("HOME", home.path(), find_lms)
+                crate::test_env::with_var("HOME", home.path(), || {
+                    crate::test_env::with_var("ProgramFiles", empty_path_dir.path(), || {
+                        crate::test_env::with_var("LOCALAPPDATA", empty_path_dir.path(), find_lms)
+                    })
+                })
             })
         });
         assert_eq!(found, Some(lms_home), "Home-Fallback muss greifen");
@@ -1952,7 +3338,11 @@ mod tests {
         let empty_home = tempfile::tempdir().unwrap();
         let found = crate::test_env::with_var("PATH", empty_path_dir.path(), || {
             crate::test_env::with_var("USERPROFILE", empty_home.path(), || {
-                crate::test_env::with_var("HOME", empty_home.path(), find_lms)
+                crate::test_env::with_var("HOME", empty_home.path(), || {
+                    crate::test_env::with_var("ProgramFiles", empty_home.path(), || {
+                        crate::test_env::with_var("LOCALAPPDATA", empty_home.path(), find_lms)
+                    })
+                })
             })
         });
         assert_eq!(found, None);
@@ -2068,5 +3458,197 @@ mod tests {
         assert!(decode_http_json_body(b"HTTP/1.1 500 ERR\r\n\r\n{\"ok\":true}").is_none());
         assert!(parse_validated_http_probe_target("http://169.254.169.254/latest").is_none());
         assert!(parse_validated_http_probe_target("http://127.0.0.1:1234/v1\r\nEvil: 1").is_none());
+    }
+
+    #[test]
+    fn v21_models_snapshot_merges_v1_features_and_metadata() {
+        let v0 = json!({
+            "data": [
+                {
+                    "id": "qwen4-35b-a3b",
+                    "type": "vlm",
+                    "state": "loaded",
+                    "max_context_length": 1048576,
+                    "loaded_context_length": 262144
+                }
+            ]
+        });
+        let v1 = json!({
+            "models": [
+                {
+                    "key": "lmstudio-community/qwen4-35b-a3b",
+                    "type": "vlm",
+                    "size_bytes": 21_474_836_480u64,
+                    "params_string": "35B",
+                    "architecture": "qwen3moe",
+                    "quantization": { "name": "Q4_K_M" },
+                    "capabilities": { "reasoning": true, "vision": true },
+                    "max_context_length": 1048576,
+                    "loaded_instances": [
+                        {
+                            "id": "qwen4-35b-a3b",
+                            "remaining_ttl_seconds": 3600,
+                            "config": {
+                                "context_length": 262144,
+                                "parallel": 2,
+                                "speculative_draft_mtp": true,
+                                "speculative_draft_max_tokens": 4,
+                                "num_experts": 8,
+                                "context_checkpoints": 4,
+                                "flash_attention": true,
+                                "offload_kv_cache_to_gpu": true
+                            }
+                        }
+                    ]
+                }
+            ]
+        });
+        let parsed = parse_lm_models_snapshot(Some(&v0), Some(&v1), None).unwrap();
+        let det = parsed.details.get("qwen4-35b-a3b").expect("v1 must merge into v0 id");
+        assert_eq!(det["params"], "35B");
+        assert_eq!(det["arch"], "qwen3moe");
+        assert_eq!(det["quant"], "Q4_K_M");
+        assert_eq!(det["ttl_seconds"], 3600);
+        let feats: Vec<&str> = det["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(
+            feats,
+            vec![
+                "parallel 2",
+                "MTP×4",
+                "MoE 8 Exp",
+                "Ckpt 4",
+                "FlashAttn",
+                "KV auf GPU",
+                "Thinking",
+                "Vision",
+                "TTL 60 min"
+            ]
+        );
+    }
+
+    #[test]
+    fn v21_lms_parsers_cover_prompt_usage_runtime_progress_and_think() {
+        assert_eq!(
+            extract_pdh_after_prefix("pid_4120_luid_0x00000000_0x00010F32_phys_0_eng_2_engtype_Compute", "engtype_"),
+            Some("Compute")
+        );
+        assert_eq!(
+            extract_pdh_after_prefix("pid_4120_luid_0x00000000_0x00010F32_phys_0_eng_2_engtype_3D", "pid_"),
+            Some("4120")
+        );
+
+        let raw_in = "<|im_start|>system\nReasoning effort is set to high.<|im_end|><|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>Was ist auf dem Bild?<|im_end|><|im_start|>assistant\n<think>";
+        assert_eq!(extract_reasoning_effort(raw_in).as_deref(), Some("high"));
+        assert_eq!(extract_user_prompt(raw_in, 200), "[Bild] Was ist auf dem Bild?");
+
+        let (m, body) = parse_server_log_content(
+            "[2026-12-21 17:26:36][INFO][qwen4-35b-a3b] Prompt processing progress: 74.5%",
+        );
+        assert_eq!(m.as_deref(), Some("qwen4-35b-a3b"));
+        assert_eq!(parse_progress_pct(body), Some(74.5));
+
+        let usage_body = r#"Generated prediction: {"model":"qwen4-35b-a3b","usage":{"prompt_tokens":4000,"completion_tokens":180,"prompt_tokens_details":{"cached_tokens":3200},"completion_tokens_details":{"reasoning_tokens":75}}}"#;
+        let up = parse_usage_from_server_body(usage_body, None, 10_000).unwrap();
+        assert_eq!(up.cached_tokens, Some(3200));
+        assert_eq!(up.reasoning_tokens, Some(75));
+
+        assert_eq!(
+            parse_runtime_cache_message("prompt eval time = 420.10 ms / 512 tokens"),
+            Some((Some(512), None))
+        );
+        assert_eq!(
+            parse_runtime_cache_message("cache reuse summary: 3072 / 4096 tokens reused"),
+            Some((None, Some(3072)))
+        );
+
+        // Progress ticks: warm hit starting at 75% (3000/4000) then 87.5% (step 500 -> batch 512)
+        assert_eq!(cached_from_progress_ticks(&[75.0, 87.5], 4000, Some(0.3)), Some(3000));
+
+        // Thinking split when output contains <think>...</think>
+        let (rt, ans) = resolve_reasoning_and_answer(
+            None,
+            None,
+            "<think>Ueberlegung 1234567890</think>\nFertige Antwort",
+            Some(100),
+            false,
+        );
+        assert!(rt.unwrap_or(0) > 40);
+        assert_eq!(ans.as_deref(), Some("Fertige Antwort"));
+    }
+
+    #[test]
+    fn v21_parallel_progress_tracking_and_prediction_roundtrip() {
+        let state = LmMonitorState::new("http://127.0.0.1:1234".to_string());
+        let shared = LmsWatcherShared::new();
+        let now = crate::lm_monitor_book::now_ms();
+
+        // Two parallel requests on the same model
+        handle_prediction_input(
+            &json!({
+                "modelIdentifier": "qwen4-35b",
+                "input": "<|im_start|>user\nErste Frage<|im_end|><|im_start|>assistant\n<think>"
+            }),
+            &shared,
+            &state,
+        );
+        handle_prediction_input(
+            &json!({
+                "modelIdentifier": "qwen4-35b",
+                "input": "<|im_start|>user\nZweite Frage<|im_end|>"
+            }),
+            &shared,
+            &state,
+        );
+
+        // Interleaved progress: slot 1 large cold prefill (0 -> 1.0 -> 2.0), then slot 2 warm hit (0 -> 80.0 -> 100.0)
+        process_progress(&shared, &state, "qwen4-35b", 0.0, now);
+        process_progress(&shared, &state, "qwen4-35b", 1.0, now + 100);
+        process_progress(&shared, &state, "qwen4-35b", 2.0, now + 150);
+        process_progress(&shared, &state, "qwen4-35b", 0.0, now + 200);
+        process_progress(&shared, &state, "qwen4-35b", 80.0, now + 250);
+        {
+            let snap = state.snapshot.lock().unwrap();
+            assert_eq!(snap["prefills"].as_array().unwrap().len(), 2);
+            assert_eq!(snap["active_requests"].as_array().unwrap().len(), 2);
+        }
+        // Finish slot 2 (80% -> 100%) without clobbering slot 1 (still at 2.0%!)
+        process_progress(&shared, &state, "qwen4-35b", 100.0, now + 300);
+        {
+            let snap = state.snapshot.lock().unwrap();
+            assert_eq!(snap["prefills"].as_array().unwrap().len(), 1);
+            assert_eq!(snap["prefills"][0]["prozent"], 2.0);
+        }
+
+        // Complete output event
+        handle_prediction_output(
+            &json!({
+                "modelIdentifier": "qwen4-35b",
+                "output": "Gedanke</think>Klare Antwort",
+                "stats": {
+                    "tokensPerSecond": 92.5,
+                    "timeToFirstTokenSec": 0.45,
+                    "promptTokensCount": 4000,
+                    "predictedTokensCount": 120,
+                    "totalTokensCount": 4120,
+                    "totalTimeSec": 1.75,
+                    "acceptedDraftTokensCount": 40,
+                    "totalDraftTokensCount": 50,
+                    "stopReason": "eosFound"
+                }
+            }),
+            &shared,
+            &state,
+        );
+        let snap = state.snapshot.lock().unwrap();
+        assert_eq!(snap["current_tps"], 92.5);
+        assert_eq!(snap["last_run"]["draft"], 80.0);
+        assert_eq!(snap["last_run"]["cached_tokens"], 3200);
+        assert!(snap["last_run"]["reasoning_tokens"].as_u64().unwrap_or(0) > 0);
+        assert_eq!(snap["active_requests"].as_array().unwrap().len(), 1);
     }
 }
